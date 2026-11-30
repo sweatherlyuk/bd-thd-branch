@@ -6,6 +6,7 @@
 
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 use crate::branch::{select_connection_frames, AudioFrameTiming, ConnectionSelection};
 use crate::audio_split::{Ac3Candidate, TrueHdRange};
@@ -13,6 +14,7 @@ use crate::audio_split::{Ac3Candidate, TrueHdRange};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlaylistAudioFrame {
     pub source_offset: u64,
+    pub byte_len: usize,
     pub pts_90khz_subticks: i64,
     pub duration_90khz_subticks: i64,
 }
@@ -29,6 +31,8 @@ impl PlaylistAudioFrame {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlayItemAudioTimeline {
     pub clip_id: String,
+    #[serde(default)]
+    pub source_path: Option<PathBuf>,
     pub in_time_45khz: u64,
     pub out_time_45khz: u64,
     /// Frames in presentation order, already trimmed/mapped for this PlayItem.
@@ -85,6 +89,7 @@ pub fn truehd_timeline_from_frames(
     let frames = frames.iter().map(|frame| {
         Ok(PlaylistAudioFrame {
             source_offset: frame.offset as u64,
+            byte_len: frame.length,
             pts_90khz_subticks: frame.pts_90khz_subticks
                 .context("TrueHD AU has no exact/propagated PTS")?,
             duration_90khz_subticks: frame.duration_90khz_subticks
@@ -94,6 +99,7 @@ pub fn truehd_timeline_from_frames(
     validate_contiguous_timeline(&frames)?;
     Ok(PlayItemAudioTimeline {
         clip_id: clip_id.into(),
+        source_path: None,
         in_time_45khz,
         out_time_45khz,
         frames,
@@ -111,6 +117,7 @@ pub fn ac3_timeline_from_frames(
     let frames = frames.iter().map(|frame| {
         Ok(PlaylistAudioFrame {
             source_offset: frame.offset as u64,
+            byte_len: frame.header.frame_size_bytes,
             pts_90khz_subticks: frame.pts_90khz_subticks
                 .context("AC-3 frame has no exact/propagated PTS")?,
             duration_90khz_subticks: frame.duration_90khz_subticks
@@ -120,6 +127,7 @@ pub fn ac3_timeline_from_frames(
     validate_contiguous_timeline(&frames)?;
     Ok(PlayItemAudioTimeline {
         clip_id: clip_id.into(),
+        source_path: None,
         in_time_45khz,
         out_time_45khz,
         frames,
@@ -159,6 +167,7 @@ pub fn trim_playitem_timeline(timeline: &PlayItemAudioTimeline) -> Result<PlayIt
     ensure!(frames.len() >= 2, "PlayItem boundary window contains fewer than two frames");
     Ok(PlayItemAudioTimeline {
         clip_id: timeline.clip_id.clone(),
+        source_path: timeline.source_path.clone(),
         in_time_45khz: timeline.in_time_45khz,
         out_time_45khz: timeline.out_time_45khz,
         frames,
@@ -254,10 +263,12 @@ mod tests {
         let d = 75 * PTS_SUBTICKS_PER_TICK;
         PlayItemAudioTimeline {
             clip_id: clip.to_string(),
+            source_path: None,
             in_time_45khz: in_time,
             out_time_45khz: out_time,
             frames: (0..frame_count).map(|index| PlaylistAudioFrame {
                 source_offset: (index * 84) as u64,
+                byte_len: 84,
                 pts_90khz_subticks: (first_pts + index as i64 * 75) * PTS_SUBTICKS_PER_TICK,
                 duration_90khz_subticks: d,
             }).collect(),
