@@ -146,10 +146,13 @@ fn original_offset(runs: &[KeptRun], filtered_offset: usize) -> Option<usize> {
 pub fn split_mixed_clip(data: &[u8], pes_segments: &[PesSegment]) -> Result<MixedClipSplit> {
     use truehd::process::extract::Extractor;
 
+    // Keep the complete candidate list: the final validation below can reuse
+    // it instead of running a second byte-by-byte AC-3 scan over the clip.
     let candidates = find_ac3_candidates(data, &[]);
     let mut valid_ac3: Vec<Ac3Candidate> = candidates
-        .into_iter()
-        .filter(Ac3Candidate::crc_valid)
+        .iter()
+        .filter(|candidate| candidate.crc_valid())
+        .cloned()
         .collect();
     valid_ac3.sort_by_key(|candidate| candidate.offset);
 
@@ -305,9 +308,27 @@ pub fn split_mixed_clip(data: &[u8], pes_segments: &[PesSegment]) -> Result<Mixe
         .collect();
     let valid_offsets: std::collections::HashSet<usize> =
         ac3_frames.iter().map(|frame| frame.offset).collect();
-    let unresolved = find_ac3_candidates(data, &truehd_ranges)
-        .into_iter()
-        .filter(|candidate| !valid_offsets.contains(&candidate.offset))
+    // Reuse candidates from the initial scan. The old implementation called
+    // find_ac3_candidates() again here, scanning every source byte a second
+    // time (and re-running header/CRC checks). TrueHD ranges and candidates
+    // are both ordered, so a binary search identifies any AU overlap.
+    let unresolved = candidates
+        .iter()
+        .filter(|candidate| {
+            let candidate_end = candidate
+                .offset
+                .saturating_add(candidate.header.frame_size_bytes);
+            let range_index = truehd_ranges
+                .partition_point(|(_, range_end)| *range_end <= candidate.offset);
+            let overlaps_truehd = truehd_ranges
+                .get(range_index)
+                .map(|(range_start, range_end)| {
+                    candidate.offset < *range_end && candidate_end > *range_start
+                })
+                .unwrap_or(false);
+            !overlaps_truehd && !valid_offsets.contains(&candidate.offset)
+        })
+        .cloned()
         .collect::<Vec<_>>();
     ensure!(
         unresolved.is_empty(),
