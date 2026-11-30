@@ -116,7 +116,8 @@ pub fn parse_clpi(data: &[u8]) -> Result<ClpiInfo> {
             atc_sequences.push(ClpiAtcSequence { spn_atc_start, offset_stc_id, stc_sequences: stcs });
         }
     }
-    let cpi = parse_cpi(data, cpi_offset).context("parsing CLPI CPI/EP_map")?;\n    Ok(ClpiInfo { version, program_info_offset, sequence_info_offset, cpi_offset, programs, atc_sequences, cpi })
+    let cpi = parse_cpi(data, cpi_offset).context("parsing CLPI CPI/EP_map")?;
+    Ok(ClpiInfo { version, program_info_offset, sequence_info_offset, cpi_offset, programs, atc_sequences, cpi })
 }
 pub fn truehd_pids(info: &ClpiInfo) -> Vec<&ClpiStream> {
     info.programs.iter().flat_map(|p| p.streams.iter()).filter(|s| s.coding_type == 0x83).collect()
