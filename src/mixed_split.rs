@@ -11,7 +11,7 @@ use crate::{
     audio_split::{find_ac3_candidates, Ac3Candidate, TrueHdRange},
     frame_duration_90khz_subticks, PesSegment,
 };
-use truehd::process::{decode::Decoder, extract::Extractor, parse::Parser};
+use truehd::process::{decode::Decoder, parse::Parser};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MixedClipSplitReport {
