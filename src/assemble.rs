@@ -249,7 +249,6 @@ where
     let mut frames = Vec::new();
     let mut truehd_count = 0usize;
     let mut ac3_count = 0usize;
-    let mut source_lengths = Vec::with_capacity(truehd_timelines.len());
 
     for item_index in 0..truehd_timelines.len() {
         let truehd_timeline = &truehd_timelines[item_index];
@@ -274,7 +273,6 @@ where
             item_index + 1);
         let source_len = fs::metadata(truehd_path)
             .with_context(|| format!("reading metadata for {}", truehd_path.display()))?.len();
-        source_lengths.push(source_len);
         let playlist_index = truehd_timeline.play_item_index.unwrap_or(item_index + 1);
 
         let mut ranges: Vec<(u64, u64)> = Vec::new();
@@ -324,14 +322,13 @@ where
     for frame in &frames {
         let timeline = &truehd_timelines[frame.source_index];
         let path = timeline.source_path.as_ref().context("missing interleaved source path")?;
-        let source = match source_files[frame.source_index].as_mut() {
-            Some(source) => source,
-            None => {
-                source_files[frame.source_index] = Some(fs::File::open(path)
-                    .with_context(|| format!("opening interleaved source {}", path.display()))?);
-                source_files[frame.source_index].as_mut().expect("source file was just opened")
-            }
-        };
+        if source_files[frame.source_index].is_none() {
+            source_files[frame.source_index] = Some(fs::File::open(path)
+                .with_context(|| format!("opening interleaved source {}", path.display()))?);
+        }
+        let source = source_files[frame.source_index]
+            .as_mut()
+            .expect("source file was just opened");
         source.seek(SeekFrom::Start(frame.source_offset))
             .with_context(|| format!("seeking to byte {} in {}", frame.source_offset, path.display()))?;
         let mut remaining = frame.byte_len as u64;
