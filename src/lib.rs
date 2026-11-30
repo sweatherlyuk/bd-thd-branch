@@ -10,6 +10,10 @@ use std::{fs, path::Path};
 use truehd::process::{decode::Decoder, extract::Extractor, parse::Parser};
 
 pub mod disc_scan;
+pub mod clpi;
+pub mod mpls_stn;
+pub use clpi::{parse_clpi, truehd_pids, ClpiInfo, ClpiProgram, ClpiStream, ClpiAtcSequence, ClpiStcSequence};
+pub use mpls_stn::PlaylistStream;
 pub use disc_scan::{scan_disc_folder, DiscScanReport, DiscPlayItemReport};
 
 pub const MPLS_TIMEBASE: u64 = 45_000;
