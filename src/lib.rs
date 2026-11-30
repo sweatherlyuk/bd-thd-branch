@@ -22,7 +22,7 @@ pub mod assemble;
 pub mod playlist_build;
 pub use playlist_build::{build_playlist_candidates, BuiltPlayItemReport, PlaylistBuildReport};
 pub use assemble::{
-    assemble_interleaved_track, assemble_selected_track, AssembledInterleavedTrack,
+    assemble_interleaved_track, assemble_selected_track, assemble_selected_track_to_writer, AssembledInterleavedTrack,
     AssembledTrack, AssembledTrackReport, InterleavedTrackReport,
 };
 pub use branch_plan::{ac3_timeline_from_frames, plan_playlist_frames, trim_playitem_timeline, truehd_timeline_from_frames, PlaylistAudioFrame, PlayItemAudioTimeline, PlaylistFrameSelectionPlan, PlayItemFrameSelection, ConnectionPlanEntry};
@@ -34,6 +34,8 @@ pub use clpi::{discover_truehd_pids, parse_clpi, truehd_pids, ClpiInfo, ClpiProg
 pub use clpi_cpi::{parse_cpi, AccessPoint, CpiInfo, EpCoarseEntry, EpFineEntry, EpMap};
 pub use mpls_stn::PlaylistStream;
 pub use disc_scan::{scan_disc_folder, DiscScanReport, DiscPlayItemReport};
+pub use TrueHdStreamValidator;
+
 
 pub const MPLS_TIMEBASE: u64 = 45_000;
 
