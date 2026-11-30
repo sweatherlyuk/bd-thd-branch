@@ -15,7 +15,8 @@ Blu-ray playlist inspection and TrueHD seamless-branch diagnostics.
 - CPI EP_map resolution by PID, with coarse/fine timestamp and source-packet-number reconstruction. The scan resolves the PlayItem STC ID against SequenceInfo and reports the nearest indexed access points at or before the selected PlayItem in/out timestamps, constrained to the selected ATC/STC start SPNs and STC presentation-time interval. Ambiguous STC or EP_map associations are reported, not guessed. These are indexed random-access points, not exact AU splice points.
 - PID-based PES demultiplexing from 188-byte MPEG-TS and 192-byte M2TS packets, with continuity/transport error counters, PTS collection, per-PES elementary-byte ranges, and 33-bit PTS wrap unwrapping. The demux command still accepts an explicit PID; the scan reports discovered PIDs for the next integration step.
 - TrueHD elementary-stream extraction, parsing and presentation decoding through `truehd` 0.7.2.
-- Per-clip mixed-stream splitter: removes only complete AC-3 frames that pass both A/52 CRC regions, then requires the remaining payload to parse as a contiguous TrueHD AU sequence with no unknown gaps; it writes separate per-clip `.thd` and `.ac3` outputs through `split-clip`. This is not playlist trimming or branch correction.\n- Initial mixed TrueHD/AC-3 inspection: TrueHD AU ranges are obtained from the upstream validated extractor; AC-3 syncframe candidates use the A/52 `fscod`/`frmsizecod` table, reject reserved/E-AC-3 headers, and report both CRC-region validation results for complete frames. PES-to-elementary byte ranges preserve containing-PES raw and unwrapped PTS association. Mixed inspection also reports TrueHD extractor/parser/decoder errors; interleaved AC-3 may force extractor resynchronisation and skipped AUs, so counts are diagnostic rather than a completeness guarantee.
+- Per-clip mixed-stream splitter: removes only complete AC-3 frames that pass both A/52 CRC regions, then requires the remaining payload to parse as a contiguous TrueHD AU sequence with no unknown gaps; it writes separate per-clip `.thd` and `.ac3` outputs through `split-clip`. This is not playlist trimming or branch correction.
+- Initial mixed TrueHD/AC-3 inspection: TrueHD AU ranges are obtained from the upstream validated extractor; AC-3 syncframe candidates use the A/52 `fscod`/`frmsizecod` table, reject reserved/E-AC-3 headers, and report both CRC-region validation results for complete frames. PES-to-elementary byte ranges preserve containing-PES raw and unwrapped PTS association. Mixed inspection also reports TrueHD extractor/parser/decoder errors; interleaved AC-3 may force extractor resynchronisation and skipped AUs, so counts are diagnostic rather than a completeness guarantee.
 - Access-unit byte offsets, frame sizes, major-sync flags, parse/decode errors and decoded sample totals.
 - Branch-point reporting from the TrueHD parser, including the decoder-buffer conditions and failed-condition names.
 - JSON reports for automation and regression testing.
@@ -75,7 +76,10 @@ bd-thd-branch inspect audio.thd --presentation 0
 bd-thd-branch inspect audio.thd --presentation 0 --json truehd-report.json
 
 # Inspect a combined TrueHD + AC-3 PID elementary payload
-bd-thd-branch inspect-mixed clip.es --json mixed-audio-report.json\n\n# Split one clip payload only (not a corrected playlist)\nbd-thd-branch split-clip clip.es --output-dir clip-split --json clip-split.json
+bd-thd-branch inspect-mixed clip.es --json mixed-audio-report.json
+
+# Split one clip payload only (not a corrected playlist)
+bd-thd-branch split-clip clip.es --output-dir clip-split --json clip-split.json
 ```
 
 The `extract` command can extract the corroborated TrueHD PID from each PlayItem's M2TS file into separate `.es` combined elementary-payload files. It extracts the full clip PES payload, not the PlayItem in/out interval; it does not interpret Blu-ray private PES framing unless an explicitly verified `--pes-prefix` is supplied. Do not concatenate these files and assume the result represents the playlist: that loses the playlist branch context this project is intended to model.
