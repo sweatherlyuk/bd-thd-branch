@@ -239,6 +239,8 @@ pub struct PesSegment {
     pub elementary_start: u64,
     pub elementary_end: u64,
     pub pts_90khz: Option<u64>,
+    #[serde(default)]
+    pub unwrapped_pts_90khz: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -298,7 +300,7 @@ pub fn demux_pid(data: &[u8], pid: u16, pes_payload_prefix: usize) -> Result<(Ve
         rep.elementary_bytes = elementary_end;
         let packet_pts = pts.take();
         if let Some(p) = packet_pts { rep.pts_90khz.push(p); }
-        rep.pes_segments.push(PesSegment { elementary_start, elementary_end, pts_90khz: packet_pts });
+        rep.pes_segments.push(PesSegment { elementary_start, elementary_end, pts_90khz: packet_pts, unwrapped_pts_90khz: None });
         pes.clear();
         Ok(())
     };
@@ -352,6 +354,13 @@ pub fn demux_pid(data: &[u8], pid: u16, pes_payload_prefix: usize) -> Result<(Ve
     flush(&mut current_pes, &mut elementary, &mut report, pes_payload_prefix, &mut current_pts)?;
     ensure!(report.pes_packets > 0, "no PES packets found for PID 0x{:04x}", pid);
     report.unwrapped_pts_90khz = crate::timing::unwrap_pts_33(&report.pts_90khz)?;
+    let mut unwrapped_index = 0usize;
+    for segment in &mut report.pes_segments {
+        if segment.pts_90khz.is_some() {
+            segment.unwrapped_pts_90khz = report.unwrapped_pts_90khz.get(unwrapped_index).copied();
+            unwrapped_index += 1;
+        }
+    }
     Ok((elementary, report))
 }
 
