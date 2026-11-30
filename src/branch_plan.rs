@@ -289,7 +289,7 @@ mod tests {
             pts_90khz_subticks: Some(90_000 * PTS_SUBTICKS_PER_TICK),
             duration_90khz_subticks: Some(75 * PTS_SUBTICKS_PER_TICK),
         };
-        let timeline = truehd_timeline_from_frames("00001", 100, 200, &[frame]).unwrap();
+        let timeline = truehd_timeline_from_frames("00001", 100, 200, &[frame.clone()]).unwrap();
         assert_eq!(timeline.frames.len(), 1);
         assert_eq!(timeline.frames[0].source_offset, 12);
         let mut unanchored = frame;
