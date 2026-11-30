@@ -171,7 +171,7 @@ mod tests {
             10,
             AudioFrameTiming { pts_90khz_subticks: 10 * PTS_SUBTICKS_PER_TICK, duration_90khz_subticks: 0 },
             10,
-            AudioFrameTiming { pts_90khz: 10, duration_90khz_subticks: 75 },
+            AudioFrameTiming { pts_90khz_subticks: 10 * PTS_SUBTICKS_PER_TICK, duration_90khz_subticks: 75 * PTS_SUBTICKS_PER_TICK },
             0,
         ).is_err());
     }
