@@ -105,8 +105,10 @@ fn run() -> Result<()> {
         Command::InspectMixed { input, json } => {
             let bytes = fs::read(&input).with_context(|| format!("reading {}", input.display()))?;
             let report = inspect_mixed_payload(&bytes);
-            println!("TrueHD access units: {}; AC-3 header candidates: {}; extractor errors: {}",
-                report.truehd_access_units.len(), report.ac3_candidates.len(), report.extractor_errors);
+            let crc_valid_ac3 = report.ac3_candidates.iter().filter(|frame| frame.crc_valid()).count();
+            println!("TrueHD access units: {}; AC-3 candidates: {} (CRC-valid: {}); extractor errors: {}; parse errors: {}; decode errors: {}",
+                report.truehd_access_units.len(), report.ac3_candidates.len(), crc_valid_ac3,
+                report.extractor_errors, report.truehd_parse_errors, report.truehd_decode_errors);
             println!("{}", report.note);
             if let Some(path) = json { write_json(&report, &path)?; }
         }
