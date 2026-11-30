@@ -34,7 +34,7 @@ Blu-ray playlist inspection and TrueHD seamless-branch diagnostics.
 
 `inspect-mixed` can inspect a previously extracted combined elementary payload and report TrueHD AU ranges plus header/length/CRC-checked AC-3 candidates. `split-clip` can separate one clip into raw per-clip `.thd` and `.ac3` files only when every byte is accounted for; these are not corrected playlist tracks and must not be concatenated across PlayItems. Complete AC-3 candidates include both CRC results; the reported containing-PES PTS is not an AU-level timestamp. These are diagnostic candidates, not corrected output tracks.
 
-The `plan` command accepts a JSON array of `PlayItemAudioTimeline` records (clip ID, MPLS IN/OUT times, and ordered frames with exact PTS/duration in 1/1568th of a 90 kHz tick). Run it separately for TrueHD and AC-3 so the two codecs maintain independent excess counters. It does not derive those timelines from disc files; every frame must already have an exact/propagated PTS and duration.
+When `split-clip` is given both `--in-time-45khz` and `--out-time-45khz`, its JSON report attempts to include a trimmed `truehd_timeline` and `ac3_timeline`. A timeline is omitted with an explicit error if any required frame lacks an anchored/propagated PTS or duration.\n\nThe `plan` command accepts a JSON array of `PlayItemAudioTimeline` records (clip ID, MPLS IN/OUT times, and ordered frames with exact PTS/duration in 1/1568th of a 90 kHz tick). Combine the per-clip timeline objects in playlist order and run it separately for TrueHD and AC-3 so the two codecs maintain independent excess counters. It does not infer missing timestamps.
 
 The `build` command intentionally fails closed. It never writes a guessed or unverified TrueHD stream. Final export must preserve the AC-3 compatibility core: if validated combined interleaving is not possible, it must emit separate corrected `.thd` and `.ac3` tracks with separate timing sidecars. This is necessary because TrueHD lossless checks can span branch boundaries; blindly patching a check byte is not a valid repair strategy.
 
@@ -82,7 +82,7 @@ bd-thd-branch inspect audio.thd --presentation 0 --json truehd-report.json
 bd-thd-branch inspect-mixed clip.es --json mixed-audio-report.json
 
 # Split one clip payload only (not a corrected playlist)
-bd-thd-branch split-clip clip.es --output-dir clip-split --json clip-split.json
+bd-thd-branch split-clip clip.es --output-dir clip-split --in-time-45khz 100000 --out-time-45khz 200000 --json clip-split.json
 
 # Apply the tested branch planner to exact per-PlayItem frame timelines
 bd-thd-branch plan truehd-timelines.json --output truehd-plan.json
