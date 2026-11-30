@@ -1,0 +1,228 @@
+//! One-command candidate playlist track builder.
+//!
+//! Produces separate TrueHD and AC-3 candidate elementary streams (output mode B).
+//! It never patches TrueHD restart headers or claims reference/player correctness.
+
+use anyhow::{bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::{fs, path::{Path, PathBuf}};
+
+use crate::{
+    ac3_timeline_from_frames, assemble_selected_track, demux_pid, find_ac3_candidates,
+    inspect_truehd, plan_playlist_frames, scan_disc_folder, split_mixed_clip,
+    trim_playitem_timeline, truehd_timeline_from_frames, AssembledTrackReport,
+    DiscScanReport, PlaylistFrameSelectionPlan, PTS_SUBTICKS_PER_TICK,
+};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BuiltPlayItemReport {
+    pub play_item_index: usize,
+    pub clip_id: String,
+    pub connection_condition: u8,
+    pub pid: u16,
+    pub es_path: String,
+    pub pes_report_path: String,
+    pub item_report_path: String,
+    pub truehd_clip_path: String,
+    pub ac3_clip_path: Option<String>,
+    pub truehd_frames: usize,
+    pub ac3_frames: usize,
+    pub truehd_timeline_frames: usize,
+    pub ac3_timeline_frames: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaylistBuildReport {
+    pub disc_scan: DiscScanReport,
+    pub play_items: Vec<BuiltPlayItemReport>,
+    pub truehd_output: String,
+    pub ac3_output: Option<String>,
+    pub truehd_plan: PlaylistFrameSelectionPlan,
+    pub ac3_plan: Option<PlaylistFrameSelectionPlan>,
+    pub truehd_assembly: AssembledTrackReport,
+    pub ac3_assembly: Option<AssembledTrackReport>,
+    pub truehd_parse_errors: usize,
+    pub truehd_decode_errors: usize,
+    pub ac3_crc_valid: Option<bool>,
+    pub truehd_mkvmerge_sync_ms: f64,
+    pub ac3_mkvmerge_sync_ms: Option<f64>,
+    pub mkvmerge_command: String,
+    pub warning: String,
+}
+
+fn sync_ms(report: &AssembledTrackReport) -> f64 {
+    report.initial_offset_90khz_subticks as f64
+        / (90.0 * PTS_SUBTICKS_PER_TICK as f64)
+}
+
+fn validate_ac3(bytes: &[u8]) -> Result<usize> {
+    let frames = find_ac3_candidates(bytes, &[]);
+    let mut cursor = 0usize;
+    for frame in &frames {
+        ensure!(frame.offset == cursor && frame.crc_valid(),
+            "assembled AC-3 frame at byte {} is invalid or non-contiguous", frame.offset);
+        cursor += frame.header.frame_size_bytes;
+    }
+    ensure!(cursor == bytes.len(),
+        "assembled AC-3 stream has {} unclassified trailing bytes",
+        bytes.len().saturating_sub(cursor));
+    Ok(frames.len())
+}
+
+/// Build playlist-level separate TrueHD and AC-3 candidate streams for an explicitly
+/// selected MPLS. All source files must already be accessible extracted BDMV content.
+pub fn build_playlist_candidates(
+    disc_root: &Path,
+    playlist: &Path,
+    output_dir: &Path,
+    pes_prefix: usize,
+) -> Result<PlaylistBuildReport> {
+    let scan = scan_disc_folder(disc_root, playlist)?;
+    fs::create_dir_all(output_dir)
+        .with_context(|| format!("creating output directory {}", output_dir.display()))?;
+
+    let mut truehd_timelines = Vec::with_capacity(scan.items.len());
+    let mut ac3_timelines = Vec::with_capacity(scan.items.len());
+    let mut ac3_presence: Option<bool> = None;
+    let mut play_item_reports = Vec::with_capacity(scan.items.len());
+
+    for item in &scan.items {
+        ensure!(item.stream_exists, "PlayItem {} references missing M2TS {}",
+            item.index, item.stream_path);
+        ensure!(item.matched_truehd_pids.len() == 1,
+            "PlayItem {} clip {} has {} corroborated TrueHD PIDs; refusing to guess",
+            item.index, item.clip_id, item.matched_truehd_pids.len());
+        let pid = item.matched_truehd_pids[0];
+        let m2ts = fs::read(&item.stream_path)
+            .with_context(|| format!("reading {}", item.stream_path))?;
+        let (es, demux_report) = demux_pid(&m2ts, pid, pes_prefix)
+            .with_context(|| format!("demuxing PlayItem {} PID 0x{pid:04x}", item.index))?;
+
+        let stem = format!("{:03}-clip-{}-pid-{:04x}", item.index, item.clip_id, pid);
+        let es_path = output_dir.join(format!("{stem}.es"));
+        let pes_report_path = output_dir.join(format!("{stem}.pes.json"));
+        let item_report_path = output_dir.join(format!("{stem}.item.json"));
+        fs::write(&es_path, &es)?;
+        crate::write_json(&demux_report, &pes_report_path)?;
+        crate::write_json(&serde_json::json!({
+            "play_item_index": item.index,
+            "clip_id": item.clip_id,
+            "connection_condition": item.connection_condition,
+            "in_time_45khz": item.in_time_45khz,
+            "out_time_45khz": item.out_time_45khz
+        }), &item_report_path)?;
+
+        let split = split_mixed_clip(&es, &demux_report.pes_segments)
+            .with_context(|| format!("splitting mixed audio for PlayItem {}", item.index))?;
+        let truehd_clip_path = output_dir.join(format!("{stem}.thd"));
+        fs::write(&truehd_clip_path, &split.truehd_bytes)?;
+        let has_ac3 = !split.ac3_bytes.is_empty();
+        let ac3_clip_path = if has_ac3 {
+            let path = output_dir.join(format!("{stem}.ac3"));
+            fs::write(&path, &split.ac3_bytes)?;
+            Some(path)
+        } else {
+            None
+        };
+        if let Some(previous) = ac3_presence {
+            ensure!(previous == has_ac3,
+                "AC-3 core presence differs between PlayItems; refusing to assemble an incomplete playlist AC-3 track");
+        } else {
+            ac3_presence = Some(has_ac3);
+        }
+
+        let source_path = es_path.canonicalize()
+            .with_context(|| format!("resolving {}", es_path.display()))?;
+        let mut truehd_timeline = truehd_timeline_from_frames(
+            &item.clip_id, item.in_time_45khz, item.out_time_45khz,
+            &split.report.truehd_access_units,
+        ).and_then(|timeline| trim_playitem_timeline(&timeline))
+            .with_context(|| format!("building TrueHD timeline for PlayItem {}", item.index))?;
+        truehd_timeline.source_path = Some(source_path.clone());
+        truehd_timeline.play_item_index = Some(item.index);
+        truehd_timeline.connection_condition = Some(item.connection_condition);
+        let truehd_timeline_frames = truehd_timeline.frames.len();
+        truehd_timelines.push(truehd_timeline);
+
+        let ac3_timeline_frames = if has_ac3 {
+            let mut timeline = ac3_timeline_from_frames(
+                &item.clip_id, item.in_time_45khz, item.out_time_45khz,
+                &split.report.ac3_frames,
+            ).and_then(|timeline| trim_playitem_timeline(&timeline))
+                .with_context(|| format!("building AC-3 timeline for PlayItem {}", item.index))?;
+            timeline.source_path = Some(source_path);
+            timeline.play_item_index = Some(item.index);
+            timeline.connection_condition = Some(item.connection_condition);
+            let count = timeline.frames.len();
+            ac3_timelines.push(timeline);
+            count
+        } else {
+            0
+        };
+
+        play_item_reports.push(BuiltPlayItemReport {
+            play_item_index: item.index,
+            clip_id: item.clip_id.clone(),
+            connection_condition: item.connection_condition,
+            pid,
+            es_path: es_path.display().to_string(),
+            pes_report_path: pes_report_path.display().to_string(),
+            item_report_path: item_report_path.display().to_string(),
+            truehd_clip_path: truehd_clip_path.display().to_string(),
+            ac3_clip_path: ac3_clip_path.map(|path| path.display().to_string()),
+            truehd_frames: split.report.truehd_access_units.len(),
+            ac3_frames: split.report.ac3_frames.len(),
+            truehd_timeline_frames,
+            ac3_timeline_frames,
+        });
+    }
+
+    let truehd_plan = plan_playlist_frames(&truehd_timelines, 0)?;
+    let truehd_assembled = assemble_selected_track(&truehd_timelines, &truehd_plan)?;
+    let truehd_validation = inspect_truehd(&truehd_assembled.bytes, "assembled-playlist", 0)?;
+    let truehd_output_path = output_dir.join("playlist.thd");
+
+    let (ac3_plan, ac3_assembled, ac3_output_path, ac3_crc_valid) =
+        if ac3_presence.unwrap_or(false) {
+            let plan = plan_playlist_frames(&ac3_timelines, 0)?;
+            let assembled = assemble_selected_track(&ac3_timelines, &plan)?;
+            validate_ac3(&assembled.bytes)?;
+            (Some(plan), Some(assembled), Some(output_dir.join("playlist.ac3")), Some(true))
+        } else {
+            (None, None, None, None)
+        };
+
+    fs::write(&truehd_output_path, &truehd_assembled.bytes)
+        .with_context(|| format!("writing {}", truehd_output_path.display()))?;
+    if let (Some(assembled), Some(path)) = (&ac3_assembled, &ac3_output_path) {
+        fs::write(path, &assembled.bytes).with_context(|| format!("writing {}", path.display()))?;
+    }
+
+    let truehd_sync = sync_ms(&truehd_assembled.report);
+    let ac3_sync = ac3_assembled.as_ref().map(|track| sync_ms(&track.report));
+    let mut mkvmerge_command = format!(
+        "mkvmerge --timestamp-scale -1 -o output.mkv video.mkv --sync 0:{truehd_sync:.6} {}",
+        truehd_output_path.display()
+    );
+    if let (Some(sync), Some(path)) = (ac3_sync, &ac3_output_path) {
+        mkvmerge_command.push_str(&format!(" --sync 0:{sync:.6} {}", path.display()));
+    }
+
+    Ok(PlaylistBuildReport {
+        disc_scan: scan,
+        play_items: play_item_reports,
+        truehd_output: truehd_output_path.display().to_string(),
+        ac3_output: ac3_output_path.map(|path| path.display().to_string()),
+        truehd_plan,
+        ac3_plan,
+        truehd_assembly: truehd_assembled.report,
+        ac3_assembly: ac3_assembled.map(|track| track.report),
+        truehd_parse_errors: truehd_validation.parse_errors,
+        truehd_decode_errors: truehd_validation.decode_errors,
+        ac3_crc_valid,
+        truehd_mkvmerge_sync_ms: truehd_sync,
+        ac3_mkvmerge_sync_ms: ac3_sync,
+        mkvmerge_command,
+        warning: "candidate streams only: TrueHD restart-header/lossless-check repair, reference PCM comparison and player interoperability have not been validated".to_string(),
+    })
+}
