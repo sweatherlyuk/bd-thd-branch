@@ -17,7 +17,7 @@ pub mod audio_split;
 pub mod timing;
 pub mod mixed_split;
 pub mod branch;
-pub use branch::{select_connection_frames, AudioFrameTiming, ConnectionSelection};
+pub use branch::{frame_duration_90khz_subticks, select_connection_frames, AudioFrameTiming, ConnectionSelection, PTS_SUBTICKS_PER_TICK};
 pub use mixed_split::{split_mixed_clip, MixedClipSplit, MixedClipSplitReport};
 pub use timing::{unwrap_pts_33, PTS_MODULUS};
 pub use audio_split::{find_ac3_candidates, inspect_mixed_payload, inspect_mixed_payload_with_pts, parse_ac3_header, Ac3Candidate, Ac3FrameHeader, MixedAudioInspection, TrueHdRange};
