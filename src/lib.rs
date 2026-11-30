@@ -73,8 +73,8 @@ pub fn parse_mpls(data: &[u8]) -> Result<Playlist> {
         let in_time = be_u32(data, start + 12)? as u64;
         let out_time = be_u32(data, start + 16)? as u64;
         ensure!(out_time > in_time, "PlayItem {} has non-positive duration", index + 1);
-        let connection_condition = ((flags >> 1) & 0x0f) as u8;
-        let is_multi_angle = flags & 0x0010 != 0;
+        let connection_condition = ((flags >> 11) & 0x0f) as u8;
+        let is_multi_angle = flags & 0x8000 != 0;
 
         items.push(PlaylistItem {
             index: index + 1, clip_id, codec_id, stc_id,
