@@ -71,6 +71,27 @@ fn interleaved_sync_ms(report: &InterleavedTrackReport) -> f64 {
         / (90.0 * PTS_SUBTICKS_PER_TICK as f64)
 }
 
+/// Remove abandoned temporary work directories from earlier interrupted runs.
+/// Only direct child directories with our private prefix are eligible for removal.
+fn cleanup_stale_work_directories(output_dir: &Path) -> Result<usize> {
+    let mut removed = 0usize;
+    for entry in fs::read_dir(output_dir)
+        .with_context(|| format!("listing output directory {}", output_dir.display()))?
+    {
+        let entry = entry.with_context(|| format!("reading entry in {}", output_dir.display()))?;
+        let file_type = entry.file_type()
+            .with_context(|| format!("checking {}", entry.path().display()))?;
+        if file_type.is_dir()
+            && entry.file_name().to_string_lossy().starts_with(".bd-thd-branch-work-")
+        {
+            fs::remove_dir_all(entry.path())
+                .with_context(|| format!("removing stale working directory {}", entry.path().display()))?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 fn validate_ac3(bytes: &[u8]) -> Result<usize> {
     let frames = find_ac3_candidates(bytes, &[]);
     let mut cursor = 0usize;
@@ -102,6 +123,10 @@ pub fn build_playlist_candidates(
     let scan = scan_disc_folder(disc_root, playlist)?;
     fs::create_dir_all(output_dir)
         .with_context(|| format!("creating output directory {}", output_dir.display()))?;
+
+    // A previous run may have been interrupted, leaving its temporary directory behind.
+    // Clean only our own prefixed work directories; preserve all other user content.
+    cleanup_stale_work_directories(output_dir)?;
 
     // The assembler reads source byte ranges back from disk. Keep temporary
     // elementary payloads alive until every selected track has been assembled,
