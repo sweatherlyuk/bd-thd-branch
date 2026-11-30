@@ -19,7 +19,7 @@ enum Command {
     /// Inspect a combined TrueHD/AC-3 elementary payload without writing corrected tracks.
     InspectMixed { input: PathBuf, #[arg(long)] json: Option<PathBuf> },
     /// Split one extracted clip into per-clip THD and AC3 elementary streams (not playlist-corrected).
-    SplitClip { input: PathBuf, #[arg(short, long)] output_dir: PathBuf, #[arg(long)] pes_report: Option<PathBuf>, #[arg(long)] in_time_45khz: Option<u64>, #[arg(long)] out_time_45khz: Option<u64>, #[arg(long)] json: Option<PathBuf> },
+    SplitClip { input: PathBuf, #[arg(short, long)] output_dir: PathBuf, #[arg(long)] pes_report: Option<PathBuf>, #[arg(long)] play_item_index: Option<usize>, #[arg(long)] in_time_45khz: Option<u64>, #[arg(long)] out_time_45khz: Option<u64>, #[arg(long)] json: Option<PathBuf> },
     /// Apply the per-codec branch planner to a JSON array of exact PlayItem frame timelines.
     Plan { input: PathBuf, #[arg(short, long)] output: PathBuf, #[arg(long, default_value_t = 0)] initial_excess_subticks: i64 },
     /// Collect per-PlayItem timelines from split-clip JSON reports in playlist order.
@@ -118,7 +118,7 @@ fn run() -> Result<()> {
             println!("{}", report.note);
             if let Some(path) = json { write_json(&report, &path)?; }
         }
-        Command::SplitClip { input, output_dir, pes_report, in_time_45khz, out_time_45khz, json } => {
+        Command::SplitClip { input, output_dir, pes_report, play_item_index, in_time_45khz, out_time_45khz, json } => {
             anyhow::ensure!(in_time_45khz.is_some() == out_time_45khz.is_some(),
                 "supply both --in-time-45khz and --out-time-45khz, or neither");
             let bytes = fs::read(&input).with_context(|| format!("reading {}", input.display()))?;
@@ -143,6 +143,7 @@ fn run() -> Result<()> {
             fs::create_dir_all(&output_dir)
                 .with_context(|| format!("creating output directory {}", output_dir.display()))?;
             let stem = input.file_stem().and_then(|value| value.to_str()).unwrap_or("clip");
+            let play_item_index = play_item_index.or_else(|| stem.split('-').next().and_then(|value| value.parse::<usize>().ok()));
             let truehd_output = output_dir.join(format!("{stem}.thd"));
             fs::write(&truehd_output, &split.truehd_bytes)
                 .with_context(|| format!("writing {}", truehd_output.display()))?;
@@ -171,9 +172,11 @@ fn run() -> Result<()> {
                 };
             if let Some(timeline) = &mut truehd_timeline {
                 timeline.source_path = Some(input.clone());
+                timeline.play_item_index = play_item_index;
             }
             if let Some(timeline) = &mut ac3_timeline {
                 timeline.source_path = Some(input.clone());
+                timeline.play_item_index = play_item_index;
             }
             println!("Wrote per-clip TrueHD {} ({} bytes); AC-3: {}",
                 truehd_output.display(), split.truehd_bytes.len(),
@@ -216,6 +219,14 @@ fn run() -> Result<()> {
                 let timeline: PlayItemAudioTimeline = serde_json::from_value(timeline_value)
                     .with_context(|| format!("decoding {key} from {}", report_path.display()))?;
                 timelines.push(timeline);
+            }
+            anyhow::ensure!(timelines.iter().all(|timeline| timeline.play_item_index.is_some()),
+                "every split report must include a PlayItem index (derived from extract filenames or --play-item-index)");
+            timelines.sort_by_key(|timeline| timeline.play_item_index);
+            for (index, timeline) in timelines.iter().enumerate() {
+                anyhow::ensure!(timeline.play_item_index == Some(index + 1),
+                    "missing, duplicate, or out-of-order PlayItem index; expected {} but got {:?}",
+                    index + 1, timeline.play_item_index);
             }
             write_json(&timelines, &output)?;
             println!("Collected {} {} PlayItem timelines to {}",
