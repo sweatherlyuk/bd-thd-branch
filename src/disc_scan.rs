@@ -144,8 +144,8 @@ pub fn scan_disc_folder(disc_root: &Path, supplied_playlist: &Path) -> Result<Di
                             ep_error = Some(format!("PlayItem time range {}..{} is outside selected STC range {:?}",
                                 item.in_time_45khz, item.out_time_45khz, stc_range));
                         }
-                        if !matched.is_empty() && info.cpi.is_none() {
-                            ep_error = Some("CLPI has no CPI section; no EP_map lookup is available".to_string());
+                        if !matched.is_empty() && info.cpi.is_none() && ep_error.is_none() {
+                            ep_error = Some(info.cpi_error.clone().unwrap_or_else(|| "CLPI has no CPI section; no EP_map lookup is available".to_string()));
                         }
                         if let (Some(cpi), Some(stc_start), Some(selected_stc)) = (&info.cpi, stc_start, selected_stc.filter(|_| stc_time_valid)) {
                             for pid in &matched {
@@ -172,7 +172,7 @@ pub fn scan_disc_folder(disc_root: &Path, supplied_playlist: &Path) -> Result<Di
                                 }
                             }
                         }
-                        (Some(info.programs.len()), pids, matched, atc_start, stc_start, stc_range, map_pids, lookups, ep_error, None)
+                        (Some(info.programs.len()), pids, matched, atc_start, stc_start, stc_range, map_pids, lookups, ep_error, info.cpi_error.clone())
                     }
                     Err(error) => (None, Vec::new(), Vec::new(), None, None, None, Vec::new(), Vec::new(), None, Some(format!("{error:#}"))),
                 }
