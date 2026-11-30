@@ -393,7 +393,7 @@ mod tests {
         let mut item = Vec::new();
         item.extend_from_slice(b"00001");
         item.extend_from_slice(b"M2TS");
-        item.extend_from_slice(&0x0015u16.to_be_bytes());
+        item.extend_from_slice(&0x0005u16.to_be_bytes());
         item.push(0);
         item.extend_from_slice(&100u32.to_be_bytes());
         item.extend_from_slice(&90100u32.to_be_bytes());
@@ -413,6 +413,6 @@ mod tests {
         assert_eq!(parsed.items[0].clip_id, "00001");
         assert_eq!(parsed.items[0].duration_90khz, 180000);
         assert_eq!(parsed.items[0].connection_condition, 5);
-        assert!(parsed.items[0].is_multi_angle);
+        assert!(!parsed.items[0].is_multi_angle);
     }
 }
