@@ -18,7 +18,7 @@ pub mod timing;
 pub mod mixed_split;
 pub mod branch;
 pub mod branch_plan;
-pub use branch_plan::{ac3_timeline_from_frames, plan_playlist_frames, truehd_timeline_from_frames, PlaylistAudioFrame, PlayItemAudioTimeline, PlaylistFrameSelectionPlan, PlayItemFrameSelection, ConnectionPlanEntry};
+pub use branch_plan::{ac3_timeline_from_frames, plan_playlist_frames, trim_playitem_timeline, truehd_timeline_from_frames, PlaylistAudioFrame, PlayItemAudioTimeline, PlaylistFrameSelectionPlan, PlayItemFrameSelection, ConnectionPlanEntry};
 pub use branch::{frame_duration_90khz_subticks, select_connection_frames, AudioFrameTiming, ConnectionSelection, PTS_SUBTICKS_PER_TICK};
 pub use mixed_split::{split_mixed_clip, MixedClipSplit, MixedClipSplitReport};
 pub use timing::{unwrap_pts_33, PTS_MODULUS};
