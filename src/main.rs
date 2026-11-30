@@ -142,6 +142,7 @@ fn run() -> Result<()> {
                 .with_context(|| format!("splitting mixed elementary payload {}", input.display()))?;
             fs::create_dir_all(&output_dir)
                 .with_context(|| format!("creating output directory {}", output_dir.display()))?;
+            let source_path = input.canonicalize().with_context(|| format!("resolving source path {}", input.display()))?;
             let stem = input.file_stem().and_then(|value| value.to_str()).unwrap_or("clip");
             let play_item_index = play_item_index.or_else(|| stem.split('-').next().and_then(|value| value.parse::<usize>().ok()));
             let truehd_output = output_dir.join(format!("{stem}.thd"));
@@ -171,7 +172,7 @@ fn run() -> Result<()> {
                     (None, None, Vec::new())
                 };
             if let Some(timeline) = &mut truehd_timeline {
-                timeline.source_path = Some(input.clone());
+                timeline.source_path = Some(source_path.clone());
                 timeline.play_item_index = play_item_index;
             }
             if let Some(timeline) = &mut ac3_timeline {
