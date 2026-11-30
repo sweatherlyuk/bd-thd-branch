@@ -45,6 +45,10 @@ enum Command {
         /// Retain per-PlayItem .es/.thd/.ac3 files and PES/PlayItem/split diagnostic reports.
         #[arg(long)]
         debug: bool,
+        /// Run a second full parser/decoder inspection of the assembled playlist TrueHD stream.
+        /// Independent of --debug; this can be expensive for long playlists.
+        #[arg(long)]
+        validate_assembled: bool,
         #[arg(long, default_value_t = 0)]
         pes_prefix: usize,
         #[arg(long)]
@@ -85,6 +89,20 @@ mod cli_tests {
                 Command::Process { audio_layout, .. } => assert_eq!(audio_layout, layout),
                 _ => panic!("expected process command"),
             }
+        }
+    }
+
+    #[test]
+    fn validate_assembled_is_independent_of_debug() {
+        let mut args = process_args();
+        args.extend(["--audio-layout", "separate", "--validate-assembled"]);
+        let cli = Cli::try_parse_from(args).unwrap();
+        match cli.command {
+            Command::Process { debug, validate_assembled, .. } => {
+                assert!(!debug);
+                assert!(validate_assembled);
+            }
+            _ => panic!("expected process command"),
         }
     }
 }
@@ -490,10 +508,10 @@ fn run() -> Result<()> {
             }
             if let Some(path) = json { write_json(&extracted, &path)?; }
         }
-        Command::Process { disc_root, playlist, output_dir, audio_layout, debug, pes_prefix, json } => {
+        Command::Process { disc_root, playlist, output_dir, audio_layout, debug, validate_assembled, pes_prefix, json } => {
             let playlist = resolve_playlist_argument(&disc_root, &playlist);
             let report = build_playlist_candidates(
-                &disc_root, &playlist, &output_dir, pes_prefix, &audio_layout, debug,
+                &disc_root, &playlist, &output_dir, pes_prefix, &audio_layout, debug, validate_assembled,
             )?;
             let report_path = json.or_else(|| debug.then(|| output_dir.join("build-report.json")));
             if let Some(path) = &report_path {
@@ -522,7 +540,7 @@ fn run() -> Result<()> {
                 println!("TrueHD parser errors: {}; decoder/lossless-check warnings: {}",
                     report.truehd_parse_errors.unwrap_or(0), report.truehd_decode_errors.unwrap_or(0));
             } else {
-                println!("TrueHD inspection: skipped (use --debug to run the full assembled-stream inspection).");
+                println!("TrueHD inspection: skipped (use --validate-assembled to run the full assembled-stream inspection).");
             }
             println!("mkvmerge command: {}", report.mkvmerge_command);
         }
