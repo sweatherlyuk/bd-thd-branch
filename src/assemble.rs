@@ -109,6 +109,7 @@ mod tests {
 
         let timeline = |clip: &str, path: &std::path::Path| PlayItemAudioTimeline {
             clip_id: clip.to_string(),
+            play_item_index: None,
             source_path: Some(path.to_path_buf()),
             in_time_45khz: 0,
             out_time_45khz: 1,
