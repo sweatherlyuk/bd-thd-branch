@@ -100,8 +100,6 @@ pub fn scan_disc_folder(disc_root: &Path, supplied_playlist: &Path) -> Result<Di
                     Ok(info) => {
                         let mut pids: Vec<u16> = truehd_pids(&info).into_iter().map(|s| s.pid).collect();
                         pids.sort_unstable(); pids.dedup();
-                        let mut playlist_pids = playlist_truehd_pids.clone();
-                        playlist_pids.sort_unstable(); playlist_pids.dedup();
                         let matched = discover_truehd_pids(&item.streams, &info);
                         (Some(info.programs.len()), pids, matched, None)
                     }
