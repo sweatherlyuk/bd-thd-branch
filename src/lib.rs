@@ -7,7 +7,7 @@
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::Path};
-use truehd::process::{decode::Decoder, extract::Extractor, parse::Parser};
+use truehd::{process::{decode::Decoder, extract::Extractor, parse::Parser}, utils::errors::ExtractError};
 
 pub mod disc_scan;
 pub mod clpi;
@@ -221,6 +221,7 @@ impl TrueHdStreamValidator {
         while let Some(extracted) = self.extractor.next() {
             let frame = match extracted {
                 Ok(frame) => frame,
+                Err(ExtractError::InsufficientData) => break,
                 Err(_error) => {
                     self.parse_errors += 1;
                     continue;
