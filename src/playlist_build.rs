@@ -8,10 +8,10 @@ use serde::{Deserialize, Serialize};
 use std::{fs, path::{Path, PathBuf}};
 
 use crate::{
-    ac3_timeline_from_frames, assemble_selected_track, demux_pid, find_ac3_candidates,
+    ac3_timeline_from_frames, assemble_interleaved_track, assemble_selected_track, demux_pid, find_ac3_candidates,
     inspect_truehd, plan_playlist_frames, scan_disc_folder, split_mixed_clip,
     trim_playitem_timeline, truehd_timeline_from_frames, AssembledTrackReport,
-    DiscScanReport, PlaylistFrameSelectionPlan, PTS_SUBTICKS_PER_TICK,
+    DiscScanReport, InterleavedTrackReport, PlaylistFrameSelectionPlan, PTS_SUBTICKS_PER_TICK,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -205,21 +205,79 @@ pub fn build_playlist_candidates(
         fs::write(path, &assembled.bytes).with_context(|| format!("writing {}", path.display()))?;
     }
 
+    let interleaved_assembled = if let (Some(plan), Some(_)) = (&ac3_plan, &ac3_assembled) {
+        Some(assemble_interleaved_track(
+            &truehd_timelines, &truehd_plan, &ac3_timelines, plan,
+        )?)
+    } else {
+        None
+    };
+    if matches!(audio_layout, "interleaved" | "both") {
+        ensure!(interleaved_assembled.is_some(),
+            "interleaved output was requested, but the playlist has no AC-3 core");
+    }
+
     let truehd_sync = sync_ms(&truehd_assembled.report);
     let ac3_sync = ac3_assembled.as_ref().map(|track| sync_ms(&track.report));
-    let mut mkvmerge_command = format!(
-        "mkvmerge --timestamp-scale -1 -o output.mkv video.mkv --sync 0:{truehd_sync:.6} {}",
-        truehd_output_path.display()
-    );
-    if let (Some(sync), Some(path)) = (ac3_sync, &ac3_output_path) {
-        mkvmerge_command.push_str(&format!(" --sync 0:{sync:.6} {}", path.display()));
-    }
+    let interleaved_sync = interleaved_assembled.as_ref().map(|track| {
+        track.report.initial_offset_90khz_subticks as f64
+            / (90.0 * PTS_SUBTICKS_PER_TICK as f64)
+    });
+
+    let write_separate = matches!(audio_layout, "separate" | "both");
+    let write_interleaved = matches!(audio_layout, "interleaved" | "both");
+    let truehd_output = if write_separate {
+        fs::write(&truehd_output_path, &truehd_assembled.bytes)
+            .with_context(|| format!("writing {}", truehd_output_path.display()))?;
+        Some(truehd_output_path.display().to_string())
+    } else { None };
+    let ac3_output = if write_separate {
+        if let (Some(assembled), Some(path)) = (&ac3_assembled, &ac3_output_path) {
+            fs::write(path, &assembled.bytes)
+                .with_context(|| format!("writing {}", path.display()))?;
+            Some(path.display().to_string())
+        } else { None }
+    } else { None };
+    let interleaved_output_path = output_dir.join("playlist.interleaved.thd");
+    let interleaved_output = if write_interleaved {
+        let assembled = interleaved_assembled.as_ref().context("interleaved output was requested but not assembled")?;
+        fs::write(&interleaved_output_path, &assembled.bytes)
+            .with_context(|| format!("writing {}", interleaved_output_path.display()))?;
+        Some(interleaved_output_path.display().to_string())
+    } else { None };
+
+    let mkvmerge_command = if let (Some(sync), Some(path)) = (interleaved_sync, &interleaved_output) {
+        if audio_layout == "interleaved" {
+            format!("mkvmerge --timestamp-scale -1 -o output.mkv video.mkv --sync 0:{sync:.6} {path}")
+        } else {
+            let mut command = format!(
+                "mkvmerge --timestamp-scale -1 -o output.mkv video.mkv --sync 0:{truehd_sync:.6} {}",
+                truehd_output.as_deref().unwrap_or("")
+            );
+            if let (Some(ac3_sync), Some(ac3_path)) = (ac3_sync, &ac3_output) {
+                command.push_str(&format!(" --sync 0:{ac3_sync:.6} {ac3_path}"));
+            }
+            command
+        }
+    } else {
+        let mut command = format!(
+            "mkvmerge --timestamp-scale -1 -o output.mkv video.mkv --sync 0:{truehd_sync:.6} {}",
+            truehd_output.as_deref().unwrap_or("")
+        );
+        if let (Some(sync), Some(path)) = (ac3_sync, &ac3_output) {
+            command.push_str(&format!(" --sync 0:{sync:.6} {path}"));
+        }
+        command
+    };
 
     Ok(PlaylistBuildReport {
         disc_scan: scan,
         play_items: play_item_reports,
-        truehd_output: truehd_output_path.display().to_string(),
-        ac3_output: ac3_output_path.map(|path| path.display().to_string()),
+        truehd_output,
+        ac3_output,
+        interleaved_output,
+        interleaved_assembly: interleaved_assembled.map(|track| track.report),
+        interleaved_mkvmerge_sync_ms: interleaved_sync,
         truehd_plan,
         ac3_plan,
         truehd_assembly: truehd_assembled.report,
@@ -230,6 +288,6 @@ pub fn build_playlist_candidates(
         truehd_mkvmerge_sync_ms: truehd_sync,
         ac3_mkvmerge_sync_ms: ac3_sync,
         mkvmerge_command,
-        warning: "candidate streams only: TrueHD restart-header/lossless-check repair, reference PCM comparison and player interoperability have not been validated".to_string(),
+        warning: "candidate streams only: TrueHD restart-header/lossless-check repair, reference PCM comparison and player interoperability have not been validated; interleaved elementary-stream ordering is timestamp-derived and has not yet been validated against a real-disc reference stream".to_string(),
     })
 }
