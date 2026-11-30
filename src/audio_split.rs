@@ -389,10 +389,12 @@ mod tests {
     #[test]
     fn handles_unsorted_truehd_ranges() {
         let h = header(0, 0, 8);
-        let mut bytes = vec![0u8; 320];
+        let mut bytes = vec![0u8; 640];
         bytes[16..24].copy_from_slice(&h);
-        bytes[200..208].copy_from_slice(&h);
+        bytes[400..408].copy_from_slice(&h);
+        // The ranges are intentionally unsorted. Neither overlaps the
+        // candidate frame at offset 400.
         let candidates = find_ac3_candidates(&bytes, &[(240, 280), (0, 128)]);
-        assert_eq!(candidates.iter().map(|candidate| candidate.offset).collect::<Vec<_>>(), vec![200]);
+        assert_eq!(candidates.iter().map(|candidate| candidate.offset).collect::<Vec<_>>(), vec![400]);
     }
 }
