@@ -33,7 +33,21 @@ enum Command {
     Extract { disc_root: PathBuf, playlist: PathBuf, #[arg(short, long)] output_dir: PathBuf,
         #[arg(long, default_value_t = 0)] pes_prefix: usize, #[arg(long)] json: Option<PathBuf> },
     /// Build playlist-level separate TrueHD and AC-3 candidate tracks for mkvmerge.
-    Build { disc_root: PathBuf, playlist: PathBuf, #[arg(short, long)] output_dir: PathBuf, #[arg(long, default_value_t = 0)] pes_prefix: usize, #[arg(long)] json: Option<PathBuf> },
+    /// Process the selected playlist and extract playlist-level candidate audio tracks.
+    Process { disc_root: PathBuf, playlist: PathBuf, #[arg(short, long)] output_dir: PathBuf, #[arg(long, default_value_t = 0)] pes_prefix: usize, #[arg(long)] json: Option<PathBuf> },
+}
+
+
+/// Resolve a playlist identifier, filename, or explicit path.
+fn resolve_playlist_argument(disc_root: &std::path::Path, playlist: &std::path::Path) -> PathBuf {
+    let raw = playlist.to_string_lossy();
+    if !raw.is_empty() && raw.chars().all(|c| c.is_ascii_digit()) {
+        return disc_root.join("BDMV").join("PLAYLIST").join(format!("{raw}.mpls"));
+    }
+    if playlist.extension().is_none() {
+        return playlist.with_extension("mpls");
+    }
+    playlist.to_path_buf()
 }
 
 fn parse_pid(s: &str) -> Result<u16, String> {
@@ -61,6 +75,7 @@ fn run() -> Result<()> {
             }
         }
         Command::Scan { disc_root, playlist, json } => {
+            let playlist = resolve_playlist_argument(&disc_root, &playlist);
             let report = scan_disc_folder(&disc_root, &playlist)?;
             println!("Selected playlist: {}", report.playlist_path);
             println!("PlayItems: {}; unique clips: {}", report.play_item_count, report.unique_clip_count);
@@ -423,7 +438,8 @@ fn run() -> Result<()> {
             }
             if let Some(path) = json { write_json(&extracted, &path)?; }
         }
-        Command::Build { disc_root, playlist, output_dir, pes_prefix, json } => {
+        Command::Process { disc_root, playlist, output_dir, pes_prefix, json } => {
+            let playlist = resolve_playlist_argument(&disc_root, &playlist);
             let report = build_playlist_candidates(&disc_root, &playlist, &output_dir, pes_prefix)?;
             let report_path = json.unwrap_or_else(|| output_dir.join("build-report.json"));
             write_json(&report, &report_path)?;
