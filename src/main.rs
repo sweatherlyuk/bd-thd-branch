@@ -61,6 +61,15 @@ fn run() -> Result<()> {
                     item.in_time_45khz, item.out_time_45khz, item.connection_condition);
                 println!("    playlist TrueHD PIDs: {:?}; CLPI TrueHD PIDs: {:?}; matched: {:?}",
                     item.playlist_truehd_pids, item.clpi_truehd_pids, item.matched_truehd_pids);
+                println!("    STC start SPN: {:?}; CPI EP_map PIDs: {:?}",
+                    item.stc_start_spn, item.ep_map_pids);
+                for lookup in &item.truehd_ep_lookups {
+                    println!("    PID 0x{:04x} EP_map in={:?} out={:?}",
+                        lookup.pid, lookup.in_access_point, lookup.out_access_point);
+                }
+                if let Some(error) = &item.ep_map_error {
+                    println!("    EP_map resolution warning: {error}");
+                }
                 if let Some(error) = &item.clpi_error {
                     println!("    CLPI parse warning: {error}");
                 }
