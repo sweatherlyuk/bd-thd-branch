@@ -2,7 +2,7 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, fs, path::{Path, PathBuf}};
 
-use crate::{load_mpls, parse_clpi, truehd_pids};
+use crate::{discover_truehd_pids, load_mpls, parse_clpi, truehd_pids};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscPlayItemReport {
@@ -102,7 +102,7 @@ pub fn scan_disc_folder(disc_root: &Path, supplied_playlist: &Path) -> Result<Di
                         pids.sort_unstable(); pids.dedup();
                         let mut playlist_pids = playlist_truehd_pids.clone();
                         playlist_pids.sort_unstable(); playlist_pids.dedup();
-                        let matched = playlist_pids.iter().copied().filter(|pid| pids.contains(pid)).collect();
+                        let matched = discover_truehd_pids(&item.streams, &info);
                         (Some(info.programs.len()), pids, matched, None)
                     }
                     Err(error) => (None, Vec::new(), Vec::new(), Some(format!("{error:#}"))),
