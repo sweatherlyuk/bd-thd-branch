@@ -105,7 +105,7 @@ pub fn parse_cpi(data: &[u8], offset: u32) -> Result<Option<CpiInfo>> {
     p += 1; // reserved byte
     let count = *data.get(p).filter(|_| p < end).context("truncated CPI stream count")? as usize;
     p += 1;
-    ensure!(count <= (end - p) / 12, "CPI stream directory exceeds section bounds");
+    ensure!(count <= (end - p) / 13, "CPI stream directory exceeds section bounds");
     let ep_map_base = start.checked_add(6).context("CPI map base overflow")?;
     let mut dirs = Vec::with_capacity(count);
     for _ in 0..count {
@@ -188,7 +188,7 @@ mod tests {
             cpi.extend_from_slice(&(0x1100u16 + i as u16).to_be_bytes());
             cpi.extend_from_slice(&[0, 1]); // reserved bits + EP stream type
             cpi.extend_from_slice(&1u16.to_be_bytes()); // one coarse
-            cpi.extend_from_slice(&2u8.to_be_bytes()); // two fine
+            cpi.push(0); // high byte of 18-bit fine count\n            cpi.push(0); // low byte follows below
             cpi.push(0);
             cpi.push(0);
             cpi.extend_from_slice(&0u32.to_be_bytes()); // patched map offset
@@ -197,7 +197,7 @@ mod tests {
         for i in 0..count {
             let map_start = cpi.len();
             let relative = map_start - map_base;
-            let dir = directory_start + i * 12 + 8;
+            let dir = directory_start + i * 13 + 9;
             cpi[dir..dir + 4].copy_from_slice(&(relative as u32).to_be_bytes());
             cpi.extend_from_slice(&20u32.to_be_bytes()); // map length
             cpi.extend_from_slice(&16u32.to_be_bytes()); // fine table relative to map
