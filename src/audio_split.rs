@@ -83,12 +83,72 @@ pub fn find_ac3_candidates(data: &[u8], truehd_ranges: &[(usize, usize)]) -> Vec
     found
 }
 
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrueHdRange {
+    pub offset: usize,
+    pub length: usize,
+    pub major_sync: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MixedAudioInspection {
+    pub truehd_access_units: Vec<TrueHdRange>,
+    pub ac3_candidates: Vec<Ac3Candidate>,
+    pub extractor_errors: usize,
+    pub note: String,
+}
+
+/// Inspect a combined PID elementary payload using truehdd's validated AU extractor,
+/// then look for header/length-valid AC-3 candidates outside those AU ranges.
+///
+/// This is deliberately an inspection API, not a corrected-track writer: the AC-3
+/// candidate parser does not validate both AC-3 CRC regions, and the extractor's
+/// AU sequence alone does not establish playlist splice selection or PTS timing.
+pub fn inspect_mixed_payload(data: &[u8]) -> MixedAudioInspection {
+    use truehd::process::extract::Extractor;
+
+    let mut extractor = Extractor::default();
+    extractor.push_bytes(data);
+    let mut truehd_access_units = Vec::new();
+    let mut extractor_errors = 0usize;
+    for frame in extractor {
+        match frame {
+            Ok(frame) => truehd_access_units.push(TrueHdRange {
+                offset: frame.offset as usize,
+                length: frame.data.len(),
+                major_sync: frame.is_major_sync(),
+            }),
+            Err(_) => extractor_errors += 1,
+        }
+    }
+    let ranges: Vec<(usize, usize)> = truehd_access_units
+        .iter()
+        .map(|frame| (frame.offset, frame.offset.saturating_add(frame.length)))
+        .collect();
+    let ac3_candidates = find_ac3_candidates(data, &ranges);
+    MixedAudioInspection {
+        truehd_access_units,
+        ac3_candidates,
+        extractor_errors,
+        note: "diagnostic only: AC-3 CRC, PES timestamp provenance, playlist trimming and branch selection are not validated".to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn header(fscod: u8, code: u8, bsid: u8) -> [u8; 8] {
         [0x0b, 0x77, 0, 0, (fscod << 6) | code, bsid << 3, 0, 0]
+    }
+
+    #[test]
+    fn inspects_upstream_truehd_fixture_without_inventing_ac3_frames() {
+        let report = inspect_mixed_payload(truehd::process::EXAMPLE_DATA);
+        assert!(!report.truehd_access_units.is_empty());
+        assert!(report.ac3_candidates.is_empty());
+        assert_eq!(report.extractor_errors, 0);
     }
 
     #[test]
