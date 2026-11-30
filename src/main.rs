@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::{fs, path::PathBuf};
 
-use bd_thd_branch::{demux_pid, inspect_file, load_mpls, scan_disc_folder, write_json};
+use bd_thd_branch::{demux_pid, inspect_file, inspect_mixed_payload, load_mpls, scan_disc_folder, write_json};
 
 #[derive(Debug, Parser)]
 #[command(name = "bd-thd-branch", version, about = "Blu-ray MPLS and TrueHD seamless-branch diagnostics")]
@@ -16,6 +16,8 @@ enum Command {
     Scan { disc_root: PathBuf, playlist: PathBuf, #[arg(long)] json: Option<PathBuf> },
     /// Parse and report an extracted TrueHD elementary stream (.thd/.truehd).
     Inspect { input: PathBuf, #[arg(long, default_value_t = 0)] presentation: usize, #[arg(long)] json: Option<PathBuf> },
+    /// Inspect a combined TrueHD/AC-3 elementary payload without writing corrected tracks.
+    InspectMixed { input: PathBuf, #[arg(long)] json: Option<PathBuf> },
     /// Extract one PID's PES elementary payload from a 188-byte TS or 192-byte M2TS file.
     Demux { input: PathBuf, #[arg(long, value_parser = parse_pid)] pid: u16, #[arg(long, default_value_t = 0)] pes_prefix: usize, #[arg(short, long)] output: PathBuf, #[arg(long)] json: Option<PathBuf> },
     /// Extract the uniquely corroborated TrueHD PID from each selected PlayItem's M2TS clip.
@@ -97,6 +99,14 @@ fn run() -> Result<()> {
             }
             anyhow::ensure!(report.parse_errors == 0 && report.decode_errors == 0,
                 "TrueHD stream had parse/decode errors; see JSON report for details");
+        }
+        Command::InspectMixed { input, json } => {
+            let bytes = fs::read(&input).with_context(|| format!("reading {}", input.display()))?;
+            let report = inspect_mixed_payload(&bytes);
+            println!("TrueHD access units: {}; AC-3 header candidates: {}; extractor errors: {}",
+                report.truehd_access_units.len(), report.ac3_candidates.len(), report.extractor_errors);
+            println!("{}", report.note);
+            if let Some(path) = json { write_json(&report, &path)?; }
         }
         Command::Demux { input, pid, pes_prefix, output, json } => {
             let bytes = fs::read(&input).with_context(|| format!("reading {}", input.display()))?;
