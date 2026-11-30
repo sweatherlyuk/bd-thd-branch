@@ -23,7 +23,7 @@ pub fn frame_duration_90khz_subticks(sample_count: u32, sample_rate_hz: u32) -> 
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioFrameTiming {
-    pub pts_90khz: i64,
+    pub pts_90khz_subticks: i64,
     pub duration_90khz_subticks: i64,
 }
 
@@ -68,8 +68,8 @@ pub fn select_connection_frames(
 
     let pts_out = i128::from(out_time_45khz) * 2 * i128::from(PTS_SUBTICKS_PER_TICK);
     let pts_in = i128::from(in_time_45khz) * 2 * i128::from(PTS_SUBTICKS_PER_TICK);
-    let a_m = pts_out - i128::from(outgoing_last.pts_90khz) * i128::from(PTS_SUBTICKS_PER_TICK);
-    let b_n = pts_in - i128::from(incoming_first.pts_90khz) * i128::from(PTS_SUBTICKS_PER_TICK);
+    let a_m = pts_out - i128::from(outgoing_last.pts_90khz_subticks);
+    let b_n = pts_in - i128::from(incoming_first.pts_90khz_subticks);
 
     let process_outgoing_last = a_m > 0;
     let outgoing_excess = if process_outgoing_last {
@@ -112,9 +112,9 @@ mod tests {
         let d = 75 * PTS_SUBTICKS_PER_TICK;
         let result = select_connection_frames(
             1_000,
-            AudioFrameTiming { pts_90khz: 1_990, duration_90khz_subticks: d },
+            AudioFrameTiming { pts_90khz_subticks: 1_990 * PTS_SUBTICKS_PER_TICK, duration_90khz_subticks: d },
             1_000,
-            AudioFrameTiming { pts_90khz: 1_992, duration_90khz_subticks: d },
+            AudioFrameTiming { pts_90khz_subticks: 1_992 * PTS_SUBTICKS_PER_TICK, duration_90khz_subticks: d },
             0,
         ).unwrap();
         assert!(result.process_outgoing_previous);
@@ -131,9 +131,9 @@ mod tests {
         let d = 75 * PTS_SUBTICKS_PER_TICK;
         let result = select_connection_frames(
             1_000,
-            AudioFrameTiming { pts_90khz: 2_005, duration_90khz_subticks: d },
+            AudioFrameTiming { pts_90khz_subticks: 2_005 * PTS_SUBTICKS_PER_TICK, duration_90khz_subticks: d },
             1_000,
-            AudioFrameTiming { pts_90khz: 1_995, duration_90khz_subticks: d },
+            AudioFrameTiming { pts_90khz_subticks: 1_995 * PTS_SUBTICKS_PER_TICK, duration_90khz_subticks: d },
             73 * PTS_SUBTICKS_PER_TICK,
         ).unwrap();
         assert!(!result.process_outgoing_last);
@@ -147,9 +147,9 @@ mod tests {
         let d = 2_880 * PTS_SUBTICKS_PER_TICK;
         let result = select_connection_frames(
             10_000,
-            AudioFrameTiming { pts_90khz: 19_900, duration_90khz_subticks: d },
+            AudioFrameTiming { pts_90khz_subticks: 19_900 * PTS_SUBTICKS_PER_TICK, duration_90khz_subticks: d },
             10_000,
-            AudioFrameTiming { pts_90khz: 19_950, duration_90khz_subticks: d },
+            AudioFrameTiming { pts_90khz_subticks: 19_950 * PTS_SUBTICKS_PER_TICK, duration_90khz_subticks: d },
             0,
         ).unwrap();
         assert_eq!(result.outgoing_excess_90khz_subticks, 2_780 * PTS_SUBTICKS_PER_TICK);
@@ -168,7 +168,7 @@ mod tests {
     fn rejects_nonpositive_frame_durations() {
         assert!(select_connection_frames(
             10,
-            AudioFrameTiming { pts_90khz: 10, duration_90khz_subticks: 0 },
+            AudioFrameTiming { pts_90khz_subticks: 10 * PTS_SUBTICKS_PER_TICK, duration_90khz_subticks: 0 },
             10,
             AudioFrameTiming { pts_90khz: 10, duration_90khz_subticks: 75 },
             0,
