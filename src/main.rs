@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::{fs, path::PathBuf};
 
-use bd_thd_branch::{demux_pid, inspect_file, inspect_mixed_payload, inspect_mixed_payload_with_pts, load_mpls, scan_disc_folder, write_json};
+use bd_thd_branch::{demux_pid, inspect_file, inspect_mixed_payload, inspect_mixed_payload_with_pts, load_mpls, scan_disc_folder, split_mixed_clip, write_json};
 
 #[derive(Debug, Parser)]
 #[command(name = "bd-thd-branch", version, about = "Blu-ray MPLS and TrueHD seamless-branch diagnostics")]
@@ -18,6 +18,8 @@ enum Command {
     Inspect { input: PathBuf, #[arg(long, default_value_t = 0)] presentation: usize, #[arg(long)] json: Option<PathBuf> },
     /// Inspect a combined TrueHD/AC-3 elementary payload without writing corrected tracks.
     InspectMixed { input: PathBuf, #[arg(long)] json: Option<PathBuf> },
+    /// Split one extracted clip into per-clip THD and AC3 elementary streams (not playlist-corrected).
+    SplitClip { input: PathBuf, #[arg(short, long)] output_dir: PathBuf, #[arg(long)] json: Option<PathBuf> },
     /// Extract one PID's PES elementary payload from a 188-byte TS or 192-byte M2TS file.
     Demux { input: PathBuf, #[arg(long, value_parser = parse_pid)] pid: u16, #[arg(long, default_value_t = 0)] pes_prefix: usize, #[arg(short, long)] output: PathBuf, #[arg(long)] json: Option<PathBuf> },
     /// Extract the uniquely corroborated TrueHD PID from each selected PlayItem's M2TS clip.
@@ -107,6 +109,37 @@ fn run() -> Result<()> {
                 report.truehd_access_units.len(), report.ac3_candidates.len(), report.extractor_errors);
             println!("{}", report.note);
             if let Some(path) = json { write_json(&report, &path)?; }
+        }
+        Command::SplitClip { input, output_dir, json } => {
+            let bytes = fs::read(&input).with_context(|| format!("reading {}", input.display()))?;
+            let split = split_mixed_clip(&bytes, &[]);
+            let split = split.with_context(|| format!("splitting mixed elementary payload {}", input.display()))?;
+            fs::create_dir_all(&output_dir)
+                .with_context(|| format!("creating output directory {}", output_dir.display()))?;
+            let stem = input.file_stem().and_then(|value| value.to_str()).unwrap_or("clip");
+            let truehd_output = output_dir.join(format!("{stem}.thd"));
+            fs::write(&truehd_output, &split.truehd_bytes)
+                .with_context(|| format!("writing {}", truehd_output.display()))?;
+            let ac3_output = if split.ac3_bytes.is_empty() {
+                None
+            } else {
+                let path = output_dir.join(format!("{stem}.ac3"));
+                fs::write(&path, &split.ac3_bytes)
+                    .with_context(|| format!("writing {}", path.display()))?;
+                Some(path)
+            };
+            println!("Wrote per-clip TrueHD {} ({} bytes); AC-3: {}",
+                truehd_output.display(), split.truehd_bytes.len(),
+                ac3_output.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "no CRC-valid core frames found".to_string()));
+            if let Some(path) = json {
+                write_json(&serde_json::json!({
+                    "input": input,
+                    "truehd_output": truehd_output,
+                    "ac3_output": ac3_output,
+                    "split_report": split.report,
+                    "warning": "per-clip split only; not MPLS-trimmed, branch-corrected, or ready to mux as a playlist track"
+                }), &path)?;
+            }
         }
         Command::Demux { input, pid, pes_prefix, output, json } => {
             let bytes = fs::read(&input).with_context(|| format!("reading {}", input.display()))?;
