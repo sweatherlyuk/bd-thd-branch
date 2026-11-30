@@ -149,3 +149,187 @@ mod tests {
         assert_eq!(assembled.report.initial_offset_90khz_subticks, 0);
     }
 }
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterleavedTrackReport {
+    pub play_item_count: usize,
+    pub selected_truehd_frame_count: usize,
+    pub selected_ac3_frame_count: usize,
+    pub output_bytes: usize,
+    /// First emitted frame PTS minus the first PlayItem IN_TIME, in 1/1568th 90 kHz ticks.
+    pub initial_offset_90khz_subticks: i64,
+    pub ordering: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct AssembledInterleavedTrack {
+    pub bytes: Vec<u8>,
+    pub report: InterleavedTrackReport,
+}
+
+struct InterleavedFrame {
+    pts: i64,
+    play_item_index: usize,
+    source_offset: u64,
+    codec_order: u8,
+    bytes: Vec<u8>,
+}
+
+/// Merge independently selected TrueHD AUs and AC-3 core frames into one
+/// elementary stream, ordered by reconstructed presentation timestamps.
+/// Equal-PTS frames from the same source PlayItem retain their original .es
+/// byte order. Source ranges must not overlap.
+pub fn assemble_interleaved_track(
+    truehd_timelines: &[PlayItemAudioTimeline],
+    truehd_plan: &PlaylistFrameSelectionPlan,
+    ac3_timelines: &[PlayItemAudioTimeline],
+    ac3_plan: &PlaylistFrameSelectionPlan,
+) -> Result<AssembledInterleavedTrack> {
+    ensure!(!truehd_timelines.is_empty(), "no TrueHD PlayItem timelines supplied");
+    ensure!(truehd_timelines.len() == ac3_timelines.len(),
+        "TrueHD and AC-3 timeline counts differ");
+    ensure!(truehd_timelines.len() == truehd_plan.play_items.len()
+        && ac3_timelines.len() == ac3_plan.play_items.len(),
+        "timeline and selection-plan counts do not match");
+
+    let first_truehd_index = *truehd_plan.play_items[0].selected_frame_indices.first()
+        .context("TrueHD plan selected no first frame for the first PlayItem")?;
+    let first_ac3_index = *ac3_plan.play_items[0].selected_frame_indices.first()
+        .context("AC-3 plan selected no first frame for the first PlayItem")?;
+    let first_truehd = truehd_timelines[0].frames.get(first_truehd_index)
+        .context("first selected TrueHD frame index is out of range")?;
+    let first_ac3 = ac3_timelines[0].frames.get(first_ac3_index)
+        .context("first selected AC-3 frame index is out of range")?;
+    let first_pts = first_truehd.pts_90khz_subticks.min(first_ac3.pts_90khz_subticks);
+    let first_in_pts = i128::from(truehd_timelines[0].in_time_45khz) * 2
+        * i128::from(crate::PTS_SUBTICKS_PER_TICK);
+    let initial_offset = i64::try_from(i128::from(first_pts) - first_in_pts)
+        .context("initial interleaved audio offset exceeds signed 64-bit range")?;
+
+    let mut frames = Vec::new();
+    let mut truehd_count = 0usize;
+    let mut ac3_count = 0usize;
+
+    for item_index in 0..truehd_timelines.len() {
+        let truehd_timeline = &truehd_timelines[item_index];
+        let ac3_timeline = &ac3_timelines[item_index];
+        let truehd_selection = &truehd_plan.play_items[item_index];
+        let ac3_selection = &ac3_plan.play_items[item_index];
+
+        ensure!(truehd_timeline.clip_id == ac3_timeline.clip_id
+            && truehd_timeline.play_item_index == ac3_timeline.play_item_index,
+            "TrueHD/AC-3 timeline mismatch at PlayItem {}", item_index + 1);
+        ensure!(truehd_selection.clip_id == truehd_timeline.clip_id
+            && ac3_selection.clip_id == ac3_timeline.clip_id
+            && truehd_selection.play_item_index == truehd_timeline.play_item_index
+            && ac3_selection.play_item_index == ac3_timeline.play_item_index,
+            "timeline/plan clip mismatch at PlayItem {}", item_index + 1);
+        let truehd_path = truehd_timeline.source_path.as_ref()
+            .with_context(|| format!("TrueHD PlayItem {} has no source_path", item_index + 1))?;
+        let ac3_path = ac3_timeline.source_path.as_ref()
+            .with_context(|| format!("AC-3 PlayItem {} has no source_path", item_index + 1))?;
+        ensure!(truehd_path == ac3_path,
+            "TrueHD and AC-3 PlayItem {} do not reference the same combined source payload",
+            item_index + 1);
+        let source = fs::read(truehd_path)
+            .with_context(|| format!("reading source elementary payload {}", truehd_path.display()))?;
+        let playlist_index = truehd_timeline.play_item_index.unwrap_or(item_index + 1);
+
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        for (codec_order, timeline, selection) in [
+            (0u8, truehd_timeline, truehd_selection),
+            (1u8, ac3_timeline, ac3_selection),
+        ] {
+            let mut seen = HashSet::new();
+            for &frame_index in &selection.selected_frame_indices {
+                ensure!(seen.insert(frame_index),
+                    "duplicate selected frame index in PlayItem {}", item_index + 1);
+                let frame = timeline.frames.get(frame_index)
+                    .with_context(|| format!("selected frame {} is out of range for PlayItem {}",
+                        frame_index, item_index + 1))?;
+                let start = frame.source_offset;
+                let end = start.checked_add(frame.byte_len as u64)
+                    .context("interleaved source frame range overflow")?;
+                ensure!(end <= source.len() as u64,
+                    "selected frame exceeds source file for PlayItem {}", item_index + 1);
+                ranges.push((start, end));
+                frames.push(InterleavedFrame {
+                    pts: frame.pts_90khz_subticks,
+                    play_item_index: playlist_index,
+                    source_offset: start,
+                    codec_order,
+                    bytes: source[start as usize..end as usize].to_vec(),
+                });
+                if codec_order == 0 { truehd_count += 1; } else { ac3_count += 1; }
+            }
+        }
+        ranges.sort_unstable_by_key(|range| range.0);
+        for pair in ranges.windows(2) {
+            ensure!(pair[0].1 <= pair[1].0,
+                "selected TrueHD/AC-3 frame byte ranges overlap in PlayItem {}", item_index + 1);
+        }
+    }
+
+    ensure!(truehd_count > 0, "interleaved output contains no selected TrueHD access units");
+    ensure!(ac3_count > 0, "interleaved output requires selected AC-3 core frames");
+    frames.sort_by_key(|frame| (frame.pts, frame.play_item_index, frame.source_offset, frame.codec_order));
+
+    let output_bytes = frames.iter().map(|frame| frame.bytes.len()).sum();
+    let mut output = Vec::with_capacity(output_bytes);
+    for frame in frames {
+        output.extend_from_slice(&frame.bytes);
+    }
+    ensure!(!output.is_empty(), "assembled interleaved elementary stream is empty");
+
+    Ok(AssembledInterleavedTrack {
+        report: InterleavedTrackReport {
+            play_item_count: truehd_timelines.len(),
+            selected_truehd_frame_count: truehd_count,
+            selected_ac3_frame_count: ac3_count,
+            output_bytes: output.len(),
+            initial_offset_90khz_subticks: initial_offset,
+            ordering: "frames sorted by reconstructed PTS; equal-PTS frames within a PlayItem retain source .es byte order".to_string(),
+        },
+        bytes: output,
+    })
+}
+
+    #[test]
+    fn interleaves_selected_truehd_and_ac3_frames_by_pts_and_source_order() {
+        let dir = tempdir().unwrap();
+        let source_path = dir.path().join("mixed.es");
+        fs::write(&source_path, [1, 2, 3, 4, 5, 6]).unwrap();
+        let timeline = |frames: Vec<PlaylistAudioFrame>| PlayItemAudioTimeline {
+            clip_id: "clip".into(),
+            play_item_index: Some(1),
+            connection_condition: Some(5),
+            source_path: Some(source_path.clone()),
+            in_time_45khz: 0,
+            out_time_45khz: 1,
+            frames,
+        };
+        let truehd = vec![timeline(vec![
+            PlaylistAudioFrame { source_offset: 0, byte_len: 2, pts_90khz_subticks: 0, duration_90khz_subticks: 2 },
+            PlaylistAudioFrame { source_offset: 4, byte_len: 2, pts_90khz_subticks: 2, duration_90khz_subticks: 2 },
+        ])];
+        let ac3 = vec![timeline(vec![
+            PlaylistAudioFrame { source_offset: 2, byte_len: 2, pts_90khz_subticks: 0, duration_90khz_subticks: 4 },
+        ])];
+        let plan = |indices: Vec<usize>| PlaylistFrameSelectionPlan {
+            play_items: vec![PlayItemFrameSelection {
+                clip_id: "clip".into(),
+                play_item_index: Some(1),
+                selected_frame_indices: indices,
+                dropped_frame_indices: Vec::new(),
+            }],
+            connections: Vec::new(),
+            total_excess_before_90khz_subticks: 0,
+            total_excess_after_90khz_subticks: 0,
+        };
+        let merged = assemble_interleaved_track(&truehd, &plan(vec![0, 1]), &ac3, &plan(vec![0])).unwrap();
+        assert_eq!(merged.bytes, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(merged.report.selected_truehd_frame_count, 2);
+        assert_eq!(merged.report.selected_ac3_frame_count, 1);
+    }
+
