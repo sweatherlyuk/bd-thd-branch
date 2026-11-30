@@ -249,6 +249,7 @@ pub struct DemuxReport {
     pub transport_errors: u64,
     pub pts_90khz: Vec<u64>,
     /// Per-PES elementary payload ranges, retaining PTS association for AU mapping.
+    #[serde(default)]
     pub pes_segments: Vec<PesSegment>,
 }
 
