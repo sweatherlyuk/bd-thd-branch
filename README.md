@@ -29,16 +29,16 @@ cargo build --release
 
 The binary supports Windows and Linux.
 
-### Build candidate tracks
+### Process playlist audio
 
-The user must supply the intended playlist explicitly:
+The user must supply the intended playlist explicitly. Use its numeric identifier (e.g. `00001`) or the filename (`00001.mpls`); a numeric identifier is resolved under `BDMV/PLAYLIST`:
 
 ```sh
 # Linux
-bd-thd-branch build /media/mydisc 00001.mpls --output-dir build-output --json build-output/build-report.json
+bd-thd-branch process /media/mydisc 00001 --output-dir process-output --json process-output/process-report.json
 
 # Windows
-bd-thd-branch build "D:/Rips/MyDisc" 00001.mpls --output-dir build-output --json build-output/build-report.json
+bd-thd-branch process "D:/Rips/MyDisc" 00001 --output-dir process-output --json process-output/process-report.json
 ```
 
 If the Blu-ray PES payload has a private prefix, pass `--pes-prefix N` only when that prefix length has been independently identified. The tool does not guess it.
@@ -48,7 +48,7 @@ On success, the output directory contains:
 - `playlist.thd` — playlist-level TrueHD candidate.
 - `playlist.ac3` — playlist-level AC-3 candidate, when the interleaved core is present in every PlayItem.
 - Per-PlayItem `.es`, `.thd`, and optional `.ac3` files, plus `.pes.json`, `.item.json`, and `.split.json` diagnostic reports.
-- `build-report.json` — frame selection, validation warnings, and recommended MKVToolNix sync offsets.
+- `process-report.json` — frame selection, validation warnings, and recommended MKVToolNix sync offsets.
 
 The build fails closed on ambiguous TrueHD PIDs, incomplete or unknown frame timing, discontinuous per-clip timelines, unsupported non-seamless joins, or inconsistent AC-3 core presence across PlayItems.
 
