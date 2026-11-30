@@ -117,3 +117,42 @@ pub fn parse_clpi(data: &[u8]) -> Result<ClpiInfo> {
 pub fn truehd_pids(info: &ClpiInfo) -> Vec<&ClpiStream> {
     info.programs.iter().flat_map(|p| p.streams.iter()).filter(|s| s.coding_type == 0x83).collect()
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn parses_program_stream_and_truehd_pid() {
+        let mut data = vec![0u8; 40];
+        data[0..4].copy_from_slice(b"HDMV");
+        data[4..8].copy_from_slice(b"0200");
+        data[12..16].copy_from_slice(&40u32.to_be_bytes());
+        let mut section = Vec::new();
+        section.extend_from_slice(&[0, 0, 0, 0]); // section length placeholder
+        section.extend_from_slice(&[0, 1]); // reserved, one program
+        section.extend_from_slice(&100u32.to_be_bytes());
+        section.extend_from_slice(&0x1000u16.to_be_bytes());
+        section.extend_from_slice(&[1, 0]); // one stream, zero groups
+        section.extend_from_slice(&0x1100u16.to_be_bytes());
+        section.push(17); // StreamCodingInfo length, including coding_type
+        section.push(0x83); // TrueHD
+        section.extend_from_slice(&[0x11, b'e', b'n', b'g']);
+        section.extend_from_slice(&[0u8; 13]);
+        let length = (section.len() - 4) as u32;
+        section[0..4].copy_from_slice(&length.to_be_bytes());
+        data.extend_from_slice(&section);
+        let parsed = parse_clpi(&data).unwrap();
+        assert_eq!(parsed.programs.len(), 1);
+        assert_eq!(parsed.programs[0].streams[0].pid, 0x1100);
+        assert_eq!(truehd_pids(&parsed).iter().map(|s| s.pid).collect::<Vec<_>>(), vec![0x1100]);
+    }
+    #[test]
+    fn rejects_truncated_program_info() {
+        let mut data = vec![0u8; 40];
+        data[0..4].copy_from_slice(b"HDMV");
+        data[4..8].copy_from_slice(b"0100");
+        data[12..16].copy_from_slice(&39u32.to_be_bytes());
+        assert!(parse_clpi(&data).is_err());
+    }
+}
