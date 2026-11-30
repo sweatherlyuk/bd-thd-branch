@@ -2,7 +2,7 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, fs, path::{Path, PathBuf}};
 
-use crate::load_mpls;
+use crate::{load_mpls, parse_clpi, truehd_pids};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscPlayItemReport {
@@ -17,6 +17,11 @@ pub struct DiscPlayItemReport {
     pub clpi_path: String,
     pub clpi_exists: bool,
     pub clpi_bytes: Option<u64>,
+    pub clpi_program_count: Option<usize>,
+    pub playlist_truehd_pids: Vec<u16>,
+    pub clpi_truehd_pids: Vec<u16>,
+    pub matched_truehd_pids: Vec<u16>,
+    pub clpi_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,6 +90,24 @@ pub fn scan_disc_folder(disc_root: &Path, supplied_playlist: &Path) -> Result<Di
         let clpi_meta = fs::metadata(&clpi).ok().filter(|m| m.is_file());
         if stream_meta.is_none() { missing_stream_count += 1; }
         if clpi_meta.is_none() { missing_clpi_count += 1; }
+        let playlist_truehd_pids: Vec<u16> = item.streams.iter()
+            .filter(|s| matches!(s.category.as_str(), "primary_audio" | "secondary_audio") && s.coding_type == Some(0x83))
+            .filter_map(|s| s.pid).collect();
+        let (clpi_program_count, clpi_truehd_pids, matched_truehd_pids, clpi_error) =
+            if clpi_meta.is_some() {
+                match fs::read(&clpi).with_context(|| format!("reading {}", clpi.display()))
+                    .and_then(|bytes| parse_clpi(&bytes)) {
+                    Ok(info) => {
+                        let mut pids: Vec<u16> = truehd_pids(&info).into_iter().map(|s| s.pid).collect();
+                        pids.sort_unstable(); pids.dedup();
+                        let mut playlist_pids = playlist_truehd_pids.clone();
+                        playlist_pids.sort_unstable(); playlist_pids.dedup();
+                        let matched = playlist_pids.iter().copied().filter(|pid| pids.contains(pid)).collect();
+                        (Some(info.programs.len()), pids, matched, None)
+                    }
+                    Err(error) => (None, Vec::new(), Vec::new(), Some(format!("{error:#}"))),
+                }
+            } else { (None, Vec::new(), Vec::new(), None) };
         items.push(DiscPlayItemReport {
             index: item.index,
             clip_id: item.clip_id.clone(),
@@ -97,6 +120,11 @@ pub fn scan_disc_folder(disc_root: &Path, supplied_playlist: &Path) -> Result<Di
             clpi_path: clpi.display().to_string(),
             clpi_exists: clpi_meta.is_some(),
             clpi_bytes: clpi_meta.map(|m| m.len()),
+            clpi_program_count,
+            playlist_truehd_pids,
+            clpi_truehd_pids,
+            matched_truehd_pids,
+            clpi_error,
         });
     }
 
