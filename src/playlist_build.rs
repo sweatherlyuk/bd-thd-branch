@@ -1,6 +1,6 @@
 //! One-command candidate playlist track builder.
 //!
-//! Produces separate TrueHD and AC-3 candidate elementary streams (output mode B).
+//! Produces separate, interleaved, or both candidate elementary-stream layouts.
 //! It never patches TrueHD restart headers or claims reference/player correctness.
 
 use anyhow::{ensure, Context, Result};
@@ -20,10 +20,11 @@ pub struct BuiltPlayItemReport {
     pub clip_id: String,
     pub connection_condition: u8,
     pub pid: u16,
-    pub es_path: String,
-    pub pes_report_path: String,
-    pub item_report_path: String,
-    pub truehd_clip_path: String,
+    pub es_path: Option<String>,
+    pub pes_report_path: Option<String>,
+    pub item_report_path: Option<String>,
+    pub split_report_path: Option<String>,
+    pub truehd_clip_path: Option<String>,
     pub ac3_clip_path: Option<String>,
     pub truehd_frames: usize,
     pub ac3_frames: usize,
@@ -34,9 +35,14 @@ pub struct BuiltPlayItemReport {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlaylistBuildReport {
     pub disc_scan: DiscScanReport,
+    pub audio_layout: String,
+    pub debug_files_retained: bool,
     pub play_items: Vec<BuiltPlayItemReport>,
-    pub truehd_output: String,
+    pub truehd_output: Option<String>,
     pub ac3_output: Option<String>,
+    pub interleaved_output: Option<String>,
+    pub interleaved_assembly: Option<InterleavedTrackReport>,
+    pub interleaved_mkvmerge_sync_ms: Option<f64>,
     pub truehd_plan: PlaylistFrameSelectionPlan,
     pub ac3_plan: Option<PlaylistFrameSelectionPlan>,
     pub truehd_assembly: AssembledTrackReport,
@@ -69,17 +75,37 @@ fn validate_ac3(bytes: &[u8]) -> Result<usize> {
     Ok(frames.len())
 }
 
-/// Build playlist-level separate TrueHD and AC-3 candidate streams for an explicitly
-/// selected MPLS. All source files must already be accessible extracted BDMV content.
+/// Build playlist-level candidate elementary streams for an explicitly selected MPLS.
+/// Intermediate diagnostics are retained only when `debug` is true.
 pub fn build_playlist_candidates(
     disc_root: &Path,
     playlist: &Path,
     output_dir: &Path,
     pes_prefix: usize,
+    audio_layout: &str,
+    debug: bool,
 ) -> Result<PlaylistBuildReport> {
+    ensure!(matches!(audio_layout, "separate" | "interleaved" | "both"),
+        "invalid audio layout {audio_layout:?}; expected separate, interleaved, or both");
     let scan = scan_disc_folder(disc_root, playlist)?;
     fs::create_dir_all(output_dir)
         .with_context(|| format!("creating output directory {}", output_dir.display()))?;
+
+    // The assembler reads source byte ranges back from disk. Keep temporary
+    // elementary payloads alive until every selected track has been assembled,
+    // but do not leave them in the user's output directory unless --debug is set.
+    let temporary_working_directory = if debug {
+        None
+    } else {
+        Some(tempfile::Builder::new()
+            .prefix(".bd-thd-branch-work-")
+            .tempdir_in(output_dir)
+            .context("creating temporary processing directory")?)
+    };
+    let working_dir = temporary_working_directory
+        .as_ref()
+        .map(|directory| directory.path())
+        .unwrap_or(output_dir);
 
     let mut truehd_timelines = Vec::with_capacity(scan.items.len());
     let mut ac3_timelines = Vec::with_capacity(scan.items.len());
@@ -106,31 +132,45 @@ pub fn build_playlist_candidates(
             item.index, demux_report.transport_errors);
 
         let stem = format!("{:03}-clip-{}-pid-{:04x}", item.index, item.clip_id, pid);
-        let es_path = output_dir.join(format!("{stem}.es"));
+        let es_path = working_dir.join(format!("{stem}.es"));
         let pes_report_path = output_dir.join(format!("{stem}.pes.json"));
         let item_report_path = output_dir.join(format!("{stem}.item.json"));
+        let split_report_path = output_dir.join(format!("{stem}.split.json"));
         fs::write(&es_path, &es)?;
-        crate::write_json(&demux_report, &pes_report_path)?;
-        crate::write_json(&serde_json::json!({
-            "play_item_index": item.index,
-            "clip_id": item.clip_id,
-            "connection_condition": item.connection_condition,
-            "in_time_45khz": item.in_time_45khz,
-            "out_time_45khz": item.out_time_45khz
-        }), &item_report_path)?;
+        if debug {
+            crate::write_json(&demux_report, &pes_report_path)?;
+            crate::write_json(&serde_json::json!({
+                "play_item_index": item.index,
+                "clip_id": item.clip_id,
+                "connection_condition": item.connection_condition,
+                "in_time_45khz": item.in_time_45khz,
+                "out_time_45khz": item.out_time_45khz
+            }), &item_report_path)?;
+        }
 
         let split = split_mixed_clip(&es, &demux_report.pes_segments)
             .with_context(|| format!("splitting mixed audio for PlayItem {}", item.index))?;
         let truehd_clip_path = output_dir.join(format!("{stem}.thd"));
-        fs::write(&truehd_clip_path, &split.truehd_bytes)?;
+        if debug {
+            fs::write(&truehd_clip_path, &split.truehd_bytes)?;
+        }
         let has_ac3 = !split.ac3_bytes.is_empty();
-        let ac3_clip_path = if has_ac3 {
+        let ac3_clip_path = if has_ac3 && debug {
             let path = output_dir.join(format!("{stem}.ac3"));
             fs::write(&path, &split.ac3_bytes)?;
             Some(path)
         } else {
             None
         };
+        if debug {
+            crate::write_json(&serde_json::json!({
+                "play_item_index": item.index,
+                "clip_id": item.clip_id,
+                "split_report": split.report,
+                "truehd_bytes": split.truehd_bytes.len(),
+                "ac3_bytes": split.ac3_bytes.len()
+            }), &split_report_path)?;
+        }
         if let Some(previous) = ac3_presence {
             ensure!(previous == has_ac3,
                 "AC-3 core presence differs between PlayItems; refusing to assemble an incomplete playlist AC-3 track");
@@ -172,10 +212,11 @@ pub fn build_playlist_candidates(
             clip_id: item.clip_id.clone(),
             connection_condition: item.connection_condition,
             pid,
-            es_path: es_path.display().to_string(),
-            pes_report_path: pes_report_path.display().to_string(),
-            item_report_path: item_report_path.display().to_string(),
-            truehd_clip_path: truehd_clip_path.display().to_string(),
+            es_path: debug.then(|| es_path.display().to_string()),
+            pes_report_path: debug.then(|| pes_report_path.display().to_string()),
+            item_report_path: debug.then(|| item_report_path.display().to_string()),
+            split_report_path: debug.then(|| split_report_path.display().to_string()),
+            truehd_clip_path: debug.then(|| truehd_clip_path.display().to_string()),
             ac3_clip_path: ac3_clip_path.map(|path| path.display().to_string()),
             truehd_frames: split.report.truehd_access_units.len(),
             ac3_frames: split.report.ac3_frames.len(),
@@ -199,70 +240,66 @@ pub fn build_playlist_candidates(
             (None, None, None, None)
         };
 
-    fs::write(&truehd_output_path, &truehd_assembled.bytes)
-        .with_context(|| format!("writing {}", truehd_output_path.display()))?;
-    if let (Some(assembled), Some(path)) = (&ac3_assembled, &ac3_output_path) {
-        fs::write(path, &assembled.bytes).with_context(|| format!("writing {}", path.display()))?;
+    let write_separate = matches!(audio_layout, "separate" | "both");
+    let write_interleaved = matches!(audio_layout, "interleaved" | "both");
+    if write_interleaved {
+        ensure!(ac3_plan.is_some() && ac3_assembled.is_some(),
+            "interleaved output was requested, but the playlist has no AC-3 core");
     }
 
-    let interleaved_assembled = if let (Some(plan), Some(_)) = (&ac3_plan, &ac3_assembled) {
+    let interleaved_assembled = if write_interleaved {
         Some(assemble_interleaved_track(
-            &truehd_timelines, &truehd_plan, &ac3_timelines, plan,
+            &truehd_timelines,
+            &truehd_plan,
+            &ac3_timelines,
+            ac3_plan.as_ref().context("missing AC-3 selection plan")?,
         )?)
     } else {
         None
     };
-    if matches!(audio_layout, "interleaved" | "both") {
-        ensure!(interleaved_assembled.is_some(),
-            "interleaved output was requested, but the playlist has no AC-3 core");
-    }
 
     let truehd_sync = sync_ms(&truehd_assembled.report);
     let ac3_sync = ac3_assembled.as_ref().map(|track| sync_ms(&track.report));
-    let interleaved_sync = interleaved_assembled.as_ref().map(|track| {
-        track.report.initial_offset_90khz_subticks as f64
-            / (90.0 * PTS_SUBTICKS_PER_TICK as f64)
-    });
+    let interleaved_sync = interleaved_assembled.as_ref().map(|track| sync_ms(&track.report));
 
-    let write_separate = matches!(audio_layout, "separate" | "both");
-    let write_interleaved = matches!(audio_layout, "interleaved" | "both");
     let truehd_output = if write_separate {
         fs::write(&truehd_output_path, &truehd_assembled.bytes)
             .with_context(|| format!("writing {}", truehd_output_path.display()))?;
         Some(truehd_output_path.display().to_string())
-    } else { None };
+    } else {
+        None
+    };
     let ac3_output = if write_separate {
         if let (Some(assembled), Some(path)) = (&ac3_assembled, &ac3_output_path) {
             fs::write(path, &assembled.bytes)
                 .with_context(|| format!("writing {}", path.display()))?;
             Some(path.display().to_string())
-        } else { None }
-    } else { None };
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let interleaved_output_path = output_dir.join("playlist.interleaved.thd");
-    let interleaved_output = if write_interleaved {
-        let assembled = interleaved_assembled.as_ref().context("interleaved output was requested but not assembled")?;
+    let interleaved_output = if let Some(assembled) = &interleaved_assembled {
         fs::write(&interleaved_output_path, &assembled.bytes)
             .with_context(|| format!("writing {}", interleaved_output_path.display()))?;
         Some(interleaved_output_path.display().to_string())
-    } else { None };
-
-    let mkvmerge_command = if let (Some(sync), Some(path)) = (interleaved_sync, &interleaved_output) {
-        if audio_layout == "interleaved" {
-            format!("mkvmerge --timestamp-scale -1 -o output.mkv video.mkv --sync 0:{sync:.6} {path}")
-        } else {
-            let mut command = format!(
-                "mkvmerge --timestamp-scale -1 -o output.mkv video.mkv --sync 0:{truehd_sync:.6} {}",
-                truehd_output.as_deref().unwrap_or("")
-            );
-            if let (Some(ac3_sync), Some(ac3_path)) = (ac3_sync, &ac3_output) {
-                command.push_str(&format!(" --sync 0:{ac3_sync:.6} {ac3_path}"));
-            }
-            command
-        }
     } else {
+        None
+    };
+
+    // In "both" mode the report recommends the conventional split-track mux
+    // command; in "interleaved" mode it points at the combined elementary stream.
+    let mkvmerge_command = if audio_layout == "interleaved" {
+        let sync = interleaved_sync.context("missing interleaved sync offset")?;
+        let path = interleaved_output.as_deref().context("missing interleaved output path")?;
+        format!("mkvmerge --timestamp-scale -1 -o output.mkv video.mkv --sync 0:{sync:.6} {path}")
+    } else {
+        let truehd_path = truehd_output.as_deref().context("missing separate TrueHD output path")?;
         let mut command = format!(
-            "mkvmerge --timestamp-scale -1 -o output.mkv video.mkv --sync 0:{truehd_sync:.6} {}",
-            truehd_output.as_deref().unwrap_or("")
+            "mkvmerge --timestamp-scale -1 -o output.mkv video.mkv --sync 0:{truehd_sync:.6} {truehd_path}"
         );
         if let (Some(sync), Some(path)) = (ac3_sync, &ac3_output) {
             command.push_str(&format!(" --sync 0:{sync:.6} {path}"));
@@ -272,6 +309,8 @@ pub fn build_playlist_candidates(
 
     Ok(PlaylistBuildReport {
         disc_scan: scan,
+        audio_layout: audio_layout.to_string(),
+        debug_files_retained: debug,
         play_items: play_item_reports,
         truehd_output,
         ac3_output,
