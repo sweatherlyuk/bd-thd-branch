@@ -176,7 +176,7 @@ fn run() -> Result<()> {
                 timeline.play_item_index = play_item_index;
             }
             if let Some(timeline) = &mut ac3_timeline {
-                timeline.source_path = Some(input.clone());
+                timeline.source_path = Some(source_path.clone());
                 timeline.play_item_index = play_item_index;
             }
             println!("Wrote per-clip TrueHD {} ({} bytes); AC-3: {}",
