@@ -51,6 +51,7 @@ pub struct ConnectionPlanEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlayItemFrameSelection {
     pub clip_id: String,
+    pub play_item_index: Option<usize>,
     pub selected_frame_indices: Vec<usize>,
     pub dropped_frame_indices: Vec<usize>,
 }
@@ -245,6 +246,7 @@ pub fn plan_playlist_frames(
                 .filter_map(|(index, keep)| (!keep).then_some(index)).collect();
             PlayItemFrameSelection {
                 clip_id: item.clip_id.clone(),
+                play_item_index: item.play_item_index,
                 selected_frame_indices,
                 dropped_frame_indices,
             }
