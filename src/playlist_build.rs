@@ -5,11 +5,11 @@
 
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{fs, path::Path};
+use std::{fs, io::{BufWriter, Write}, path::Path, time::{Duration, Instant}};
 
 use crate::{
-    ac3_timeline_from_frames, assemble_interleaved_track, assemble_selected_track, demux_pid, find_ac3_candidates,
-    inspect_truehd, plan_playlist_frames, scan_disc_folder, split_mixed_clip,
+    ac3_timeline_from_frames, assemble_interleaved_track, assemble_selected_track, assemble_selected_track_to_writer, demux_pid, find_ac3_candidates,
+    plan_playlist_frames, scan_disc_folder, split_mixed_clip, TrueHdStreamValidator,
     trim_playitem_timeline, truehd_timeline_from_frames, AssembledTrackReport,
     DiscScanReport, InterleavedTrackReport, PlaylistFrameSelectionPlan, PTS_SUBTICKS_PER_TICK,
 };
@@ -49,6 +49,8 @@ pub struct PlaylistBuildReport {
     pub ac3_assembly: Option<AssembledTrackReport>,
     /// Whether the assembled playlist TrueHD stream was fully inspected/decoded.
     pub truehd_inspection_performed: bool,
+    /// Time spent feeding the incremental parser/decoder, excluding source reads and output writes.
+    pub truehd_validation_elapsed_ms: Option<u64>,
     /// Whether final assembled TrueHD output validation was skipped by explicit request.
     pub output_file_validation_skipped: bool,
     pub truehd_parse_errors: Option<usize>,
@@ -263,15 +265,53 @@ pub fn build_playlist_candidates(
     }
 
     let truehd_plan = plan_playlist_frames(&truehd_timelines, 0)?;
-    let truehd_assembled = assemble_selected_track(&truehd_timelines, &truehd_plan)?;
-    // Validate the final assembled TrueHD output by default. This pass is independent
-    // of --debug; users can opt out for speed with --skip-output-file-validation.
-    let truehd_validation = if !skip_output_file_validation {
-        Some(inspect_truehd(&truehd_assembled.bytes, "assembled-playlist", 0)?)
-    } else {
-        None
-    };
     let truehd_output_path = output_dir.join("playlist.thd");
+
+    // Write selected frames directly to a temporary file. The same bounded chunks
+    // are fed into one persistent extractor/parser/decoder instance. Keeping the
+    // extractor buffer small avoids repeatedly moving the tail of a playlist-sized
+    // allocation in truehd::Extractor::consume_front.
+    let mut truehd_temp = tempfile::NamedTempFile::new_in(output_dir)
+        .context("creating temporary TrueHD output file")?;
+    let mut validator = if skip_output_file_validation {
+        None
+    } else {
+        Some(TrueHdStreamValidator::new(0)?)
+    };
+    let mut validation_elapsed = Duration::ZERO;
+    let truehd_assembly_report = {
+        let mut writer = BufWriter::new(truehd_temp.as_file_mut());
+        let report = assemble_selected_track_to_writer(
+            &truehd_timelines,
+            &truehd_plan,
+            &mut writer,
+            |chunk| {
+                if let Some(validator) = validator.as_mut() {
+                    let started = Instant::now();
+                    validator.push_bytes(chunk)?;
+                    validation_elapsed += started.elapsed();
+                }
+                Ok(())
+            },
+        )?;
+        writer.flush().context("flushing temporary TrueHD output")?;
+        truehd_temp.as_file().sync_all().context("syncing temporary TrueHD output")?;
+        report
+    };
+    let truehd_validation = validator.map(|validator| validator.finish());
+    let truehd_validation_elapsed_ms = truehd_validation.as_ref().map(|_| {
+        u64::try_from(validation_elapsed.as_millis()).unwrap_or(u64::MAX)
+    });
+
+    // Only publish the final pathname after assembly and validation have completed.
+    // If validation or writing fails, NamedTempFile removes the incomplete candidate.
+    if write_separate {
+        truehd_temp.persist(&truehd_output_path)
+            .map_err(|error| error.error)
+            .with_context(|| format!("publishing {}", truehd_output_path.display()))?;
+    } else {
+        drop(truehd_temp);
+    }
 
     let (ac3_plan, ac3_assembled, ac3_output_path, ac3_crc_valid) =
         if ac3_presence.unwrap_or(false) {
@@ -301,17 +341,11 @@ pub fn build_playlist_candidates(
         None
     };
 
-    let truehd_sync = sync_ms(&truehd_assembled.report);
+    let truehd_sync = sync_ms(&truehd_assembly_report);
     let ac3_sync = ac3_assembled.as_ref().map(|track| sync_ms(&track.report));
     let interleaved_sync = interleaved_assembled.as_ref().map(|track| interleaved_sync_ms(&track.report));
 
-    let truehd_output = if write_separate {
-        fs::write(&truehd_output_path, &truehd_assembled.bytes)
-            .with_context(|| format!("writing {}", truehd_output_path.display()))?;
-        Some(truehd_output_path.display().to_string())
-    } else {
-        None
-    };
+    let truehd_output = write_separate.then(|| truehd_output_path.display().to_string());
     let ac3_output = if write_separate {
         if let (Some(assembled), Some(path)) = (&ac3_assembled, &ac3_output_path) {
             fs::write(path, &assembled.bytes)
@@ -363,9 +397,10 @@ pub fn build_playlist_candidates(
         interleaved_mkvmerge_sync_ms: interleaved_sync,
         truehd_plan,
         ac3_plan,
-        truehd_assembly: truehd_assembled.report,
+        truehd_assembly: truehd_assembly_report,
         ac3_assembly: ac3_assembled.map(|track| track.report),
         truehd_inspection_performed: truehd_validation.is_some(),
+        truehd_validation_elapsed_ms,
         truehd_parse_errors: truehd_validation.as_ref().map(|report| report.parse_errors),
         truehd_decode_errors: truehd_validation.as_ref().map(|report| report.decode_errors),
         ac3_crc_valid,
