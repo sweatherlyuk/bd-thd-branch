@@ -34,7 +34,22 @@ enum Command {
         #[arg(long, default_value_t = 0)] pes_prefix: usize, #[arg(long)] json: Option<PathBuf> },
     /// Build playlist-level separate TrueHD and AC-3 candidate tracks for mkvmerge.
     /// Process the selected playlist and extract playlist-level candidate audio tracks.
-    Process { disc_root: PathBuf, playlist: PathBuf, #[arg(short, long)] output_dir: PathBuf, #[arg(long, default_value_t = 0)] pes_prefix: usize, #[arg(long)] json: Option<PathBuf> },
+    Process {
+        disc_root: PathBuf,
+        playlist: PathBuf,
+        #[arg(short, long)]
+        output_dir: PathBuf,
+        /// Required output layout: separate tracks, one interleaved elementary stream, or both.
+        #[arg(long, value_parser = ["separate", "interleaved", "both"])]
+        audio_layout: String,
+        /// Retain per-PlayItem .es/.thd/.ac3 files and PES/PlayItem/split diagnostic reports.
+        #[arg(long)]
+        debug: bool,
+        #[arg(long, default_value_t = 0)]
+        pes_prefix: usize,
+        #[arg(long)]
+        json: Option<PathBuf>,
+    },
 }
 
 
@@ -438,14 +453,27 @@ fn run() -> Result<()> {
             }
             if let Some(path) = json { write_json(&extracted, &path)?; }
         }
-        Command::Process { disc_root, playlist, output_dir, pes_prefix, json } => {
+        Command::Process { disc_root, playlist, output_dir, audio_layout, debug, pes_prefix, json } => {
             let playlist = resolve_playlist_argument(&disc_root, &playlist);
-            let report = build_playlist_candidates(&disc_root, &playlist, &output_dir, pes_prefix)?;
+            let report = build_playlist_candidates(
+                &disc_root, &playlist, &output_dir, pes_prefix, &audio_layout, debug,
+            )?;
             let report_path = json.unwrap_or_else(|| output_dir.join("build-report.json"));
             write_json(&report, &report_path)?;
-            println!("Wrote candidate TrueHD track: {}", report.truehd_output);
+            println!("Audio layout: {}", report.audio_layout);
+            if let Some(path) = &report.truehd_output {
+                println!("Wrote candidate TrueHD track: {path}");
+            }
             if let Some(path) = &report.ac3_output {
                 println!("Wrote candidate AC-3 track: {path}");
+            }
+            if let Some(path) = &report.interleaved_output {
+                println!("Wrote interleaved TrueHD/AC-3 track: {path}");
+            }
+            if report.debug_files_retained {
+                println!("Per-PlayItem diagnostic files retained in {}", output_dir.display());
+            } else {
+                println!("Per-PlayItem diagnostic files suppressed (use --debug to retain them).");
             }
             println!("Build report: {}", report_path.display());
             println!("TrueHD parser errors: {}; decoder/lossless-check warnings: {}",
