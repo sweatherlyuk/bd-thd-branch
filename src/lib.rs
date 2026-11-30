@@ -377,6 +377,10 @@ mod tests {
         assert_eq!(out, audio);
         assert_eq!(report.pes_packets, 1);
         assert_eq!(report.continuity_errors, 0);
+        assert_eq!(report.pes_segments.len(), 1);
+        assert_eq!(report.pes_segments[0].elementary_start, 0);
+        assert_eq!(report.pes_segments[0].elementary_end, audio.len() as u64);
+        assert_eq!(report.pes_segments[0].pts_90khz, None);
     }
 
     #[test]
