@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::{fs, io::{BufWriter, Write}, path::Path, time::{Duration, Instant}};
 
 use crate::{
-    ac3_timeline_from_frames, assemble_interleaved_track_to_writer, assemble_selected_track, assemble_selected_track_to_writer, demux_pid, find_ac3_candidates,
+    ac3_timeline_from_frames, assemble_interleaved_track_to_writer, assemble_selected_track_to_writer, demux_pid, find_ac3_candidates,
     plan_playlist_frames, scan_disc_folder, split_mixed_clip, TrueHdStreamValidator,
     trim_playitem_timeline, truehd_timeline_from_frames, AssembledTrackReport,
     DiscScanReport, InterleavedTrackReport, PlaylistFrameSelectionPlan, PTS_SUBTICKS_PER_TICK,
@@ -94,19 +94,6 @@ fn cleanup_stale_work_directories(output_dir: &Path) -> Result<usize> {
     Ok(removed)
 }
 
-fn validate_ac3(bytes: &[u8]) -> Result<usize> {
-    let frames = find_ac3_candidates(bytes, &[]);
-    let mut cursor = 0usize;
-    for frame in &frames {
-        ensure!(frame.offset == cursor && frame.crc_valid(),
-            "assembled AC-3 frame at byte {} is invalid or non-contiguous", frame.offset);
-        cursor += frame.header.frame_size_bytes;
-    }
-    ensure!(cursor == bytes.len(),
-        "assembled AC-3 stream has {} unclassified trailing bytes",
-        bytes.len().saturating_sub(cursor));
-    Ok(frames.len())
-}
 
 /// Build playlist-level candidate elementary streams for an explicitly selected MPLS.
 /// Intermediate diagnostics are retained only when `debug` is true.
@@ -315,24 +302,54 @@ pub fn build_playlist_candidates(
         drop(truehd_temp);
     }
 
-    let (ac3_plan, ac3_assembled, ac3_output_path, ac3_crc_valid) =
+    let (ac3_plan, ac3_assembly_report, ac3_output_path, ac3_crc_valid) =
         if ac3_presence.unwrap_or(false) {
             let plan = plan_playlist_frames(&ac3_timelines, 0)?;
-            let assembled = assemble_selected_track(&ac3_timelines, &plan)?;
-            validate_ac3(&assembled.bytes)?;
-            (Some(plan), Some(assembled), Some(output_dir.join("playlist.ac3")), Some(true))
+            let path = output_dir.join("playlist.ac3");
+            let mut temporary = tempfile::NamedTempFile::new_in(output_dir)
+                .context("creating temporary AC-3 output file")?;
+            let mut validated_frames = 0usize;
+            let report = {
+                let mut writer = BufWriter::new(temporary.as_file_mut());
+                let report = assemble_selected_track_to_writer(
+                    &ac3_timelines, &plan, &mut writer,
+                    |frame_bytes| {
+                        let candidates = find_ac3_candidates(frame_bytes, &[]);
+                        ensure!(candidates.len() == 1
+                            && candidates[0].offset == 0
+                            && candidates[0].header.frame_size_bytes == frame_bytes.len()
+                            && candidates[0].crc_valid(),
+                            "selected AC-3 frame failed final A/52 CRC validation");
+                        validated_frames += 1;
+                        Ok(())
+                    },
+                )?;
+                writer.flush().context("flushing temporary AC-3 output")?;
+                temporary.as_file().sync_all().context("syncing temporary AC-3 output")?;
+                report
+            };
+            ensure!(validated_frames == report.selected_frame_count,
+                "validated {validated_frames} AC-3 frames but assembled {}",
+                report.selected_frame_count);
+            if write_separate {
+                temporary.persist(&path).map_err(|error| error.error)
+                    .with_context(|| format!("publishing {}", path.display()))?;
+            } else {
+                drop(temporary);
+            }
+            (Some(plan), Some(report), Some(path), Some(true))
         } else {
             (None, None, None, None)
         };
 
     if write_interleaved {
-        ensure!(ac3_plan.is_some() && ac3_assembled.is_some(),
+        ensure!(ac3_plan.is_some() && ac3_assembly_report.is_some(),
             "interleaved output was requested, but the playlist has no AC-3 core");
     }
 
     let interleaved_output_path = output_dir.join("playlist.interleaved.thd");
     let interleaved_assembled = if write_interleaved {
-        ensure!(ac3_plan.is_some() && ac3_assembled.is_some(),
+        ensure!(ac3_plan.is_some() && ac3_assembly_report.is_some(),
             "interleaved output was requested, but the playlist has no AC-3 core");
         let mut temporary = tempfile::NamedTempFile::new_in(output_dir)
             .context("creating temporary interleaved output file")?;
@@ -359,18 +376,13 @@ pub fn build_playlist_candidates(
     };
 
     let truehd_sync = sync_ms(&truehd_assembly_report);
-    let ac3_sync = ac3_assembled.as_ref().map(|track| sync_ms(&track.report));
+    let ac3_sync = ac3_assembly_report.as_ref().map(sync_ms);
     let interleaved_sync = interleaved_assembled.as_ref().map(|track| interleaved_sync_ms(&track.report));
 
     let truehd_output = write_separate.then(|| truehd_output_path.display().to_string());
     let ac3_output = if write_separate {
-        if let (Some(assembled), Some(path)) = (&ac3_assembled, &ac3_output_path) {
-            fs::write(path, &assembled.bytes)
-                .with_context(|| format!("writing {}", path.display()))?;
-            Some(path.display().to_string())
-        } else {
-            None
-        }
+        ac3_output_path.as_ref().filter(|_| ac3_assembly_report.is_some())
+            .map(|path| path.display().to_string())
     } else {
         None
     };
@@ -408,7 +420,7 @@ pub fn build_playlist_candidates(
         truehd_plan,
         ac3_plan,
         truehd_assembly: truehd_assembly_report,
-        ac3_assembly: ac3_assembled.map(|track| track.report),
+        ac3_assembly: ac3_assembly_report.map(|track| track.report),
         truehd_inspection_performed: truehd_validation.is_some(),
         truehd_validation_elapsed_ms,
         truehd_parse_errors: truehd_validation.as_ref().map(|report| report.parse_errors),
