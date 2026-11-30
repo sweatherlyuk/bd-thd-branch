@@ -216,6 +216,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn upstream_truehd_fixture_can_be_extracted_and_decoded() {
+        let report = inspect_truehd(truehd::process::EXAMPLE_DATA, "upstream-fixture", 0).unwrap();
+        assert!(!report.access_units.is_empty());
+        assert_eq!(report.parse_errors, 0);
+        assert_eq!(report.decode_errors, 0);
+        assert!(report.total_decoded_samples > 0);
+    }
+
+    #[test]
     fn rejects_bad_mpls_signature() {
         assert!(parse_mpls(b"not a playlist").is_err());
     }
