@@ -22,7 +22,7 @@ Blu-ray playlist inspection and TrueHD seamless-branch diagnostics.
 ## Not yet implemented
 
 - Full CLPI parsing of all optional sections and extensions, including secondary-stream CPI maps, extent data, and every disc-specific variant. Current CPI support covers the primary CPI section and its per-PID coarse/fine EP_map tables only.
-- Automatic PID handoff from scan into the demux command, multi-angle alternate-clip STN resolution, and Blu-ray-specific PES private-data interpretation. The demux command emits PES elementary payload; use `--pes-prefix N` only when the disc's stream framing has been independently identified.
+- Multi-angle alternate-clip STN resolution and Blu-ray-specific PES private-data interpretation. The new `extract` command hands off the uniquely corroborated STN/CLPI TrueHD PID to the demuxer for each PlayItem and writes one elementary payload file per PlayItem. It deliberately does not guess or strip private framing: use `--pes-prefix N` only when the stream prefix has been independently identified.
 - Mapping playlist in/out times to exact TrueHD AU boundaries across clip files. CPI entries identify indexed transport-stream access points; they do not identify exact TrueHD access-unit boundaries or prove audio continuity.
 - A branch-selection algorithm that accounts for accumulated audio excess and proves exact decoded sample continuity.
 - Safe AU stream rewriting and restart-header/lossless-check rewriting.
@@ -72,7 +72,7 @@ bd-thd-branch inspect audio.thd --presentation 0
 bd-thd-branch inspect audio.thd --presentation 0 --json truehd-report.json
 ```
 
-For now, extract the TrueHD elementary stream from the relevant M2TS clips using a Blu-ray-aware demuxer and inspect each clip stream separately. Do not concatenate clips and assume the result represents the playlist: that loses the playlist branch context this project is intended to model.
+The `extract` command can extract the corroborated TrueHD PID from each PlayItem's M2TS file into separate `.thd` files. It extracts the full clip PES payload, not the PlayItem in/out interval; it does not interpret Blu-ray private PES framing unless an explicitly verified `--pes-prefix` is supplied. Do not concatenate these files and assume the result represents the playlist: that loses the playlist branch context this project is intended to model.
 
 ## Safety and acceptance
 
