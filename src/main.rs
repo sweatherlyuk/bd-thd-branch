@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::{fs, path::PathBuf};
 
-use bd_thd_branch::{demux_pid, inspect_file, inspect_mixed_payload, inspect_mixed_payload_with_pts, load_mpls, scan_disc_folder, split_mixed_clip, plan_playlist_frames, truehd_timeline_from_frames, ac3_timeline_from_frames, trim_playitem_timeline, assemble_selected_track, find_ac3_candidates, inspect_truehd, PlaylistFrameSelectionPlan, PlayItemAudioTimeline, PesSegment, write_json};
+use bd_thd_branch::{demux_pid, inspect_file, inspect_mixed_payload, inspect_mixed_payload_with_pts, load_mpls, scan_disc_folder, split_mixed_clip, plan_playlist_frames, truehd_timeline_from_frames, ac3_timeline_from_frames, trim_playitem_timeline, assemble_selected_track, find_ac3_candidates, inspect_truehd, build_playlist_candidates, PlaylistFrameSelectionPlan, PlayItemAudioTimeline, PesSegment, write_json};
 
 #[derive(Debug, Parser)]
 #[command(name = "bd-thd-branch", version, about = "Blu-ray MPLS and TrueHD seamless-branch diagnostics")]
@@ -32,8 +32,8 @@ enum Command {
     /// This writes per-PlayItem elementary payloads; it does not trim to MPLS times or join branches.
     Extract { disc_root: PathBuf, playlist: PathBuf, #[arg(short, long)] output_dir: PathBuf,
         #[arg(long, default_value_t = 0)] pes_prefix: usize, #[arg(long)] json: Option<PathBuf> },
-    /// Build a conventional TrueHD stream. Disabled until branch-aware AU selection is proven.
-    Build { playlist: PathBuf, #[arg(long)] plan: Option<PathBuf>, #[arg(short, long)] output: PathBuf },
+    /// Build playlist-level separate TrueHD and AC-3 candidate tracks for mkvmerge.
+    Build { disc_root: PathBuf, playlist: PathBuf, #[arg(short, long)] output_dir: PathBuf, #[arg(long, default_value_t = 0)] pes_prefix: usize, #[arg(long)] json: Option<PathBuf> },
 }
 
 fn parse_pid(s: &str) -> Result<u16, String> {
@@ -423,9 +423,16 @@ fn run() -> Result<()> {
             }
             if let Some(path) = json { write_json(&extracted, &path)?; }
         }
-        Command::Build { playlist: _, plan: _, output } => {
-            let _ = output;
-            anyhow::bail!("build is intentionally unavailable: no playlist-aware AU selection and validated TrueHD writer has been implemented; no output was created");
+        Command::Build { disc_root, playlist, output_dir, pes_prefix, json } => {
+            let report = build_playlist_candidates(&disc_root, &playlist, &output_dir, pes_prefix)?;
+            let report_path = json.unwrap_or_else(|| output_dir.join("build-report.json"));
+            write_json(&report, &report_path)?;
+            println!("Wrote candidate TrueHD track: {}", report.truehd_output);
+            if let Some(path) = &report.ac3_output {
+                println!("Wrote candidate AC-3 track: {path}");
+            }
+            println!("Build report: {}", report_path.display());
+            println!("mkvmerge command: {}", report.mkvmerge_command);
         }
     }
     Ok(())
