@@ -15,6 +15,8 @@ pub struct AssembledTrackReport {
     pub play_item_count: usize,
     pub selected_frame_count: usize,
     pub output_bytes: usize,
+    /// First selected audio frame PTS minus the first PlayItem IN_TIME, in 1/1568th 90 kHz ticks.
+    pub initial_offset_90khz_subticks: i64,
     pub per_play_item_frame_counts: Vec<usize>,
     pub note: String,
 }
@@ -41,6 +43,16 @@ pub fn assemble_selected_track(
         timelines.len(),
         plan.play_items.len()
     );
+
+    let first_selected_index = *plan.play_items[0].selected_frame_indices.first()
+        .context("branch plan selected no first frame for the first PlayItem")?;
+    let first_frame = timelines[0].frames.get(first_selected_index)
+        .context("first selected frame index is out of range")?;
+    let first_in_pts = i128::from(timelines[0].in_time_45khz) * 2
+        * i128::from(crate::PTS_SUBTICKS_PER_TICK);
+    let initial_offset_90khz_subticks = i64::try_from(
+        i128::from(first_frame.pts_90khz_subticks) - first_in_pts
+    ).context("initial audio/video offset exceeds signed 64-bit range")?;
 
     let mut output = Vec::new();
     let mut selected_frame_count = 0usize;
@@ -86,6 +98,7 @@ pub fn assemble_selected_track(
             play_item_count: timelines.len(),
             selected_frame_count,
             output_bytes: output.len(),
+            initial_offset_90khz_subticks,
             per_play_item_frame_counts,
             note: "frame bytes copied unchanged in playlist order; no TrueHD restart-header/lossless-check repair or player validation performed".to_string(),
         },
@@ -133,5 +146,6 @@ mod tests {
         let assembled = assemble_selected_track(&timelines, &plan).unwrap();
         assert_eq!(assembled.bytes, vec![0, 1, 4, 5, 8, 9, 10, 11]);
         assert_eq!(assembled.report.selected_frame_count, 4);
+        assert_eq!(assembled.report.initial_offset_90khz_subticks, 0);
     }
 }
