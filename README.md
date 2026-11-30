@@ -49,7 +49,7 @@ The required `--audio-layout` selects the final files:
 - `interleaved`: `playlist.interleaved.thd`, containing the selected TrueHD access units and AC-3 core frames ordered by reconstructed presentation timestamps. This mode requires an AC-3 core throughout the playlist.
 - `both`: all three files above (when an AC-3 core is present).
 
-The default output contains only the selected playlist-level audio file(s) and `build-report.json` (or the path supplied with `--json`). Per-PlayItem `.es`, `.thd`, and optional `.ac3` files, plus `.pes.json`, `.item.json`, and `.split.json` diagnostic reports, are retained only when `--debug` is supplied:
+By default, the output directory contains only the selected playlist-level audio file(s). Use `--json PATH` to explicitly write the build report; with `--debug` and no `--json`, it is written as `build-report.json`. Per-PlayItem `.es`, `.thd`, and optional `.ac3` files, plus `.pes.json`, `.item.json`, and `.split.json` diagnostic reports, are retained only when `--debug` is supplied:
 
 ```sh
 bd-thd-branch process /media/mydisc 00800 --output-dir process-output --audio-layout interleaved --debug
