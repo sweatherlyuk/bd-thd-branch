@@ -130,6 +130,7 @@ pub fn ac3_timeline_from_frames(
     validate_contiguous_timeline(&frames)?;
     Ok(PlayItemAudioTimeline {
         clip_id: clip_id.into(),
+        play_item_index: None,
         source_path: None,
         in_time_45khz,
         out_time_45khz,
@@ -138,7 +139,7 @@ pub fn ac3_timeline_from_frames(
 }
 
 /// Trim a full-clip frame timeline to one PlayItem interval while retaining the
-/// nearest frame at/before IN and the nearest frame after OUT for splice decisions.
+/// nearest frame at/before IN and the last frame at/before OUT for splice decisions.
 /// PTS and durations must already be exact/propagated; frames are expected in PTS order.
 pub fn trim_playitem_timeline(timeline: &PlayItemAudioTimeline) -> Result<PlayItemAudioTimeline> {
     ensure!(!timeline.frames.is_empty(), "PlayItem timeline has no frames");
