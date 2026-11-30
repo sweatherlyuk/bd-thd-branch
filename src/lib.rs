@@ -1,191 +1,261 @@
-//! Core, format-independent model for playlist-aware TrueHD branch plans.
+//! Blu-ray playlist parsing and TrueHD elementary-stream diagnostics.
 //!
-//! This crate intentionally does not claim to parse or rewrite Blu-ray/TrueHD
-//! bitstreams yet. The model is designed so those readers can populate an
-//! auditable plan without losing source provenance.
+//! This crate deliberately does not rewrite TrueHD access units. Branch-safe
+//! stream construction requires verified AU-boundary selection and decoder-state
+//! continuity across real disc playlists; diagnostics alone cannot prove that.
 
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::{fs, path::Path};
+use truehd::process::{decode::Decoder, extract::Extractor, parse::Parser};
 
-pub const PLAN_SCHEMA_VERSION: u32 = 1;
+pub const MPLS_TIMEBASE: u64 = 45_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct BranchPlan {
-    pub schema_version: u32,
-    pub source_playlist: String,
-    pub timebase_hz: u32,
-    pub items: Vec<PlayItem>,
-    #[serde(default)]
-    pub access_units: Vec<AccessUnit>,
-    #[serde(default)]
-    pub decisions: Vec<AuDecision>,
-    #[serde(default)]
-    pub branches: Vec<BranchBoundary>,
+pub struct Playlist {
+    pub version: String,
+    pub items: Vec<PlaylistItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PlayItem {
-    pub ordinal: u32,
+pub struct PlaylistItem {
+    pub index: usize,
     pub clip_id: String,
-    pub in_ticks: u64,
-    pub out_ticks: u64,
+    pub codec_id: String,
+    pub stc_id: u8,
+    /// MPLS timestamps are in 45 kHz units.
+    pub in_time_45khz: u64,
+    pub out_time_45khz: u64,
+    pub connection_condition: u8,
+    pub is_multi_angle: bool,
+    pub duration_90khz: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AccessUnit {
-    pub id: String,
-    pub clip_id: String,
-    pub source_packet: u64,
-    pub pts_90khz: u64,
-    pub duration_ticks_90khz: u32,
-    pub decoded_samples: u32,
+fn be_u16(b: &[u8], p: usize) -> Result<u16> {
+    let s = b.get(p..p + 2).context("truncated MPLS u16")?;
+    Ok(u16::from_be_bytes([s[0], s[1]]))
+}
+fn be_u32(b: &[u8], p: usize) -> Result<u32> {
+    let s = b.get(p..p + 4).context("truncated MPLS u32")?;
+    Ok(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum Decision {
-    Keep,
-    OmitDuplicateOverlap,
-    OmitOutsidePlaylist,
-    Unresolved,
+/// Parse the primary PlayItem sequence from an MPLS file.
+/// Unknown trailing PlayItem fields are skipped using each item's declared length.
+pub fn parse_mpls(data: &[u8]) -> Result<Playlist> {
+    ensure!(data.len() >= 20, "MPLS file is shorter than its header");
+    ensure!(&data[0..4] == b"MPLS", "not an MPLS file (bad signature)");
+    let version = std::str::from_utf8(&data[4..8]).context("invalid MPLS version")?.to_owned();
+    ensure!(matches!(version.as_str(), "0100" | "0200" | "0300"), "unsupported MPLS version {version}");
+    let playlist_start = be_u32(data, 8)? as usize;
+    ensure!(playlist_start + 10 <= data.len(), "playlist section offset is outside the file");
+    let section_len = be_u32(data, playlist_start)? as usize;
+    let section_end = playlist_start.checked_add(4).and_then(|x| x.checked_add(section_len))
+        .context("playlist section length overflow")?;
+    ensure!(section_end <= data.len(), "playlist section is truncated");
+    let count = be_u16(data, playlist_start + 6)? as usize;
+    let mut pos = playlist_start + 10;
+    let mut items = Vec::with_capacity(count);
+
+    for index in 0..count {
+        let item_len = be_u16(data, pos).context("missing PlayItem length")? as usize;
+        let start = pos + 2;
+        let end = start.checked_add(item_len).context("PlayItem length overflow")?;
+        ensure!(end <= section_end, "PlayItem {} exceeds playlist section", index + 1);
+        ensure!(item_len >= 32, "PlayItem {} is too short", index + 1);
+
+        let clip_id = std::str::from_utf8(&data[start..start + 5])
+            .context("invalid clip identifier")?.to_owned();
+        let codec_id = std::str::from_utf8(&data[start + 5..start + 9])
+            .context("invalid clip codec identifier")?.to_owned();
+        let flags = be_u16(data, start + 9)?;
+        let stc_id = data[start + 11];
+        let in_time = be_u32(data, start + 12)? as u64;
+        let out_time = be_u32(data, start + 16)? as u64;
+        ensure!(out_time > in_time, "PlayItem {} has non-positive duration", index + 1);
+        let connection_condition = ((flags >> 1) & 0x0f) as u8;
+        let is_multi_angle = flags & 0x0010 != 0;
+
+        items.push(PlaylistItem {
+            index: index + 1, clip_id, codec_id, stc_id,
+            in_time_45khz: in_time, out_time_45khz: out_time,
+            connection_condition, is_multi_angle,
+            duration_90khz: (out_time - in_time) * 2,
+        });
+        pos = end;
+    }
+    Ok(Playlist { version, items })
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AuDecision {
-    pub access_unit_id: String,
-    pub decision: Decision,
-    pub reason: String,
+pub fn load_mpls(path: &Path) -> Result<Playlist> {
+    let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    parse_mpls(&bytes).with_context(|| format!("parsing {}", path.display()))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct BranchBoundary {
-    pub after_play_item: u32,
-    pub outgoing_clip: String,
-    pub incoming_clip: String,
-    pub estimated_excess_ticks_90khz: i64,
-    pub accumulated_excess_ticks_90khz: i64,
-    pub rationale: String,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuReport {
+    pub index: u64,
+    pub source_offset: u64,
+    pub byte_len: usize,
+    pub major_sync: bool,
+    pub parsed: bool,
+    pub decoded_samples: Option<usize>,
+    pub sample_rate: Option<u32>,
+    pub channels: Option<usize>,
+    pub parse_error: Option<String>,
+    pub decode_error: Option<String>,
 }
 
-impl BranchPlan {
-    /// Validate structural and timeline invariants. This is not a bitstream
-    /// conformance check and does not establish that a plan matches a disc.
-    pub fn validate(&self) -> Result<()> {
-        ensure!(self.schema_version == PLAN_SCHEMA_VERSION,
-            "unsupported plan schema version {}", self.schema_version);
-        ensure!(!self.source_playlist.trim().is_empty(), "source_playlist is empty");
-        ensure!(self.timebase_hz > 0, "timebase_hz must be non-zero");
-        ensure!(!self.items.is_empty(), "plan contains no PlayItems");
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BranchReport {
+    pub au_index: usize,
+    pub byte_offset: u64,
+    pub sample_position: u64,
+    pub decoder_advance: usize,
+    pub valid: bool,
+    pub failed_conditions: Vec<String>,
+}
 
-        for (i, item) in self.items.iter().enumerate() {
-            ensure!(item.ordinal as usize == i + 1,
-                "PlayItem ordinals must be contiguous and 1-based (expected {}, got {})", i + 1, item.ordinal);
-            ensure!(!item.clip_id.trim().is_empty(), "PlayItem {} has empty clip_id", item.ordinal);
-            ensure!(item.out_ticks > item.in_ticks, "PlayItem {} has invalid in/out interval", item.ordinal);
-        }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StreamReport {
+    pub input: String,
+    pub access_units: Vec<AuReport>,
+    pub branches: Vec<BranchReport>,
+    pub total_decoded_samples: u64,
+    pub sample_rate: Option<u32>,
+    pub decode_errors: usize,
+    pub parse_errors: usize,
+}
 
-        let mut seen = std::collections::HashSet::new();
-        for au in &self.access_units {
-            ensure!(seen.insert(&au.id), "duplicate access unit id {}", au.id);
-            ensure!(!au.id.is_empty() && !au.clip_id.is_empty(), "AU id/clip_id must not be empty");
-            ensure!(au.duration_ticks_90khz > 0, "AU {} has zero duration", au.id);
-            ensure!(au.decoded_samples > 0, "AU {} has zero decoded samples", au.id);
-        }
+/// Inspect an extracted TrueHD elementary stream. This uses truehdd's extractor,
+/// parser, branch model and decoder. It does not infer Blu-ray clip boundaries.
+pub fn inspect_truehd(bytes: &[u8], input_name: &str, presentation: usize) -> Result<StreamReport> {
+    ensure!(presentation < 4, "presentation must be 0..=3");
+    let mut extractor = Extractor::default();
+    let mut parser = Parser::default();
+    let mut decoder = Decoder::default();
+    extractor.push_bytes(bytes);
 
-        let known: std::collections::HashSet<&str> =
-            self.access_units.iter().map(|a| a.id.as_str()).collect();
-        let mut decisions = std::collections::HashSet::new();
-        for d in &self.decisions {
-            ensure!(known.contains(d.access_unit_id.as_str()),
-                "decision references unknown AU {}", d.access_unit_id);
-            ensure!(decisions.insert(d.access_unit_id.as_str()),
-                "multiple decisions for AU {}", d.access_unit_id);
-            ensure!(!d.reason.trim().is_empty(), "decision for {} needs an auditable reason", d.access_unit_id);
-            ensure!(d.decision != Decision::Unresolved,
-                "AU {} still has an unresolved selection decision", d.access_unit_id);
-        }
-        for au in &self.access_units {
-            ensure!(decisions.contains(au.id.as_str()),
-                "AU {} has no explicit selection decision", au.id);
-        }
+    let mut access_units = Vec::new();
+    let mut total_samples = 0u64;
+    let mut sample_rate = None;
+    let mut parse_errors = 0usize;
+    let mut decode_errors = 0usize;
 
-        for b in &self.branches {
-            ensure!(b.after_play_item > 0 && (b.after_play_item as usize) < self.items.len(),
-                "branch after_play_item {} is outside the playlist", b.after_play_item);
-            ensure!(!b.outgoing_clip.is_empty() && !b.incoming_clip.is_empty(),
-                "branch clip identifiers must not be empty");
-            ensure!(!b.rationale.trim().is_empty(), "branch boundary needs a rationale");
+    for extracted in extractor {
+        let frame = match extracted {
+            Ok(frame) => frame,
+            Err(e) => {
+                parse_errors += 1;
+                access_units.push(AuReport {
+                    index: access_units.len() as u64, source_offset: 0, byte_len: 0,
+                    major_sync: false, parsed: false, decoded_samples: None,
+                    sample_rate: None, channels: None,
+                    parse_error: Some(e.to_string()), decode_error: None,
+                });
+                continue;
+            }
+        };
+        let mut report = AuReport {
+            index: frame.index, source_offset: frame.offset, byte_len: frame.data.len(),
+            major_sync: frame.is_major_sync(), parsed: false, decoded_samples: None,
+            sample_rate: None, channels: None, parse_error: None, decode_error: None,
+        };
+        let au = match parser.parse_recovering(&frame) {
+            Some(au) => au,
+            None => {
+                parse_errors += 1;
+                decoder.reset_for_next_major_sync();
+                report.parse_error = Some("parser resynchronised; access unit not parsed".into());
+                access_units.push(report);
+                continue;
+            }
+        };
+        report.parsed = true;
+        match decoder.decode_presentation(&au, presentation) {
+            Ok(decoded) => {
+                total_samples += decoded.sample_length as u64;
+                sample_rate = Some(decoded.sampling_frequency);
+                report.decoded_samples = Some(decoded.sample_length);
+                report.sample_rate = Some(decoded.sampling_frequency);
+                report.channels = Some(decoded.channel_count);
+            }
+            Err(e) => {
+                decode_errors += 1;
+                report.decode_error = Some(e.to_string());
+            }
         }
-        Ok(())
+        access_units.push(report);
     }
 
-    /// Return the number of decoded samples in AUs marked Keep.
-    pub fn retained_sample_count(&self) -> Result<u64> {
-        self.validate()?;
-        let keep: std::collections::HashSet<&str> = self.decisions.iter()
-            .filter(|d| d.decision == Decision::Keep)
-            .map(|d| d.access_unit_id.as_str()).collect();
-        Ok(self.access_units.iter().filter(|a| keep.contains(a.id.as_str()))
-            .map(|a| a.decoded_samples as u64).sum())
-    }
+    let branches = parser.branches().iter().map(|b| BranchReport {
+        au_index: b.au_index, byte_offset: b.byte_offset, sample_position: b.sample,
+        decoder_advance: b.advance, valid: b.conditions.is_valid(),
+        failed_conditions: b.conditions.failed().into_iter().map(str::to_owned).collect(),
+    }).collect();
+
+    Ok(StreamReport {
+        input: input_name.to_owned(), access_units, branches,
+        total_decoded_samples: total_samples, sample_rate,
+        decode_errors, parse_errors,
+    })
 }
 
-/// Refuse to build until a real playlist parser, AU extractor, branch selector,
-/// and verified TrueHD writer are integrated. Fail closed; never emit a fake THD.
-pub fn build_is_implemented() -> bool { false }
+pub fn inspect_file(path: &Path, presentation: usize) -> Result<StreamReport> {
+    let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    inspect_truehd(&bytes, &path.display().to_string(), presentation)
+}
 
-pub fn require_build_support() -> Result<()> {
-    if !build_is_implemented() {
-        bail!("stream construction is not implemented: no corrected TrueHD file was written.                See README.md for the implementation/acceptance status.");
-    }
-    Ok(())
+pub fn write_json<T: Serialize>(value: &T, path: &Path) -> Result<()> {
+    let json = serde_json::to_vec_pretty(value)?;
+    fs::write(path, json).with_context(|| format!("writing {}", path.display()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn valid_plan() -> BranchPlan {
-        BranchPlan {
-            schema_version: PLAN_SCHEMA_VERSION,
-            source_playlist: "00001.mpls".into(),
-            timebase_hz: 90_000,
-            items: vec![PlayItem { ordinal: 1, clip_id: "00001".into(), in_ticks: 0, out_ticks: 90_000 }],
-            access_units: vec![AccessUnit {
-                id: "au-1".into(), clip_id: "00001".into(), source_packet: 12,
-                pts_90khz: 0, duration_ticks_90khz: 75, decoded_samples: 40,
-            }],
-            decisions: vec![AuDecision {
-                access_unit_id: "au-1".into(), decision: Decision::Keep,
-                reason: "inside selected PlayItem interval".into(),
-            }],
-            branches: vec![],
-        }
+    #[test]
+    fn rejects_bad_mpls_signature() {
+        assert!(parse_mpls(b"not a playlist").is_err());
     }
 
     #[test]
-    fn accepts_complete_plan_and_counts_samples() {
-        let p = valid_plan();
-        p.validate().unwrap();
-        assert_eq!(p.retained_sample_count().unwrap(), 40);
+    fn rejects_truncated_mpls() {
+        assert!(parse_mpls(b"MPLS0100").is_err());
     }
 
     #[test]
-    fn rejects_unaccounted_au() {
-        let mut p = valid_plan();
-        p.decisions.clear();
-        assert!(p.validate().is_err());
-    }
-
-    #[test]
-    fn rejects_duplicate_au_identity() {
-        let mut p = valid_plan();
-        p.access_units.push(p.access_units[0].clone());
-        assert!(p.validate().is_err());
-    }
-
-    #[test]
-    fn refuses_to_create_unverified_stream() {
-        assert!(require_build_support().is_err());
+    fn parses_minimal_playlist_item() {
+        let mut b = vec![0u8; 20];
+        b[0..4].copy_from_slice(b"MPLS");
+        b[4..8].copy_from_slice(b"0100");
+        b[8..12].copy_from_slice(&20u32.to_be_bytes());
+        // Playlist section: length, reserved, playitem count, subpath count.
+        let mut sec = Vec::new();
+        sec.extend_from_slice(&0u32.to_be_bytes());
+        sec.extend_from_slice(&[0, 0]);
+        sec.extend_from_slice(&1u16.to_be_bytes());
+        sec.extend_from_slice(&0u16.to_be_bytes());
+        let mut item = Vec::new();
+        item.extend_from_slice(b"00001");
+        item.extend_from_slice(b"M2TS");
+        item.extend_from_slice(&0u16.to_be_bytes());
+        item.push(0);
+        item.extend_from_slice(&100u32.to_be_bytes());
+        item.extend_from_slice(&90100u32.to_be_bytes());
+        item.extend_from_slice(&[0u8; 8]);
+        item.push(0);
+        item.push(0);
+        item.extend_from_slice(&0u16.to_be_bytes());
+        sec.extend_from_slice(&(item.len() as u16).to_be_bytes());
+        sec.extend_from_slice(&item);
+        let len = (sec.len() - 4) as u32;
+        sec[0..4].copy_from_slice(&len.to_be_bytes());
+        b.extend_from_slice(&sec);
+        let parsed = parse_mpls(&b).unwrap();
+        assert_eq!(parsed.items.len(), 1);
+        assert_eq!(parsed.items[0].clip_id, "00001");
+        assert_eq!(parsed.items[0].duration_90khz, 180000);
     }
 }
