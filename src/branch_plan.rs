@@ -144,9 +144,9 @@ pub fn trim_playitem_timeline(timeline: &PlayItemAudioTimeline) -> Result<PlayIt
     let start = timeline.frames.iter().rposition(|frame|
         i128::from(frame.pts_90khz_subticks) <= in_pts
     ).unwrap_or(0);
-    let end = timeline.frames.iter().position(|frame|
-        i128::from(frame.pts_90khz_subticks) > out_pts
-    ).unwrap_or(timeline.frames.len() - 1);
+    let end = timeline.frames.iter().rposition(|frame|
+        i128::from(frame.pts_90khz_subticks) <= out_pts
+    ).unwrap_or(0);
     ensure!(end >= start, "no audio frames span the PlayItem time range");
 
     let overlaps_interval = timeline.frames.iter().any(|frame| {
@@ -250,18 +250,17 @@ mod tests {
     use super::*;
     use crate::branch::PTS_SUBTICKS_PER_TICK;
 
-    fn timeline(clip: &str, in_time: u64, out_time: u64, first_pts: i64, last_pts: i64) -> PlayItemAudioTimeline {
+    fn timeline(clip: &str, in_time: u64, out_time: u64, first_pts: i64, frame_count: usize) -> PlayItemAudioTimeline {
         let d = 75 * PTS_SUBTICKS_PER_TICK;
         PlayItemAudioTimeline {
             clip_id: clip.to_string(),
             in_time_45khz: in_time,
             out_time_45khz: out_time,
-            frames: vec![
-                PlaylistAudioFrame { source_offset: 0, pts_90khz_subticks: first_pts * PTS_SUBTICKS_PER_TICK, duration_90khz_subticks: d },
-                PlaylistAudioFrame { source_offset: 84, pts_90khz_subticks: (first_pts + 1) * PTS_SUBTICKS_PER_TICK, duration_90khz_subticks: d },
-                PlaylistAudioFrame { source_offset: 168, pts_90khz_subticks: (last_pts - 1) * PTS_SUBTICKS_PER_TICK, duration_90khz_subticks: d },
-                PlaylistAudioFrame { source_offset: 252, pts_90khz_subticks: last_pts * PTS_SUBTICKS_PER_TICK, duration_90khz_subticks: d },
-            ],
+            frames: (0..frame_count).map(|index| PlaylistAudioFrame {
+                source_offset: (index * 84) as u64,
+                pts_90khz_subticks: (first_pts + index as i64 * 75) * PTS_SUBTICKS_PER_TICK,
+                duration_90khz_subticks: d,
+            }).collect(),
         }
     }
 
@@ -289,18 +288,18 @@ mod tests {
 
     #[test]
     fn trims_to_boundary_frames_around_playitem_interval() {
-        let full = timeline("00001", 1_000, 2_000, 1_992, 3_990);
+        let full = timeline("00001", 1_000, 2_000, 1_500, 40);
         let trimmed = trim_playitem_timeline(&full).unwrap();
         assert_eq!(trimmed.frames.first().unwrap().pts_90khz_subticks,
-            1_993 * PTS_SUBTICKS_PER_TICK);
+            1_950 * PTS_SUBTICKS_PER_TICK);
         assert_eq!(trimmed.frames.last().unwrap().pts_90khz_subticks,
-            3_990 * PTS_SUBTICKS_PER_TICK);
+            3_975 * PTS_SUBTICKS_PER_TICK);
     }
 
     #[test]
     fn plans_two_item_connection_and_preserves_order() {
-        let a = timeline("00001", 900, 1_000, 1_000, 1_990);
-        let b = timeline("00002", 1_000, 2_000, 1_992, 3_990);
+        let a = timeline("00001", 900, 1_000, 1_690, 5);
+        let b = timeline("00002", 1_000, 1_976, 1_992, 27);
         let plan = plan_playlist_frames(&[a, b], 0).unwrap();
         assert_eq!(plan.connections.len(), 1);
         assert_eq!(plan.play_items[0].dropped_frame_indices, Vec::<usize>::new());
@@ -309,9 +308,9 @@ mod tests {
 
     #[test]
     fn carries_excess_across_multiple_connections() {
-        let a = timeline("00001", 900, 1_000, 1_000, 1_990);
-        let b = timeline("00002", 1_000, 2_000, 1_992, 3_990);
-        let c = timeline("00003", 2_000, 3_000, 3_992, 5_990);
+        let a = timeline("00001", 900, 1_000, 1_690, 5);
+        let b = timeline("00002", 1_000, 1_976, 1_992, 27);
+        let c = timeline("00003", 1_976, 2_076, 3_944, 5);
         let plan = plan_playlist_frames(&[a, b, c], 0).unwrap();
         assert_eq!(plan.connections.len(), 2);
         assert_eq!(plan.play_items[2].dropped_frame_indices, vec![0]);
@@ -323,7 +322,7 @@ mod tests {
         let a = timeline("00001", 900, 1_000, 1_000, 1_990);
         let mut b = timeline("00002", 1_000, 2_000, 1_992, 3_990);
         b.frames.truncate(2);
-        let c = timeline("00003", 2_000, 3_000, 3_992, 5_990);
+        let c = timeline("00003", 1_976, 2_076, 3_944, 5);
         assert!(plan_playlist_frames(&[a, b, c], 0).is_err());
     }
 }
