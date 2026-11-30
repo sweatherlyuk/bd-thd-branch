@@ -28,7 +28,9 @@ pub struct DiscPlayItemReport {
     pub playlist_truehd_pids: Vec<u16>,
     pub clpi_truehd_pids: Vec<u16>,
     pub matched_truehd_pids: Vec<u16>,
+    pub atc_start_spn: Option<u32>,
     pub stc_start_spn: Option<u32>,
+    pub stc_presentation_range_45khz: Option<(u32, u32)>,
     pub ep_map_pids: Vec<u16>,
     pub truehd_ep_lookups: Vec<TrueHdEpLookup>,
     pub ep_map_error: Option<String>,
@@ -105,7 +107,8 @@ pub fn scan_disc_folder(disc_root: &Path, supplied_playlist: &Path) -> Result<Di
             .filter(|s| matches!(s.category.as_str(), "primary_audio" | "secondary_audio") && s.coding_type == Some(0x83))
             .filter_map(|s| s.pid).collect();
         let (clpi_program_count, clpi_truehd_pids, matched_truehd_pids,
-            stc_start_spn, ep_map_pids, truehd_ep_lookups, ep_map_error, clpi_error) =
+            atc_start_spn, stc_start_spn, stc_presentation_range_45khz,
+            ep_map_pids, truehd_ep_lookups, ep_map_error, clpi_error) =
             if clpi_meta.is_some() {
                 match fs::read(&clpi).with_context(|| format!("reading {}", clpi.display()))
                     .and_then(|bytes| parse_clpi(&bytes)) {
@@ -115,22 +118,36 @@ pub fn scan_disc_folder(disc_root: &Path, supplied_playlist: &Path) -> Result<Di
                         let matched = discover_truehd_pids(&item.streams, &info);
                         let mut map_pids: Vec<u16> = info.cpi.as_ref().map(|c| c.streams.iter().map(|m| m.pid).collect()).unwrap_or_default();
                         map_pids.sort_unstable(); map_pids.dedup();
-                        let stc_matches: Vec<u32> = info.atc_sequences.iter()
-                            .filter(|atc| item.stc_id >= atc.offset_stc_id
-                                && (item.stc_id as usize) < atc.offset_stc_id as usize + atc.stc_sequences.len())
-                            .filter_map(|atc| atc.stc_sequences.get((item.stc_id - atc.offset_stc_id) as usize))
-                            .map(|stc| stc.spn_stc_start).collect();
+                        let stc_matches: Vec<(u32, u32, u32, u32, Option<u32>)> = info.atc_sequences.iter()
+                            .filter_map(|atc| {
+                                if item.stc_id < atc.offset_stc_id { return None; }
+                                let index = (item.stc_id - atc.offset_stc_id) as usize;
+                                let stc = atc.stc_sequences.get(index)?;
+                                let next_spn = atc.stc_sequences.get(index + 1).map(|next| next.spn_stc_start);
+                                Some((atc.spn_atc_start, stc.spn_stc_start,
+                                    stc.presentation_start_time, stc.presentation_end_time, next_spn))
+                            }).collect();
                         let mut lookups = Vec::new();
                         let mut ep_error = None;
-                        let stc_start = if stc_matches.len() == 1 { Some(stc_matches[0]) }
+                        let selected_stc = if stc_matches.len() == 1 { Some(stc_matches[0]) }
                             else {
-                                if !matched.is_empty() { ep_error = Some(format!("STC ID {} resolves to {} sequence entries; refusing to guess", item.stc_id, stc_matches.len())); }
+                                if !matched.is_empty() { ep_error = Some(format!("STC ID {} resolves to {} ATC/STC sequence entries; refusing to guess", item.stc_id, stc_matches.len())); }
                                 None
                             };
+                        let atc_start = selected_stc.map(|s| s.0);
+                        let stc_start = selected_stc.map(|s| s.1);
+                        let stc_range = selected_stc.map(|s| (s.2, s.3));
+                        let stc_time_valid = selected_stc.map(|s|
+                            item.in_time_45khz >= s.2 as u64 && item.out_time_45khz <= s.3 as u64
+                                && item.out_time_45khz > item.in_time_45khz).unwrap_or(false);
+                        if selected_stc.is_some() && !stc_time_valid && !matched.is_empty() {
+                            ep_error = Some(format!("PlayItem time range {}..{} is outside selected STC range {:?}",
+                                item.in_time_45khz, item.out_time_45khz, stc_range));
+                        }
                         if !matched.is_empty() && info.cpi.is_none() {
                             ep_error = Some("CLPI has no CPI section; no EP_map lookup is available".to_string());
                         }
-                        if let (Some(cpi), Some(stc_start)) = (&info.cpi, stc_start) {
+                        if let (Some(cpi), Some(stc_start), Some(selected_stc)) = (&info.cpi, stc_start, selected_stc.filter(|_| stc_time_valid)) {
                             for pid in &matched {
                                 let maps: Vec<_> = cpi.streams.iter().filter(|m| m.pid == *pid).collect();
                                 if maps.len() != 1 {
@@ -139,7 +156,11 @@ pub fn scan_disc_folder(disc_root: &Path, supplied_playlist: &Path) -> Result<Di
                                 }
                                 match maps[0].access_points() {
                                     Ok(points) => {
-                                        let eligible: Vec<_> = points.into_iter().filter(|p| p.spn >= stc_start).collect();
+                                        let eligible: Vec<_> = points.into_iter().filter(|p|
+                                            p.spn >= stc_start
+                                                && selected_stc.4.map(|end| p.spn < end).unwrap_or(true)
+                                                && p.pts_45khz >= selected_stc.2 as u64
+                                                && p.pts_45khz <= selected_stc.3 as u64).collect();
                                         let before = |time: u64| eligible.iter().filter(|p| p.pts_45khz <= time).last().cloned();
                                         lookups.push(TrueHdEpLookup {
                                             pid: *pid,
@@ -151,11 +172,11 @@ pub fn scan_disc_folder(disc_root: &Path, supplied_playlist: &Path) -> Result<Di
                                 }
                             }
                         }
-                        (Some(info.programs.len()), pids, matched, stc_start, map_pids, lookups, ep_error, None)
+                        (Some(info.programs.len()), pids, matched, atc_start, stc_start, stc_range, map_pids, lookups, ep_error, None)
                     }
-                    Err(error) => (None, Vec::new(), Vec::new(), None, Vec::new(), Vec::new(), None, Some(format!("{error:#}"))),
+                    Err(error) => (None, Vec::new(), Vec::new(), None, None, None, Vec::new(), Vec::new(), None, Some(format!("{error:#}"))),
                 }
-            } else { (None, Vec::new(), Vec::new(), None, Vec::new(), Vec::new(), None, None) };
+            } else { (None, Vec::new(), Vec::new(), None, None, None, Vec::new(), Vec::new(), None, None) };
         items.push(DiscPlayItemReport {
             index: item.index,
             clip_id: item.clip_id.clone(),
@@ -172,7 +193,9 @@ pub fn scan_disc_folder(disc_root: &Path, supplied_playlist: &Path) -> Result<Di
             playlist_truehd_pids,
             clpi_truehd_pids,
             matched_truehd_pids,
+            atc_start_spn,
             stc_start_spn,
+            stc_presentation_range_45khz,
             ep_map_pids,
             truehd_ep_lookups,
             ep_map_error,
