@@ -43,10 +43,10 @@ fn be_u32(b: &[u8], p: usize) -> Result<u32> {
 /// Parse the primary PlayItem sequence from an MPLS file.
 /// Unknown trailing PlayItem fields are skipped using each item's declared length.
 pub fn parse_mpls(data: &[u8]) -> Result<Playlist> {
-    ensure!(data.len() >= 20, "MPLS file is shorter than its header");
+    ensure!(data.len() >= 40, "MPLS file is shorter than its 40-byte header");
     ensure!(&data[0..4] == b"MPLS", "not an MPLS file (bad signature)");
     let version = std::str::from_utf8(&data[4..8]).context("invalid MPLS version")?.to_owned();
-    ensure!(matches!(version.as_str(), "0100" | "0200" | "0300"), "unsupported MPLS version {version}");
+    ensure!(matches!(version.as_str(), "0100" | "0200" | "0240" | "0300"), "unsupported MPLS version {version}");
     let playlist_start = be_u32(data, 8)? as usize;
     ensure!(playlist_start + 10 <= data.len(), "playlist section offset is outside the file");
     let section_len = be_u32(data, playlist_start)? as usize;
@@ -73,8 +73,8 @@ pub fn parse_mpls(data: &[u8]) -> Result<Playlist> {
         let in_time = be_u32(data, start + 12)? as u64;
         let out_time = be_u32(data, start + 16)? as u64;
         ensure!(out_time > in_time, "PlayItem {} has non-positive duration", index + 1);
-        let connection_condition = ((flags >> 11) & 0x0f) as u8;
-        let is_multi_angle = flags & 0x8000 != 0;
+        let connection_condition = (flags & 0x000f) as u8;
+        let is_multi_angle = flags & 0x0010 != 0;
 
         items.push(PlaylistItem {
             index: index + 1, clip_id, codec_id, stc_id,
@@ -227,10 +227,10 @@ mod tests {
 
     #[test]
     fn parses_minimal_playlist_item() {
-        let mut b = vec![0u8; 20];
+        let mut b = vec![0u8; 40];
         b[0..4].copy_from_slice(b"MPLS");
         b[4..8].copy_from_slice(b"0100");
-        b[8..12].copy_from_slice(&20u32.to_be_bytes());
+        b[8..12].copy_from_slice(&40u32.to_be_bytes());
         // Playlist section: length, reserved, playitem count, subpath count.
         let mut sec = Vec::new();
         sec.extend_from_slice(&0u32.to_be_bytes());
@@ -240,7 +240,7 @@ mod tests {
         let mut item = Vec::new();
         item.extend_from_slice(b"00001");
         item.extend_from_slice(b"M2TS");
-        item.extend_from_slice(&0xA800u16.to_be_bytes());
+        item.extend_from_slice(&0x0015u16.to_be_bytes());
         item.push(0);
         item.extend_from_slice(&100u32.to_be_bytes());
         item.extend_from_slice(&90100u32.to_be_bytes());
