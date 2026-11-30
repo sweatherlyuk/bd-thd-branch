@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::{fs, path::PathBuf};
 
-use bd_thd_branch::{demux_pid, inspect_file, inspect_mixed_payload, inspect_mixed_payload_with_pts, load_mpls, scan_disc_folder, split_mixed_clip, plan_playlist_frames, PlayItemAudioTimeline, PesSegment, write_json};
+use bd_thd_branch::{demux_pid, inspect_file, inspect_mixed_payload, inspect_mixed_payload_with_pts, load_mpls, scan_disc_folder, split_mixed_clip, plan_playlist_frames, truehd_timeline_from_frames, ac3_timeline_from_frames, trim_playitem_timeline, PlayItemAudioTimeline, PesSegment, write_json};
 
 #[derive(Debug, Parser)]
 #[command(name = "bd-thd-branch", version, about = "Blu-ray MPLS and TrueHD seamless-branch diagnostics")]
@@ -19,7 +19,7 @@ enum Command {
     /// Inspect a combined TrueHD/AC-3 elementary payload without writing corrected tracks.
     InspectMixed { input: PathBuf, #[arg(long)] json: Option<PathBuf> },
     /// Split one extracted clip into per-clip THD and AC3 elementary streams (not playlist-corrected).
-    SplitClip { input: PathBuf, #[arg(short, long)] output_dir: PathBuf, #[arg(long)] pes_report: Option<PathBuf>, #[arg(long)] json: Option<PathBuf> },
+    SplitClip { input: PathBuf, #[arg(short, long)] output_dir: PathBuf, #[arg(long)] pes_report: Option<PathBuf>, #[arg(long)] in_time_45khz: Option<u64>, #[arg(long)] out_time_45khz: Option<u64>, #[arg(long)] json: Option<PathBuf> },
     /// Apply the per-codec branch planner to a JSON array of exact PlayItem frame timelines.
     Plan { input: PathBuf, #[arg(short, long)] output: PathBuf, #[arg(long, default_value_t = 0)] initial_excess_subticks: i64 },
     /// Extract one PID's PES elementary payload from a 188-byte TS or 192-byte M2TS file.
@@ -114,7 +114,9 @@ fn run() -> Result<()> {
             println!("{}", report.note);
             if let Some(path) = json { write_json(&report, &path)?; }
         }
-        Command::SplitClip { input, output_dir, pes_report, json } => {
+        Command::SplitClip { input, output_dir, pes_report, in_time_45khz, out_time_45khz, json } => {
+            anyhow::ensure!(in_time_45khz.is_some() == out_time_45khz.is_some(),
+                "supply both --in-time-45khz and --out-time-45khz, or neither");
             let bytes = fs::read(&input).with_context(|| format!("reading {}", input.display()))?;
             let pes_report_path = if let Some(path) = pes_report {
                 anyhow::ensure!(path.is_file(), "PES report does not exist: {}", path.display());
@@ -148,6 +150,21 @@ fn run() -> Result<()> {
                     .with_context(|| format!("writing {}", path.display()))?;
                 Some(path)
             };
+            let (truehd_timeline, ac3_timeline, timeline_errors) =
+                if let (Some(in_time), Some(out_time)) = (in_time_45khz, out_time_45khz) {
+                    let truehd = truehd_timeline_from_frames(
+                        stem, in_time, out_time, &split.report.truehd_access_units,
+                    ).and_then(|timeline| trim_playitem_timeline(&timeline));
+                    let ac3 = ac3_timeline_from_frames(
+                        stem, in_time, out_time, &split.report.ac3_frames,
+                    ).and_then(|timeline| trim_playitem_timeline(&timeline));
+                    let mut errors = Vec::new();
+                    if let Err(error) = &truehd { errors.push(format!("TrueHD timeline: {error:#}")); }
+                    if let Err(error) = &ac3 { errors.push(format!("AC-3 timeline: {error:#}")); }
+                    (truehd.ok(), ac3.ok(), errors)
+                } else {
+                    (None, None, Vec::new())
+                };
             println!("Wrote per-clip TrueHD {} ({} bytes); AC-3: {}",
                 truehd_output.display(), split.truehd_bytes.len(),
                 ac3_output.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "no CRC-valid core frames found".to_string()));
@@ -158,7 +175,10 @@ fn run() -> Result<()> {
                     "ac3_output": ac3_output,
                     "pes_report": pes_report_path,
                     "split_report": split.report,
-                    "warning": "per-clip split only; not MPLS-trimmed, branch-corrected, or ready to mux as a playlist track"
+                    "truehd_timeline": truehd_timeline,
+                    "ac3_timeline": ac3_timeline,
+                    "timeline_errors": timeline_errors,
+                    "warning": "per-clip split only; timeline objects are branch-planner inputs, not corrected playlist outputs"
                 }), &path)?;
             }
         }
