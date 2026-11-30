@@ -18,6 +18,10 @@ enum Command {
     Inspect { input: PathBuf, #[arg(long, default_value_t = 0)] presentation: usize, #[arg(long)] json: Option<PathBuf> },
     /// Extract one PID's PES elementary payload from a 188-byte TS or 192-byte M2TS file.
     Demux { input: PathBuf, #[arg(long, value_parser = parse_pid)] pid: u16, #[arg(long, default_value_t = 0)] pes_prefix: usize, #[arg(short, long)] output: PathBuf, #[arg(long)] json: Option<PathBuf> },
+    /// Extract the uniquely corroborated TrueHD PID from each selected PlayItem's M2TS clip.
+    /// This writes per-PlayItem elementary payloads; it does not trim to MPLS times or join branches.
+    Extract { disc_root: PathBuf, playlist: PathBuf, #[arg(short, long)] output_dir: PathBuf,
+        #[arg(long, default_value_t = 0)] pes_prefix: usize, #[arg(long)] json: Option<PathBuf> },
     /// Build a conventional TrueHD stream. Disabled until branch-aware AU selection is proven.
     Build { playlist: PathBuf, #[arg(long)] plan: Option<PathBuf>, #[arg(short, long)] output: PathBuf },
 }
@@ -100,6 +104,40 @@ fn run() -> Result<()> {
             fs::write(&output, es).with_context(|| format!("writing {}", output.display()))?;
             println!("Wrote {} PES packets from PID 0x{:04x}; {} elementary bytes; {} continuity errors; {} transport errors.", report.pes_packets, report.pid, report.elementary_bytes, report.continuity_errors, report.transport_errors);
             if let Some(path) = json { write_json(&report, &path)?; }
+        }
+        Command::Extract { disc_root, playlist, output_dir, pes_prefix, json } => {
+            let scan = scan_disc_folder(&disc_root, &playlist)?;
+            fs::create_dir_all(&output_dir)
+                .with_context(|| format!("creating output directory {}", output_dir.display()))?;
+            let mut extracted = Vec::new();
+            for item in &scan.items {
+                anyhow::ensure!(item.stream_exists,
+                    "PlayItem {} references missing M2TS file {}", item.index, item.stream_path);
+                anyhow::ensure!(item.matched_truehd_pids.len() == 1,
+                    "PlayItem {} clip {} has {} corroborated TrueHD PIDs; refusing to guess",
+                    item.index, item.clip_id, item.matched_truehd_pids.len());
+                let pid = item.matched_truehd_pids[0];
+                let bytes = fs::read(&item.stream_path)
+                    .with_context(|| format!("reading {}", item.stream_path))?;
+                let (es, report) = demux_pid(&bytes, pid, pes_prefix)
+                    .with_context(|| format!("extracting PID 0x{pid:04x} from PlayItem {} clip {}",
+                        item.index, item.clip_id))?;
+                let output = output_dir.join(format!("{:03}-clip-{}-pid-{:04x}.thd",
+                    item.index, item.clip_id, pid));
+                fs::write(&output, &es)
+                    .with_context(|| format!("writing {}", output.display()))?;
+                println!("PlayItem {} clip {} PID 0x{:04x}: {} PES packets, {} bytes -> {}",
+                    item.index, item.clip_id, pid, report.pes_packets,
+                    report.elementary_bytes, output.display());
+                extracted.push(serde_json::json!({
+                    "play_item": item.index, "clip_id": item.clip_id, "pid": pid,
+                    "output": output, "demux": report,
+                    "playlist_in_45khz": item.in_time_45khz,
+                    "playlist_out_45khz": item.out_time_45khz,
+                    "note": "full clip PES payload; not trimmed to PlayItem timestamps"
+                }));
+            }
+            if let Some(path) = json { write_json(&extracted, &path)?; }
         }
         Command::Build { playlist: _, plan: _, output } => {
             let _ = output;
