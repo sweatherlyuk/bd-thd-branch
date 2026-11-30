@@ -11,8 +11,10 @@ use truehd::process::{decode::Decoder, extract::Extractor, parse::Parser};
 
 pub mod disc_scan;
 pub mod clpi;
+pub mod clpi_cpi;
 pub mod mpls_stn;
 pub use clpi::{discover_truehd_pids, parse_clpi, truehd_pids, ClpiInfo, ClpiProgram, ClpiStream, ClpiAtcSequence, ClpiStcSequence};
+pub use clpi_cpi::{parse_cpi, AccessPoint, CpiInfo, EpCoarseEntry, EpFineEntry, EpMap};
 pub use mpls_stn::PlaylistStream;
 pub use disc_scan::{scan_disc_folder, DiscScanReport, DiscPlayItemReport};
 
