@@ -291,13 +291,17 @@ fn run() -> Result<()> {
             };
             fs::write(&output, &assembled.bytes)
                 .with_context(|| format!("writing {}", output.display()))?;
-            println!("Wrote {} selected {} frames ({} bytes) to {}",
-                assembled.report.selected_frame_count, codec, assembled.report.output_bytes, output.display());
+            let recommended_sync_ms = assembled.report.initial_offset_90khz_subticks as f64
+                / (90.0 * bd_thd_branch::PTS_SUBTICKS_PER_TICK as f64);
+            println!("Wrote {} selected {} frames ({} bytes) to {}; recommended mkvmerge sync: {:.6} ms",
+                assembled.report.selected_frame_count, codec, assembled.report.output_bytes,
+                output.display(), recommended_sync_ms);
             if let Some(path) = json {
                 write_json(&serde_json::json!({
                     "codec": codec,
                     "output": output,
                     "assembly": assembled.report,
+                    "recommended_mkvmerge_sync_ms": recommended_sync_ms,
                     "validation": validation,
                     "warning": "candidate playlist track; real-disc PCM and player validation are still required"
                 }), &path)?;
