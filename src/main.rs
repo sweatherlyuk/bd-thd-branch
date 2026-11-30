@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::{fs, path::PathBuf};
 
-use bd_thd_branch::{demux_pid, inspect_file, inspect_mixed_payload, load_mpls, scan_disc_folder, write_json};
+use bd_thd_branch::{demux_pid, inspect_file, inspect_mixed_payload, inspect_mixed_payload_with_pts, load_mpls, scan_disc_folder, write_json};
 
 #[derive(Debug, Parser)]
 #[command(name = "bd-thd-branch", version, about = "Blu-ray MPLS and TrueHD seamless-branch diagnostics")]
@@ -132,7 +132,7 @@ fn run() -> Result<()> {
                 let (es, report) = demux_pid(&bytes, pid, pes_prefix)
                     .with_context(|| format!("extracting PID 0x{pid:04x} from PlayItem {} clip {}",
                         item.index, item.clip_id))?;
-                let output = output_dir.join(format!("{:03}-clip-{}-pid-{:04x}.thd",
+                let mixed = inspect_mixed_payload_with_pts(&es, &report.pes_segments);\n                let output = output_dir.join(format!("{:03}-clip-{}-pid-{:04x}.es",
                     item.index, item.clip_id, pid));
                 fs::write(&output, &es)
                     .with_context(|| format!("writing {}", output.display()))?;
