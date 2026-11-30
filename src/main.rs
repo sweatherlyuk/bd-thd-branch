@@ -22,6 +22,8 @@ enum Command {
     SplitClip { input: PathBuf, #[arg(short, long)] output_dir: PathBuf, #[arg(long)] pes_report: Option<PathBuf>, #[arg(long)] in_time_45khz: Option<u64>, #[arg(long)] out_time_45khz: Option<u64>, #[arg(long)] json: Option<PathBuf> },
     /// Apply the per-codec branch planner to a JSON array of exact PlayItem frame timelines.
     Plan { input: PathBuf, #[arg(short, long)] output: PathBuf, #[arg(long, default_value_t = 0)] initial_excess_subticks: i64 },
+    /// Collect per-PlayItem timelines from split-clip JSON reports in playlist order.
+    Collect { #[arg(long, value_parser = ["truehd", "ac3"])] codec: String, #[arg(required = true, num_args = 1..)] reports: Vec<PathBuf>, #[arg(short, long)] output: PathBuf },
     /// Assemble selected original frames into a playlist-level TrueHD or AC-3 candidate track.
     Assemble { timelines: PathBuf, plan: PathBuf, #[arg(long, value_parser = ["truehd", "ac3"])] codec: String, #[arg(short, long)] output: PathBuf, #[arg(long)] json: Option<PathBuf> },
     /// Extract one PID's PES elementary payload from a 188-byte TS or 192-byte M2TS file.
@@ -198,6 +200,26 @@ fn run() -> Result<()> {
             write_json(&plan, &output)?;
             println!("Wrote branch plan for {} PlayItems and {} connections to {}",
                 plan.play_items.len(), plan.connections.len(), output.display());
+        }
+        Command::Collect { codec, reports, output } => {
+            let key = if codec == "truehd" { "truehd_timeline" } else { "ac3_timeline" };
+            let mut timelines = Vec::with_capacity(reports.len());
+            for report_path in &reports {
+                let bytes = fs::read(report_path)
+                    .with_context(|| format!("reading {}", report_path.display()))?;
+                let value: serde_json::Value = serde_json::from_slice(&bytes)
+                    .with_context(|| format!("parsing {}", report_path.display()))?;
+                let timeline_value = value.get(key).cloned()
+                    .with_context(|| format!("{} has no {key} field", report_path.display()))?;
+                anyhow::ensure!(!timeline_value.is_null(),
+                    "{} has no usable {key}; inspect its timeline_errors", report_path.display());
+                let timeline: PlayItemAudioTimeline = serde_json::from_value(timeline_value)
+                    .with_context(|| format!("decoding {key} from {}", report_path.display()))?;
+                timelines.push(timeline);
+            }
+            write_json(&timelines, &output)?;
+            println!("Collected {} {} PlayItem timelines to {}",
+                timelines.len(), codec, output.display());
         }
         Command::Assemble { timelines, plan, codec, output, json } => {
             let timeline_bytes = fs::read(&timelines)
