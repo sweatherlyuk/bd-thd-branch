@@ -19,7 +19,7 @@ enum Command {
     /// Inspect a combined TrueHD/AC-3 elementary payload without writing corrected tracks.
     InspectMixed { input: PathBuf, #[arg(long)] json: Option<PathBuf> },
     /// Split one extracted clip into per-clip THD and AC3 elementary streams (not playlist-corrected).
-    SplitClip { input: PathBuf, #[arg(short, long)] output_dir: PathBuf, #[arg(long)] pes_report: Option<PathBuf>, #[arg(long)] play_item_index: Option<usize>, #[arg(long)] in_time_45khz: Option<u64>, #[arg(long)] out_time_45khz: Option<u64>, #[arg(long)] json: Option<PathBuf> },
+    SplitClip { input: PathBuf, #[arg(short, long)] output_dir: PathBuf, #[arg(long)] pes_report: Option<PathBuf>, #[arg(long)] item_report: Option<PathBuf>, #[arg(long)] play_item_index: Option<usize>, #[arg(long)] connection_condition: Option<u8>, #[arg(long)] in_time_45khz: Option<u64>, #[arg(long)] out_time_45khz: Option<u64>, #[arg(long)] json: Option<PathBuf> },
     /// Apply the per-codec branch planner to a JSON array of exact PlayItem frame timelines.
     Plan { input: PathBuf, #[arg(short, long)] output: PathBuf, #[arg(long, default_value_t = 0)] initial_excess_subticks: i64 },
     /// Collect per-PlayItem timelines from split-clip JSON reports in playlist order.
@@ -118,9 +118,7 @@ fn run() -> Result<()> {
             println!("{}", report.note);
             if let Some(path) = json { write_json(&report, &path)?; }
         }
-        Command::SplitClip { input, output_dir, pes_report, play_item_index, in_time_45khz, out_time_45khz, json } => {
-            anyhow::ensure!(in_time_45khz.is_some() == out_time_45khz.is_some(),
-                "supply both --in-time-45khz and --out-time-45khz, or neither");
+        Command::SplitClip { input, output_dir, pes_report, item_report, play_item_index, connection_condition, in_time_45khz, out_time_45khz, json } => {
             let bytes = fs::read(&input).with_context(|| format!("reading {}", input.display()))?;
             let pes_report_path = if let Some(path) = pes_report {
                 anyhow::ensure!(path.is_file(), "PES report does not exist: {}", path.display());
@@ -138,13 +136,37 @@ fn run() -> Result<()> {
             } else {
                 Vec::new()
             };
+            let item_report_path = if let Some(path) = item_report {
+                anyhow::ensure!(path.is_file(), "PlayItem report does not exist: {}", path.display());
+                Some(path)
+            } else {
+                let adjacent = input.with_extension("item.json");
+                adjacent.is_file().then_some(adjacent)
+            };
+            let item_metadata: Option<serde_json::Value> = if let Some(path) = &item_report_path {
+                let metadata_bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+                Some(serde_json::from_slice(&metadata_bytes)
+                    .with_context(|| format!("parsing {}", path.display()))?)
+            } else {
+                None
+            };
+            let metadata_u64 = |key: &str| item_metadata.as_ref()
+                .and_then(|value| value.get(key))
+                .and_then(serde_json::Value::as_u64);
+            let metadata_index = metadata_u64("play_item_index").and_then(|value| usize::try_from(value).ok());
+            let metadata_connection = metadata_u64("connection_condition").and_then(|value| u8::try_from(value).ok());
+            let effective_in = in_time_45khz.or_else(|| metadata_u64("in_time_45khz"));
+            let effective_out = out_time_45khz.or_else(|| metadata_u64("out_time_45khz"));
+            anyhow::ensure!(effective_in.is_some() == effective_out.is_some(),
+                "supply both --in-time-45khz and --out-time-45khz, or use an extract-generated .item.json report");
+            let effective_connection = connection_condition.or(metadata_connection);
             let split = split_mixed_clip(&bytes, &pes_segments)
                 .with_context(|| format!("splitting mixed elementary payload {}", input.display()))?;
             fs::create_dir_all(&output_dir)
                 .with_context(|| format!("creating output directory {}", output_dir.display()))?;
             let source_path = input.canonicalize().with_context(|| format!("resolving source path {}", input.display()))?;
             let stem = input.file_stem().and_then(|value| value.to_str()).unwrap_or("clip");
-            let play_item_index = play_item_index.or_else(|| stem.split('-').next().and_then(|value| value.parse::<usize>().ok()));
+            let play_item_index = play_item_index.or(metadata_index).or_else(|| stem.split('-').next().and_then(|value| value.parse::<usize>().ok()));
             let truehd_output = output_dir.join(format!("{stem}.thd"));
             fs::write(&truehd_output, &split.truehd_bytes)
                 .with_context(|| format!("writing {}", truehd_output.display()))?;
@@ -157,7 +179,7 @@ fn run() -> Result<()> {
                 Some(path)
             };
             let (mut truehd_timeline, mut ac3_timeline, timeline_errors) =
-                if let (Some(in_time), Some(out_time)) = (in_time_45khz, out_time_45khz) {
+                if let (Some(in_time), Some(out_time)) = (effective_in, effective_out) {
                     let truehd = truehd_timeline_from_frames(
                         stem, in_time, out_time, &split.report.truehd_access_units,
                     ).and_then(|timeline| trim_playitem_timeline(&timeline));
@@ -174,6 +196,7 @@ fn run() -> Result<()> {
             if let Some(timeline) = &mut truehd_timeline {
                 timeline.source_path = Some(source_path.clone());
                 timeline.play_item_index = play_item_index;
+                timeline.connection_condition = effective_connection;
             }
             if let Some(timeline) = &mut ac3_timeline {
                 timeline.source_path = Some(source_path.clone());
@@ -188,6 +211,7 @@ fn run() -> Result<()> {
                     "truehd_output": truehd_output,
                     "ac3_output": ac3_output,
                     "pes_report": pes_report_path,
+                    "item_report": item_report_path,
                     "split_report": split.report,
                     "truehd_timeline": truehd_timeline,
                     "ac3_timeline": ac3_timeline,
@@ -221,6 +245,8 @@ fn run() -> Result<()> {
                     .with_context(|| format!("decoding {key} from {}", report_path.display()))?;
                 timelines.push(timeline);
             }
+            anyhow::ensure!(timelines.iter().all(|timeline| timeline.connection_condition.is_some()),
+                "every split report must include connection_condition metadata (normally read from the adjacent .item.json)");
             anyhow::ensure!(timelines.iter().all(|timeline| timeline.play_item_index.is_some()),
                 "every split report must include a PlayItem index (derived from extract filenames or --play-item-index)");
             timelines.sort_by_key(|timeline| timeline.play_item_index);
