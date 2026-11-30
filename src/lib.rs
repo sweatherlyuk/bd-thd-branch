@@ -221,7 +221,7 @@ impl TrueHdStreamValidator {
         while let Some(extracted) = self.extractor.next() {
             let frame = match extracted {
                 Ok(frame) => frame,
-                Err(error) => {
+                Err(_error) => {
                     self.parse_errors += 1;
                     continue;
                 }
