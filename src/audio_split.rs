@@ -126,10 +126,11 @@ pub fn inspect_mixed_payload_with_pts(data: &[u8], pes_segments: &[crate::PesSeg
     if let Some(report) = decoded_report {
         for au in report.access_units {
             let start = sample_cursor;
+            let sample_start = au.decoded_samples.map(|_| start);
             if let Some(samples) = au.decoded_samples {
                 sample_cursor = sample_cursor.saturating_add(samples as u64);
             }
-            decoded_units.push((au.source_offset, au.byte_len, au.decoded_samples, au.sample_rate, Some(start)));
+            decoded_units.push((au.source_offset, au.byte_len, au.decoded_samples, au.sample_rate, sample_start));
         }
     }
 
