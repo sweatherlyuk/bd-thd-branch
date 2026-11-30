@@ -136,12 +136,12 @@ mod tests {
             10_000,
             AudioFrameTiming { pts_90khz: 19_900, duration_90khz: 2_880 },
             10_000,
-            AudioFrameTiming { pts_90khz: 19_920, duration_90khz: 2_880 },
+            AudioFrameTiming { pts_90khz: 19_950, duration_90khz: 2_880 },
             0,
         ).unwrap();
         assert_eq!(result.outgoing_excess_90khz, 2_780);
-        assert_eq!(result.total_excess_after_90khz, 2_800);
-        assert!(!result.process_incoming_first);
+        assert_eq!(result.total_excess_after_90khz, 2_830);
+        assert!(result.process_incoming_first);
     }
 
     #[test]
