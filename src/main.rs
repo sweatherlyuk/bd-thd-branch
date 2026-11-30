@@ -150,7 +150,7 @@ fn run() -> Result<()> {
                     .with_context(|| format!("writing {}", path.display()))?;
                 Some(path)
             };
-            let (truehd_timeline, ac3_timeline, timeline_errors) =
+            let (mut truehd_timeline, mut ac3_timeline, timeline_errors) =
                 if let (Some(in_time), Some(out_time)) = (in_time_45khz, out_time_45khz) {
                     let truehd = truehd_timeline_from_frames(
                         stem, in_time, out_time, &split.report.truehd_access_units,
@@ -165,6 +165,12 @@ fn run() -> Result<()> {
                 } else {
                     (None, None, Vec::new())
                 };
+            if let Some(timeline) = &mut truehd_timeline {
+                timeline.source_path = Some(input.clone());
+            }
+            if let Some(timeline) = &mut ac3_timeline {
+                timeline.source_path = Some(input.clone());
+            }
             println!("Wrote per-clip TrueHD {} ({} bytes); AC-3: {}",
                 truehd_output.display(), split.truehd_bytes.len(),
                 ac3_output.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "no CRC-valid core frames found".to_string()));
