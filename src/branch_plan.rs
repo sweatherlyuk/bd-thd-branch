@@ -136,6 +136,7 @@ pub fn ac3_timeline_from_frames(
     Ok(PlayItemAudioTimeline {
         clip_id: clip_id.into(),
         play_item_index: None,
+        connection_condition: None,
         source_path: None,
         in_time_45khz,
         out_time_45khz,
