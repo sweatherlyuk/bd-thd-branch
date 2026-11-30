@@ -112,12 +112,18 @@ fn run() -> Result<()> {
         }
         Command::SplitClip { input, output_dir, pes_report, json } => {
             let bytes = fs::read(&input).with_context(|| format!("reading {}", input.display()))?;
-            let pes_report_path = pes_report.unwrap_or_else(|| input.with_extension("pes.json"));
-            let pes_segments: Vec<PesSegment> = if pes_report_path.is_file() {
-                let report_bytes = fs::read(&pes_report_path)
-                    .with_context(|| format!("reading {}", pes_report_path.display()))?;
+            let pes_report_path = if let Some(path) = pes_report {
+                anyhow::ensure!(path.is_file(), "PES report does not exist: {}", path.display());
+                Some(path)
+            } else {
+                let adjacent = input.with_extension("pes.json");
+                adjacent.is_file().then_some(adjacent)
+            };
+            let pes_segments: Vec<PesSegment> = if let Some(report_path) = &pes_report_path {
+                let report_bytes = fs::read(report_path)
+                    .with_context(|| format!("reading {}", report_path.display()))?;
                 let report: bd_thd_branch::DemuxReport = serde_json::from_slice(&report_bytes)
-                    .with_context(|| format!("parsing {}", pes_report_path.display()))?;
+                    .with_context(|| format!("parsing {}", report_path.display()))?;
                 report.pes_segments
             } else {
                 Vec::new()
@@ -146,7 +152,7 @@ fn run() -> Result<()> {
                     "input": input,
                     "truehd_output": truehd_output,
                     "ac3_output": ac3_output,
-                    "pes_report": if pes_report_path.is_file() { Some(pes_report_path) } else { None },
+                    "pes_report": pes_report_path,
                     "split_report": split.report,
                     "warning": "per-clip split only; not MPLS-trimmed, branch-corrected, or ready to mux as a playlist track"
                 }), &path)?;
