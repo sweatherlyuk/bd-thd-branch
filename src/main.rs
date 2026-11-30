@@ -495,8 +495,10 @@ fn run() -> Result<()> {
             let report = build_playlist_candidates(
                 &disc_root, &playlist, &output_dir, pes_prefix, &audio_layout, debug,
             )?;
-            let report_path = json.unwrap_or_else(|| output_dir.join("build-report.json"));
-            write_json(&report, &report_path)?;
+            let report_path = json.or_else(|| debug.then(|| output_dir.join("build-report.json")));
+            if let Some(path) = &report_path {
+                write_json(&report, path)?;
+            }
             println!("Audio layout: {}", report.audio_layout);
             if let Some(path) = &report.truehd_output {
                 println!("Wrote candidate TrueHD track: {path}");
@@ -512,7 +514,9 @@ fn run() -> Result<()> {
             } else {
                 println!("Per-PlayItem diagnostic files suppressed (use --debug to retain them).");
             }
-            println!("Build report: {}", report_path.display());
+            if let Some(path) = report_path {
+                println!("Build report: {}", path.display());
+            }
             println!("TrueHD parser errors: {}; decoder/lossless-check warnings: {}",
                 report.truehd_parse_errors, report.truehd_decode_errors);
             println!("mkvmerge command: {}", report.mkvmerge_command);
