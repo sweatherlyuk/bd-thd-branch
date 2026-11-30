@@ -6,7 +6,7 @@
 
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, fs};
+use std::{collections::HashSet, fs, io::{Read, Seek, SeekFrom, Write}};
 
 use crate::{PlayItemAudioTimeline, PlaylistFrameSelectionPlan};
 
@@ -32,10 +32,19 @@ pub struct AssembledTrack {
 /// Each timeline must refer to its original combined PID .es file, and its frame
 /// byte ranges must identify only the requested codec (TrueHD AUs or AC-3 frames).
 /// The same function is used for the TrueHD and AC-3 timeline arrays separately.
-pub fn assemble_selected_track(
+/// Stream selected original frame ranges to a writer in bounded chunks.
+/// The callback sees the exact same bytes in output order and can incrementally
+/// validate them without retaining the assembled playlist in memory.
+pub fn assemble_selected_track_to_writer<W, F>(
     timelines: &[PlayItemAudioTimeline],
     plan: &PlaylistFrameSelectionPlan,
-) -> Result<AssembledTrack> {
+    writer: &mut W,
+    mut on_chunk: F,
+) -> Result<AssembledTrackReport>
+where
+    W: Write,
+    F: FnMut(&[u8]) -> Result<()>,
+{
     ensure!(!timelines.is_empty(), "no PlayItem timelines supplied");
     ensure!(
         timelines.len() == plan.play_items.len(),
@@ -54,9 +63,10 @@ pub fn assemble_selected_track(
         i128::from(first_frame.pts_90khz_subticks) - first_in_pts
     ).context("initial audio/video offset exceeds signed 64-bit range")?;
 
-    let mut output = Vec::new();
+    let mut output_bytes = 0u64;
     let mut selected_frame_count = 0usize;
     let mut per_play_item_frame_counts = Vec::with_capacity(timelines.len());
+    let mut buffer = [0u8; 64 * 1024];
 
     for (item_index, (timeline, selection)) in timelines.iter().zip(&plan.play_items).enumerate() {
         ensure!(
@@ -68,8 +78,10 @@ pub fn assemble_selected_track(
         );
         let source_path = timeline.source_path.as_ref()
             .with_context(|| format!("PlayItem {} has no source_path", item_index + 1))?;
-        let source = fs::read(source_path)
-            .with_context(|| format!("reading source elementary payload {}", source_path.display()))?;
+        let mut source = fs::File::open(source_path)
+            .with_context(|| format!("opening source elementary payload {}", source_path.display()))?;
+        let source_len = source.metadata()
+            .with_context(|| format!("reading metadata for {}", source_path.display()))?.len();
 
         let mut seen = HashSet::new();
         let mut previous_end = 0u64;
@@ -82,8 +94,22 @@ pub fn assemble_selected_track(
             let end = start.checked_add(frame.byte_len as u64)
                 .context("source frame byte range overflow")?;
             ensure!(start >= previous_end, "selected frame byte ranges overlap or are out of order in PlayItem {}", item_index + 1);
-            ensure!(end <= source.len() as u64, "selected frame exceeds source file for PlayItem {}", item_index + 1);
-            output.extend_from_slice(&source[start as usize..end as usize]);
+            ensure!(end <= source_len, "selected frame exceeds source file for PlayItem {}", item_index + 1);
+
+            source.seek(SeekFrom::Start(start))
+                .with_context(|| format!("seeking to byte {start} in {}", source_path.display()))?;
+            let mut remaining = frame.byte_len as u64;
+            while remaining > 0 {
+                let count = remaining.min(buffer.len() as u64) as usize;
+                source.read_exact(&mut buffer[..count])
+                    .with_context(|| format!("reading selected frame bytes from {}", source_path.display()))?;
+                writer.write_all(&buffer[..count])
+                    .context("writing assembled elementary-stream bytes")?;
+                on_chunk(&buffer[..count])?;
+                output_bytes = output_bytes.checked_add(count as u64)
+                    .context("assembled output byte count overflow")?;
+                remaining -= count as u64;
+            }
             previous_end = end;
             item_count += 1;
         }
@@ -92,18 +118,25 @@ pub fn assemble_selected_track(
         per_play_item_frame_counts.push(item_count);
     }
 
-    ensure!(!output.is_empty(), "assembled elementary stream is empty");
-    Ok(AssembledTrack {
-        report: AssembledTrackReport {
-            play_item_count: timelines.len(),
-            selected_frame_count,
-            output_bytes: output.len(),
-            initial_offset_90khz_subticks,
-            per_play_item_frame_counts,
-            note: "frame bytes copied unchanged in playlist order; no TrueHD restart-header/lossless-check repair or player validation performed".to_string(),
-        },
-        bytes: output,
+    ensure!(output_bytes > 0, "assembled elementary stream is empty");
+    Ok(AssembledTrackReport {
+        play_item_count: timelines.len(),
+        selected_frame_count,
+        output_bytes: usize::try_from(output_bytes).context("assembled output exceeds addressable report size")?,
+        initial_offset_90khz_subticks,
+        per_play_item_frame_counts,
+        note: "frame bytes copied unchanged in playlist order; streamed in bounded chunks; no TrueHD restart-header/lossless-check repair or player validation performed".to_string(),
     })
+}
+
+/// Compatibility wrapper for callers that explicitly need an in-memory result.
+pub fn assemble_selected_track(
+    timelines: &[PlayItemAudioTimeline],
+    plan: &PlaylistFrameSelectionPlan,
+) -> Result<AssembledTrack> {
+    let mut bytes = Vec::new();
+    let report = assemble_selected_track_to_writer(timelines, plan, &mut bytes, |_| Ok(()))?;
+    Ok(AssembledTrack { bytes, report })
 }
 
 #[cfg(test)]
