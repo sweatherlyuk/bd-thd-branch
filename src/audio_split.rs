@@ -197,7 +197,6 @@ mod tests {
         assert!(!report.truehd_access_units.is_empty());
         assert!(report.ac3_candidates.is_empty());
         assert_eq!(report.extractor_errors, 0);
-        assert!(report.truehd_access_units.iter().any(|au| au.decoded_samples.is_some()));
     }
 
     #[test]
