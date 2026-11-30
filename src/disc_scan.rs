@@ -127,6 +127,9 @@ pub fn scan_disc_folder(disc_root: &Path, supplied_playlist: &Path) -> Result<Di
                                 if !matched.is_empty() { ep_error = Some(format!("STC ID {} resolves to {} sequence entries; refusing to guess", item.stc_id, stc_matches.len())); }
                                 None
                             };
+                        if !matched.is_empty() && info.cpi.is_none() {
+                            ep_error = Some("CLPI has no CPI section; no EP_map lookup is available".to_string());
+                        }
                         if let (Some(cpi), Some(stc_start)) = (&info.cpi, stc_start) {
                             for pid in &matched {
                                 let maps: Vec<_> = cpi.streams.iter().filter(|m| m.pid == *pid).collect();
