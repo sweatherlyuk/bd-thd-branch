@@ -34,7 +34,15 @@ Blu-ray playlist inspection and TrueHD seamless-branch diagnostics.
 
 `inspect-mixed` can inspect a previously extracted combined elementary payload and report TrueHD AU ranges plus header/length/CRC-checked AC-3 candidates. `split-clip` can separate one clip into raw per-clip `.thd` and `.ac3` files only when every byte is accounted for; these are not corrected playlist tracks and must not be concatenated across PlayItems. Complete AC-3 candidates include both CRC results; the reported containing-PES PTS is not an AU-level timestamp. These are diagnostic candidates, not corrected output tracks.
 
-When `split-clip` is given both `--in-time-45khz` and `--out-time-45khz`, its JSON report attempts to include a trimmed `truehd_timeline` and `ac3_timeline`. A timeline is omitted with an explicit error if any required frame lacks an anchored/propagated PTS or duration.\n\nThe `plan` command accepts a JSON array of `PlayItemAudioTimeline` records (clip ID, MPLS IN/OUT times, and ordered frames with exact PTS/duration in 1/1568th of a 90 kHz tick). Combine the per-clip timeline objects in playlist order and run it separately for TrueHD and AC-3 so the two codecs maintain independent excess counters. It does not infer missing timestamps.
+When `split-clip` is given both `--in-time-45khz` and `--out-time-45khz`, its JSON report attempts to include a trimmed `truehd_timeline` and `ac3_timeline`. A timeline is omitted with an explicit error if any required frame lacks an anchored/propagated PTS or duration.\n\n`collect` combines per-PlayItem timeline objects from `split-clip` reports in the exact order supplied (which must match the selected MPLS PlayItem order). `plan` applies the playlist branch algorithm. `assemble` copies the selected original frame byte ranges into a playlist-level candidate `.thd` or `.ac3`; it reports TrueHD decoder warnings and validates every AC-3 frame CRC. The TrueHD and AC-3 paths must be run separately because each codec has its own accumulated-excess counter. Any missing frame PTS/duration causes timeline creation to fail rather than guessing.
+
+Example mux after both candidate tracks have been generated:
+
+```sh
+mkvmerge -o output.mkv video.mkv playlist.thd playlist.ac3
+```
+
+The assembled files are candidate playlist tracks, not independently reference-validated audio. TrueHD restart-header/lossless-check repair is not implemented, and the `mkvmerge` output must be checked against a trusted PCM reference and real players before treating it as final.
 
 The `build` command intentionally fails closed. It never writes a guessed or unverified TrueHD stream. Final export must preserve the AC-3 compatibility core: if validated combined interleaving is not possible, it must emit separate corrected `.thd` and `.ac3` tracks with separate timing sidecars. This is necessary because TrueHD lossless checks can span branch boundaries; blindly patching a check byte is not a valid repair strategy.
 
@@ -85,7 +93,13 @@ bd-thd-branch inspect-mixed clip.es --json mixed-audio-report.json
 bd-thd-branch split-clip clip.es --output-dir clip-split --in-time-45khz 100000 --out-time-45khz 200000 --json clip-split.json
 
 # Apply the tested branch planner to exact per-PlayItem frame timelines
+bd-thd-branch collect --codec truehd split-001.json split-002.json --output truehd-timelines.json
 bd-thd-branch plan truehd-timelines.json --output truehd-plan.json
+bd-thd-branch assemble truehd-timelines.json truehd-plan.json --codec truehd --output playlist.thd --json playlist-thd.json
+
+bd-thd-branch collect --codec ac3 split-001.json split-002.json --output ac3-timelines.json
+bd-thd-branch plan ac3-timelines.json --output ac3-plan.json
+bd-thd-branch assemble ac3-timelines.json ac3-plan.json --codec ac3 --output playlist.ac3 --json playlist-ac3.json
 ```
 
 The `extract` command can extract the corroborated TrueHD PID from each PlayItem's M2TS file into separate `.es` combined elementary-payload files. It extracts the full clip PES payload, not the PlayItem in/out interval; it does not interpret Blu-ray private PES framing unless an explicitly verified `--pes-prefix` is supplied. Do not concatenate these files and assume the result represents the playlist: that loses the playlist branch context this project is intended to model.
