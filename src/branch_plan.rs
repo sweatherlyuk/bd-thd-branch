@@ -319,8 +319,8 @@ mod tests {
 
     #[test]
     fn rejects_short_interior_play_item() {
-        let a = timeline("00001", 900, 1_000, 1_000, 1_990);
-        let mut b = timeline("00002", 1_000, 2_000, 1_992, 3_990);
+        let a = timeline("00001", 900, 1_000, 1_690, 5);
+        let mut b = timeline("00002", 1_000, 1_976, 1_992, 27);
         b.frames.truncate(2);
         let c = timeline("00003", 1_976, 2_076, 3_944, 5);
         assert!(plan_playlist_frames(&[a, b, c], 0).is_err());
