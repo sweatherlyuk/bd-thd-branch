@@ -202,9 +202,9 @@ mod tests {
             // coarse: ref fine 0, PTS high 0, SPN 100
             cpi.extend_from_slice(&0u32.to_be_bytes());
             cpi.extend_from_slice(&100u32.to_be_bytes());
-            // fine: PTS 0 / SPN 0, then PTS 1 / SPN 10
-            cpi.extend_from_slice(&0u32.to_be_bytes());
-            cpi.extend_from_slice(&(1u32 << 17 | 10).to_be_bytes());
+            // fine: PTS 0 / SPN 100, then PTS 1 / SPN 110
+            cpi.extend_from_slice(&100u32.to_be_bytes());
+            cpi.extend_from_slice(&(1u32 << 17 | 110).to_be_bytes());
         }
         let len = (cpi.len() - 4) as u32;
         cpi[0..4].copy_from_slice(&len.to_be_bytes());
