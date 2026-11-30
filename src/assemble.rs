@@ -27,11 +27,6 @@ pub struct AssembledTrack {
     pub report: AssembledTrackReport,
 }
 
-/// Copy selected original frame ranges in playlist order into one elementary stream.
-///
-/// Each timeline must refer to its original combined PID .es file, and its frame
-/// byte ranges must identify only the requested codec (TrueHD AUs or AC-3 frames).
-/// The same function is used for the TrueHD and AC-3 timeline arrays separately.
 /// Stream selected original frame ranges to a writer in bounded chunks.
 /// The callback sees the exact same bytes in output order and can incrementally
 /// validate them without retaining the assembled playlist in memory.
