@@ -2,7 +2,7 @@
 
 Experimental Blu-ray seamless-branch audio reconstruction for accessible, authorized extracted BDMV folders.
 
-The tool produces **separate playlist-level TrueHD and AC-3 candidate elementary streams** (output mode B). Use MKVToolNix `mkvmerge` to mux them with the video. It does not create an MKV itself.
+The tool can produce **separate TrueHD and AC-3 tracks**, **one interleaved TrueHD/AC-3 elementary stream**, or **both layouts**. Use MKVToolNix `mkvmerge` to mux the selected audio output with the video. It does not create an MKV itself.
 
 ## Implemented
 
@@ -16,7 +16,7 @@ The tool produces **separate playlist-level TrueHD and AC-3 candidate elementary
 - MPLS IN/OUT trimming, per-codec accumulated-excess branch selection, and playlist-wide planning. TrueHD and AC-3 maintain independent excess counters.
 - Connection handling: condition 5 applies the audio splice selection; condition 6 preserves the already logically continuous audio frames; condition 1 (non-seamless) is refused rather than flattened into a continuous elementary stream.
 - Playlist candidate assembly copies selected original AU/frame bytes unchanged. AC-3 output is revalidated frame-by-frame; TrueHD parser/decoder warnings are reported.
-- One-command `build` pipeline and lower-level `collect`, `plan`, and `assemble` stages for diagnostics.
+- One-command `process` pipeline with mandatory `--audio-layout separate|interleaved|both`; lower-level `collect`, `plan`, and `assemble` stages remain available for diagnostics.
 
 ## Quick start
 
@@ -35,26 +35,33 @@ The user must supply the intended playlist explicitly. Use its numeric identifie
 
 ```sh
 # Linux
-bd-thd-branch process /media/mydisc 00001 --output-dir process-output --json process-output/process-report.json
+bd-thd-branch process /media/mydisc 00001 --output-dir process-output --audio-layout separate --json process-output/process-report.json
 
 # Windows
-bd-thd-branch process "D:/Rips/MyDisc" 00001 --output-dir process-output --json process-output/process-report.json
+bd-thd-branch process "D:/Rips/MyDisc" 00001 --output-dir process-output --audio-layout separate --json process-output/process-report.json
 ```
 
 If the Blu-ray PES payload has a private prefix, pass `--pes-prefix N` only when that prefix length has been independently identified. The tool does not guess it.
 
-On success, the output directory contains:
+The required `--audio-layout` selects the final files:
 
-- `playlist.thd` — playlist-level TrueHD candidate.
-- `playlist.ac3` — playlist-level AC-3 candidate, when the interleaved core is present in every PlayItem.
-- Per-PlayItem `.es`, `.thd`, and optional `.ac3` files, plus `.pes.json`, `.item.json`, and `.split.json` diagnostic reports.
-- `process-report.json` — frame selection, validation warnings, and recommended MKVToolNix sync offsets.
+- `separate`: `playlist.thd` and, when present in every PlayItem, `playlist.ac3`.
+- `interleaved`: `playlist.interleaved.thd`, containing the selected TrueHD access units and AC-3 core frames ordered by reconstructed presentation timestamps. This mode requires an AC-3 core throughout the playlist.
+- `both`: all three files above (when an AC-3 core is present).
+
+The default output contains only the selected playlist-level audio file(s) and `build-report.json` (or the path supplied with `--json`). Per-PlayItem `.es`, `.thd`, and optional `.ac3` files, plus `.pes.json`, `.item.json`, and `.split.json` diagnostic reports, are retained only when `--debug` is supplied:
+
+```sh
+bd-thd-branch process /media/mydisc 00800 --output-dir process-output --audio-layout interleaved --debug
+```
+
+Without `--debug`, intermediate elementary payloads are held in a temporary working directory and removed after processing.
 
 The build fails closed on ambiguous TrueHD PIDs, incomplete or unknown frame timing, discontinuous per-clip timelines, unsupported non-seamless joins, or inconsistent AC-3 core presence across PlayItems.
 
 ### Mux with MKVToolNix
 
-Read the two `recommended_mkvmerge_sync_ms` values from the build report. Use the TrueHD value for the `.thd` input and the AC-3 value for the `.ac3` input:
+For `separate` and `both`, read the `truehd_mkvmerge_sync_ms` and (if present) `ac3_mkvmerge_sync_ms` values from the report. For `interleaved`, use `interleaved_mkvmerge_sync_ms` and the single `playlist.interleaved.thd` input. The report includes a suggested command for the selected layout.
 
 ```sh
 mkvmerge --timestamp-scale -1 -o output.mkv video.mkv \
@@ -68,7 +75,7 @@ Omit the AC-3 input if the report says no AC-3 core was present. For raw AC-3/Tr
 
 For debugging, the stages can be run separately:
 
-1. `extract` writes per-PlayItem `.es` and timing/metadata sidecars, and attempts the split automatically.
+1. `extract` is an explicit diagnostic command: it writes per-PlayItem `.es` and timing/metadata sidecars, and attempts the split automatically.
 2. `collect --codec truehd` (and separately `--codec ac3`) combines `.split.json` timeline objects in PlayItem-index order.
 3. `plan` applies the branch-selection rules for that codec.
 4. `assemble` writes the selected original frame byte ranges to a playlist-level candidate track.
