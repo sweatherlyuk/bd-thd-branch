@@ -80,6 +80,15 @@ fn assign_frame_pts(
             _ => None,
         };
     }
+    if let Some(first_anchor) = result.iter().position(Option::is_some) {
+        for index in (0..first_anchor).rev() {
+            let Some(next_pts) = result[index + 1] else { break };
+            let Some(duration) = durations[index] else { break };
+            let previous = i128::from(next_pts) - i128::from(duration);
+            result[index] = Some(i64::try_from(previous)
+                .map_err(|_| anyhow::anyhow!("back-propagated frame PTS exceeds signed 64-bit sub-tick range"))?);
+        }
+    }
     Ok(result)
 }
 
@@ -348,6 +357,28 @@ mod tests {
                 Some(75 * crate::PTS_SUBTICKS_PER_TICK),
                 Some(75 * crate::PTS_SUBTICKS_PER_TICK),
             ],
+            &segments,
+            0,
+        ).unwrap();
+        assert_eq!(pts, vec![
+            Some(90_000 * crate::PTS_SUBTICKS_PER_TICK),
+            Some(90_075 * crate::PTS_SUBTICKS_PER_TICK),
+            Some(90_150 * crate::PTS_SUBTICKS_PER_TICK),
+        ]);
+    }
+
+    #[test]
+    fn back_propagates_from_first_exact_pes_anchor() {
+        let segments = [PesSegment {
+            elementary_start: 168,
+            elementary_end: 300,
+            pts_90khz: Some(90_150),
+            unwrapped_pts_90khz: Some(90_150),
+        }];
+        let duration = 75 * crate::PTS_SUBTICKS_PER_TICK;
+        let pts = assign_frame_pts(
+            &[0, 84, 168],
+            &[Some(duration), Some(duration), Some(duration)],
             &segments,
             0,
         ).unwrap();
