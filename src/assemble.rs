@@ -204,21 +204,27 @@ pub struct AssembledInterleavedTrack {
 struct InterleavedFrame {
     pts: i64,
     play_item_index: usize,
+    source_index: usize,
     source_offset: u64,
+    byte_len: usize,
     codec_order: u8,
-    bytes: Vec<u8>,
 }
 
-/// Merge independently selected TrueHD AUs and AC-3 core frames into one
-/// elementary stream, ordered by reconstructed presentation timestamps.
-/// Equal-PTS frames from the same source PlayItem retain their original .es
-/// byte order. Source ranges must not overlap.
-pub fn assemble_interleaved_track(
+/// Stream a timestamp-ordered merge of selected TrueHD AUs and AC-3 core frames.
+/// Only compact frame descriptors are retained while sorting; compressed frame
+/// payloads are read from their source files after ordering is known.
+pub fn assemble_interleaved_track_to_writer<W, F>(
     truehd_timelines: &[PlayItemAudioTimeline],
     truehd_plan: &PlaylistFrameSelectionPlan,
     ac3_timelines: &[PlayItemAudioTimeline],
     ac3_plan: &PlaylistFrameSelectionPlan,
-) -> Result<AssembledInterleavedTrack> {
+    writer: &mut W,
+    mut on_chunk: F,
+) -> Result<InterleavedTrackReport>
+where
+    W: Write,
+    F: FnMut(&[u8]) -> Result<()>,
+{
     ensure!(!truehd_timelines.is_empty(), "no TrueHD PlayItem timelines supplied");
     ensure!(truehd_timelines.len() == ac3_timelines.len(),
         "TrueHD and AC-3 timeline counts differ");
@@ -243,6 +249,7 @@ pub fn assemble_interleaved_track(
     let mut frames = Vec::new();
     let mut truehd_count = 0usize;
     let mut ac3_count = 0usize;
+    let mut source_lengths = Vec::with_capacity(truehd_timelines.len());
 
     for item_index in 0..truehd_timelines.len() {
         let truehd_timeline = &truehd_timelines[item_index];
@@ -265,8 +272,9 @@ pub fn assemble_interleaved_track(
         ensure!(truehd_path == ac3_path,
             "TrueHD and AC-3 PlayItem {} do not reference the same combined source payload",
             item_index + 1);
-        let source = fs::read(truehd_path)
-            .with_context(|| format!("reading source elementary payload {}", truehd_path.display()))?;
+        let source_len = fs::metadata(truehd_path)
+            .with_context(|| format!("reading metadata for {}", truehd_path.display()))?.len();
+        source_lengths.push(source_len);
         let playlist_index = truehd_timeline.play_item_index.unwrap_or(item_index + 1);
 
         let mut ranges: Vec<(u64, u64)> = Vec::new();
@@ -284,15 +292,16 @@ pub fn assemble_interleaved_track(
                 let start = frame.source_offset;
                 let end = start.checked_add(frame.byte_len as u64)
                     .context("interleaved source frame range overflow")?;
-                ensure!(end <= source.len() as u64,
+                ensure!(end <= source_len,
                     "selected frame exceeds source file for PlayItem {}", item_index + 1);
                 ranges.push((start, end));
                 frames.push(InterleavedFrame {
                     pts: frame.pts_90khz_subticks,
                     play_item_index: playlist_index,
+                    source_index: item_index,
                     source_offset: start,
+                    byte_len: frame.byte_len,
                     codec_order,
-                    bytes: source[start as usize..end as usize].to_vec(),
                 });
                 if codec_order == 0 { truehd_count += 1; } else { ac3_count += 1; }
             }
@@ -308,24 +317,59 @@ pub fn assemble_interleaved_track(
     ensure!(ac3_count > 0, "interleaved output requires selected AC-3 core frames");
     frames.sort_by_key(|frame| (frame.pts, frame.play_item_index, frame.source_offset, frame.codec_order));
 
-    let output_bytes = frames.iter().map(|frame| frame.bytes.len()).sum();
-    let mut output = Vec::with_capacity(output_bytes);
-    for frame in frames {
-        output.extend_from_slice(&frame.bytes);
+    let mut source_files: Vec<Option<fs::File>> =
+        std::iter::repeat_with(|| None).take(truehd_timelines.len()).collect();
+    let mut output_bytes = 0u64;
+    let mut buffer = [0u8; 64 * 1024];
+    for frame in &frames {
+        let timeline = &truehd_timelines[frame.source_index];
+        let path = timeline.source_path.as_ref().context("missing interleaved source path")?;
+        let source = match source_files[frame.source_index].as_mut() {
+            Some(source) => source,
+            None => {
+                source_files[frame.source_index] = Some(fs::File::open(path)
+                    .with_context(|| format!("opening interleaved source {}", path.display()))?);
+                source_files[frame.source_index].as_mut().expect("source file was just opened")
+            }
+        };
+        source.seek(SeekFrom::Start(frame.source_offset))
+            .with_context(|| format!("seeking to byte {} in {}", frame.source_offset, path.display()))?;
+        let mut remaining = frame.byte_len as u64;
+        while remaining > 0 {
+            let count = remaining.min(buffer.len() as u64) as usize;
+            source.read_exact(&mut buffer[..count])
+                .with_context(|| format!("reading selected frame from {}", path.display()))?;
+            writer.write_all(&buffer[..count]).context("writing interleaved stream")?;
+            on_chunk(&buffer[..count])?;
+            output_bytes = output_bytes.checked_add(count as u64)
+                .context("interleaved output byte count overflow")?;
+            remaining -= count as u64;
+        }
     }
-    ensure!(!output.is_empty(), "assembled interleaved elementary stream is empty");
+    ensure!(output_bytes > 0, "assembled interleaved elementary stream is empty");
 
-    Ok(AssembledInterleavedTrack {
-        report: InterleavedTrackReport {
-            play_item_count: truehd_timelines.len(),
-            selected_truehd_frame_count: truehd_count,
-            selected_ac3_frame_count: ac3_count,
-            output_bytes: output.len(),
-            initial_offset_90khz_subticks: initial_offset,
-            ordering: "frames sorted by reconstructed PTS; equal-PTS frames within a PlayItem retain source .es byte order".to_string(),
-        },
-        bytes: output,
+    Ok(InterleavedTrackReport {
+        play_item_count: truehd_timelines.len(),
+        selected_truehd_frame_count: truehd_count,
+        selected_ac3_frame_count: ac3_count,
+        output_bytes: usize::try_from(output_bytes).context("interleaved output exceeds addressable report size")?,
+        initial_offset_90khz_subticks: initial_offset,
+        ordering: "frames sorted by reconstructed PTS; equal-PTS frames within a PlayItem retain source .es byte order; payloads streamed from source ranges".to_string(),
     })
+}
+
+/// Compatibility wrapper for callers that explicitly need an in-memory result.
+pub fn assemble_interleaved_track(
+    truehd_timelines: &[PlayItemAudioTimeline],
+    truehd_plan: &PlaylistFrameSelectionPlan,
+    ac3_timelines: &[PlayItemAudioTimeline],
+    ac3_plan: &PlaylistFrameSelectionPlan,
+) -> Result<AssembledInterleavedTrack> {
+    let mut bytes = Vec::new();
+    let report = assemble_interleaved_track_to_writer(
+        truehd_timelines, truehd_plan, ac3_timelines, ac3_plan, &mut bytes, |_| Ok(()),
+    )?;
+    Ok(AssembledInterleavedTrack { bytes, report })
 }
 
 #[cfg(test)]
