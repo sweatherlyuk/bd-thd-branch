@@ -342,12 +342,75 @@ fn run() -> Result<()> {
                 }), &item_report_path)?;
                 fs::write(&output, &es)
                     .with_context(|| format!("writing {}", output.display()))?;
+                let split_report_path = output.with_extension("split.json");
+                let split_status = match split_mixed_clip(&es, &report.pes_segments) {
+                    Ok(split) => {
+                        let stem = output.file_stem().and_then(|value| value.to_str()).unwrap_or("clip");
+                        let truehd_output = output_dir.join(format!("{stem}.thd"));
+                        fs::write(&truehd_output, &split.truehd_bytes)?;
+                        let ac3_output = if split.ac3_bytes.is_empty() {
+                            None
+                        } else {
+                            let path = output_dir.join(format!("{stem}.ac3"));
+                            fs::write(&path, &split.ac3_bytes)?;
+                            Some(path)
+                        };
+                        let source_path = output.canonicalize()?;
+                        let truehd_timeline = truehd_timeline_from_frames(
+                            &item.clip_id, item.in_time_45khz, item.out_time_45khz,
+                            &split.report.truehd_access_units,
+                        ).and_then(|timeline| trim_playitem_timeline(&timeline));
+                        let ac3_timeline = ac3_timeline_from_frames(
+                            &item.clip_id, item.in_time_45khz, item.out_time_45khz,
+                            &split.report.ac3_frames,
+                        ).and_then(|timeline| trim_playitem_timeline(&timeline));
+                        let mut timeline_errors = Vec::new();
+                        if let Err(error) = &truehd_timeline { timeline_errors.push(format!("TrueHD: {error:#}")); }
+                        if let Err(error) = &ac3_timeline { timeline_errors.push(format!("AC-3: {error:#}")); }
+                        let mut truehd_timeline = truehd_timeline.ok();
+                        let mut ac3_timeline = ac3_timeline.ok();
+                        if let Some(timeline) = &mut truehd_timeline {
+                            timeline.source_path = Some(source_path.clone());
+                            timeline.play_item_index = Some(item.index);
+                            timeline.connection_condition = Some(item.connection_condition);
+                        }
+                        if let Some(timeline) = &mut ac3_timeline {
+                            timeline.source_path = Some(source_path);
+                            timeline.play_item_index = Some(item.index);
+                            timeline.connection_condition = Some(item.connection_condition);
+                        }
+                        let split_report = serde_json::json!({
+                            "input": output,
+                            "truehd_output": truehd_output,
+                            "ac3_output": ac3_output,
+                            "split_report": split.report,
+                            "truehd_timeline": truehd_timeline,
+                            "ac3_timeline": ac3_timeline,
+                            "timeline_errors": timeline_errors,
+                            "warning": "per-clip split and timing only; playlist branch selection has not yet been applied"
+                        });
+                        write_json(&split_report, &split_report_path)?;
+                        serde_json::json!({"split_report": split_report_path, "split_error": null})
+                    }
+                    Err(error) => {
+                        let split_report = serde_json::json!({
+                            "input": output,
+                            "truehd_timeline": null,
+                            "ac3_timeline": null,
+                            "split_error": format!("{error:#}"),
+                            "warning": "mixed stream could not be safely separated; no per-clip THD/AC3 output was written"
+                        });
+                        write_json(&split_report, &split_report_path)?;
+                        serde_json::json!({"split_report": split_report_path, "split_error": format!("{error:#}")})
+                    }
+                };
                 println!("PlayItem {} clip {} PID 0x{:04x}: {} PES packets, {} bytes -> {}",
                     item.index, item.clip_id, pid, report.pes_packets,
                     report.elementary_bytes, output.display());
                 extracted.push(serde_json::json!({
                     "play_item": item.index, "clip_id": item.clip_id, "pid": pid,
-                    "output": output, "pes_report": pes_report_path, "item_report": item_report_path, "demux": report,
+                    "output": output, "pes_report": pes_report_path, "item_report": item_report_path,
+                    "split": split_status, "demux": report,
                     "playlist_in_45khz": item.in_time_45khz,
                     "playlist_out_45khz": item.out_time_45khz,
                     "mixed_audio_inspection": mixed,
