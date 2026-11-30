@@ -278,6 +278,7 @@ pub fn inspect_truehd(bytes: &[u8], input_name: &str, presentation: usize) -> Re
     for extracted in extractor {
         let frame = match extracted {
             Ok(frame) => frame,
+            Err(ExtractError::InsufficientData) => break,
             Err(e) => {
                 parse_errors += 1;
                 access_units.push(AuReport {
@@ -510,6 +511,7 @@ mod tests {
     fn upstream_truehd_fixture_can_be_extracted_and_decoded() {
         let report = inspect_truehd(truehd::process::EXAMPLE_DATA, "upstream-fixture", 0).unwrap();
         assert!(!report.access_units.is_empty());
+        assert_eq!(report.parse_errors, 0);
     }
 
     #[test]
