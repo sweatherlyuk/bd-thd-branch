@@ -1,0 +1,185 @@
+//! Playlist-wide frame-selection planner for one codec.
+//!
+//! Input frame timelines must already have exact frame PTS values and be mapped
+//! to the selected PlayItem time ranges. This planner applies the per-connection
+//! selection rules and carries accumulated excess across the entire playlist.
+
+use anyhow::{ensure, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::branch::{select_connection_frames, AudioFrameTiming, ConnectionSelection};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaylistAudioFrame {
+    pub source_offset: u64,
+    pub pts_90khz: i64,
+    pub duration_90khz_subticks: i64,
+}
+
+impl PlaylistAudioFrame {
+    fn timing(&self) -> AudioFrameTiming {
+        AudioFrameTiming {
+            pts_90khz: self.pts_90khz,
+            duration_90khz_subticks: self.duration_90khz_subticks,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlayItemAudioTimeline {
+    pub clip_id: String,
+    pub in_time_45khz: u64,
+    pub out_time_45khz: u64,
+    /// Frames in presentation order, already trimmed/mapped for this PlayItem.
+    pub frames: Vec<PlaylistAudioFrame>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionPlanEntry {
+    pub outgoing_play_item: usize,
+    pub incoming_play_item: usize,
+    pub selection: ConnectionSelection,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlayItemFrameSelection {
+    pub clip_id: String,
+    pub selected_frame_indices: Vec<usize>,
+    pub dropped_frame_indices: Vec<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaylistFrameSelectionPlan {
+    pub play_items: Vec<PlayItemFrameSelection>,
+    pub connections: Vec<ConnectionPlanEntry>,
+    pub total_excess_before_90khz_subticks: i64,
+    pub total_excess_after_90khz_subticks: i64,
+}
+
+/// Apply the accumulated-excess connection rules to one codec across a playlist.
+///
+/// Call this independently for TrueHD and AC-3 so each codec has its own running
+/// excess value. Frames must be exact, presentation-ordered, and trimmed/mapped
+/// to the PlayItem interval before calling. At least two frames are required per
+/// PlayItem; four are required for interior PlayItems to avoid overlapping boundary
+/// pairs at both ends.
+pub fn plan_playlist_frames(
+    play_items: &[PlayItemAudioTimeline],
+    initial_total_excess_90khz_subticks: i64,
+) -> Result<PlaylistFrameSelectionPlan> {
+    ensure!(!play_items.is_empty(), "playlist contains no audio PlayItems");
+    for (index, item) in play_items.iter().enumerate() {
+        ensure!(item.frames.len() >= 2, "PlayItem {} has fewer than two frames", index + 1);
+        if index > 0 && index + 1 < play_items.len() {
+            ensure!(item.frames.len() >= 4, "interior PlayItem {} needs at least four boundary frames", index + 1);
+        }
+        ensure!(item.out_time_45khz > item.in_time_45khz, "PlayItem {} has invalid time range", index + 1);
+    }
+
+    let mut selected: Vec<Vec<bool>> = play_items
+        .iter()
+        .map(|item| vec![true; item.frames.len()])
+        .collect();
+    let mut connections = Vec::with_capacity(play_items.len().saturating_sub(1));
+    let mut total_excess = initial_total_excess_90khz_subticks;
+
+    for index in 0..play_items.len().saturating_sub(1) {
+        let outgoing = &play_items[index];
+        let incoming = &play_items[index + 1];
+        let outgoing_last = outgoing.frames.last().expect("validated nonempty frames").timing();
+        let incoming_first = incoming.frames.first().expect("validated nonempty frames").timing();
+        let selection = select_connection_frames(
+            outgoing.out_time_45khz,
+            outgoing_last,
+            incoming.in_time_45khz,
+            incoming_first,
+            total_excess,
+        )?;
+
+        let outgoing_last_index = outgoing.frames.len() - 1;
+        selected[index][outgoing_last_index] = selection.process_outgoing_last;
+        selected[index + 1][0] = selection.process_incoming_first;
+        // The adjacent frames AF[m-1] and AF[n+1] are always retained.
+        selected[index][outgoing_last_index - 1] = selection.process_outgoing_previous;
+        selected[index + 1][1] = selection.process_incoming_next;
+        total_excess = selection.total_excess_after_90khz_subticks;
+        connections.push(ConnectionPlanEntry {
+            outgoing_play_item: index + 1,
+            incoming_play_item: index + 2,
+            selection,
+        });
+    }
+
+    let play_item_selections = play_items
+        .iter()
+        .zip(selected)
+        .map(|(item, flags)| {
+            let selected_frame_indices = flags.iter().enumerate()
+                .filter_map(|(index, keep)| keep.then_some(index)).collect();
+            let dropped_frame_indices = flags.iter().enumerate()
+                .filter_map(|(index, keep)| (!keep).then_some(index)).collect();
+            PlayItemFrameSelection {
+                clip_id: item.clip_id.clone(),
+                selected_frame_indices,
+                dropped_frame_indices,
+            }
+        })
+        .collect();
+
+    Ok(PlaylistFrameSelectionPlan {
+        play_items: play_item_selections,
+        connections,
+        total_excess_before_90khz_subticks: initial_total_excess_90khz_subticks,
+        total_excess_after_90khz_subticks: total_excess,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::branch::PTS_SUBTICKS_PER_TICK;
+
+    fn timeline(clip: &str, first_pts: i64, last_pts: i64) -> PlayItemAudioTimeline {
+        let d = 75 * PTS_SUBTICKS_PER_TICK;
+        PlayItemAudioTimeline {
+            clip_id: clip.to_string(),
+            in_time_45khz: 1_000,
+            out_time_45khz: 2_000,
+            frames: vec![
+                PlaylistAudioFrame { source_offset: 0, pts_90khz: first_pts, duration_90khz_subticks: d },
+                PlaylistAudioFrame { source_offset: 84, pts_90khz: first_pts + 1, duration_90khz_subticks: d },
+                PlaylistAudioFrame { source_offset: 168, pts_90khz: last_pts - 1, duration_90khz_subticks: d },
+                PlaylistAudioFrame { source_offset: 252, pts_90khz: last_pts, duration_90khz_subticks: d },
+            ],
+        }
+    }
+
+    #[test]
+    fn plans_two_item_connection_and_preserves_order() {
+        let a = timeline("00001", 1_000, 1_990);
+        let b = timeline("00002", 1_992, 2_990);
+        let plan = plan_playlist_frames(&[a, b], 0).unwrap();
+        assert_eq!(plan.connections.len(), 1);
+        assert_eq!(plan.play_items[0].dropped_frame_indices, Vec::<usize>::new());
+        assert_eq!(plan.play_items[1].dropped_frame_indices, Vec::<usize>::new());
+    }
+
+    #[test]
+    fn carries_excess_across_multiple_connections() {
+        let a = timeline("00001", 1_000, 1_990);
+        let b = timeline("00002", 1_992, 2_990);
+        let c = timeline("00003", 2_995, 3_990);
+        let plan = plan_playlist_frames(&[a, b, c], 0).unwrap();
+        assert_eq!(plan.connections.len(), 2);
+        assert!(plan.total_excess_after_90khz_subticks >= 0);
+    }
+
+    #[test]
+    fn rejects_short_interior_play_item() {
+        let a = timeline("00001", 1_000, 1_990);
+        let mut b = timeline("00002", 1_992, 2_990);
+        b.frames.truncate(2);
+        let c = timeline("00003", 2_995, 3_990);
+        assert!(plan_playlist_frames(&[a, b, c], 0).is_err());
+    }
+}
