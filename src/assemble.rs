@@ -48,7 +48,7 @@ pub fn assemble_selected_track(
 
     for (item_index, (timeline, selection)) in timelines.iter().zip(&plan.play_items).enumerate() {
         ensure!(
-            timeline.clip_id == selection.clip_id,
+            timeline.clip_id == selection.clip_id && timeline.play_item_index == selection.play_item_index,
             "timeline/plan clip mismatch at PlayItem {}: {} != {}",
             item_index + 1,
             timeline.clip_id,
@@ -122,8 +122,8 @@ mod tests {
         let timelines = vec![timeline("a", &a_path), timeline("b", &b_path)];
         let plan = PlaylistFrameSelectionPlan {
             play_items: vec![
-                PlayItemFrameSelection { clip_id: "a".into(), selected_frame_indices: vec![0, 2], dropped_frame_indices: vec![1] },
-                PlayItemFrameSelection { clip_id: "b".into(), selected_frame_indices: vec![1, 2], dropped_frame_indices: vec![0] },
+                PlayItemFrameSelection { clip_id: "a".into(), play_item_index: None, selected_frame_indices: vec![0, 2], dropped_frame_indices: vec![1] },
+                PlayItemFrameSelection { clip_id: "b".into(), play_item_index: None, selected_frame_indices: vec![1, 2], dropped_frame_indices: vec![0] },
             ],
             connections: Vec::new(),
             total_excess_before_90khz_subticks: 0,
