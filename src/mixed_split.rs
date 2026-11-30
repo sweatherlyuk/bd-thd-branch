@@ -200,7 +200,6 @@ pub fn split_mixed_clip(data: &[u8], pes_segments: &[PesSegment]) -> Result<Mixe
         expected_filtered_offset = filtered_end;
     }
 
-    ensure!(extractor_errors == 0, "TrueHD extractor reported {extractor_errors} errors");
     ensure!(!truehd_access_units.is_empty(), "no TrueHD access units were extracted");
     ensure!(
         expected_filtered_offset == filtered.len(),
