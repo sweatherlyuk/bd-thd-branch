@@ -232,7 +232,7 @@ mod tests {
         assert!(parse_cpi(&b, 32).is_err());
         let mut b = fixture(false);
         // First directory's relative map address points beyond the CPI section.
-        b[32 + 4 + 2 + 1 + 1 + 8..32 + 4 + 2 + 1 + 1 + 12]
+        b[32 + 4 + 4 + 9..32 + 4 + 4 + 13]
             .copy_from_slice(&u32::MAX.to_be_bytes());
         assert!(parse_cpi(&b, 32).is_err());
     }
