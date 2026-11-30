@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::{fs, path::PathBuf};
 
-use bd_thd_branch::{demux_pid, inspect_file, inspect_mixed_payload, inspect_mixed_payload_with_pts, load_mpls, scan_disc_folder, split_mixed_clip, PesSegment, write_json};
+use bd_thd_branch::{demux_pid, inspect_file, inspect_mixed_payload, inspect_mixed_payload_with_pts, load_mpls, scan_disc_folder, split_mixed_clip, plan_playlist_frames, PlayItemAudioTimeline, PesSegment, write_json};
 
 #[derive(Debug, Parser)]
 #[command(name = "bd-thd-branch", version, about = "Blu-ray MPLS and TrueHD seamless-branch diagnostics")]
@@ -20,6 +20,8 @@ enum Command {
     InspectMixed { input: PathBuf, #[arg(long)] json: Option<PathBuf> },
     /// Split one extracted clip into per-clip THD and AC3 elementary streams (not playlist-corrected).
     SplitClip { input: PathBuf, #[arg(short, long)] output_dir: PathBuf, #[arg(long)] pes_report: Option<PathBuf>, #[arg(long)] json: Option<PathBuf> },
+    /// Apply the per-codec branch planner to a JSON array of exact PlayItem frame timelines.
+    Plan { input: PathBuf, #[arg(short, long)] output: PathBuf, #[arg(long, default_value_t = 0)] initial_excess_subticks: i64 },
     /// Extract one PID's PES elementary payload from a 188-byte TS or 192-byte M2TS file.
     Demux { input: PathBuf, #[arg(long, value_parser = parse_pid)] pid: u16, #[arg(long, default_value_t = 0)] pes_prefix: usize, #[arg(short, long)] output: PathBuf, #[arg(long)] json: Option<PathBuf> },
     /// Extract the uniquely corroborated TrueHD PID from each selected PlayItem's M2TS clip.
@@ -159,6 +161,15 @@ fn run() -> Result<()> {
                     "warning": "per-clip split only; not MPLS-trimmed, branch-corrected, or ready to mux as a playlist track"
                 }), &path)?;
             }
+        }
+        Command::Plan { input, output, initial_excess_subticks } => {
+            let bytes = fs::read(&input).with_context(|| format!("reading {}", input.display()))?;
+            let timelines: Vec<PlayItemAudioTimeline> = serde_json::from_slice(&bytes)
+                .with_context(|| format!("parsing frame timelines from {}", input.display()))?;
+            let plan = plan_playlist_frames(&timelines, initial_excess_subticks)?;
+            write_json(&plan, &output)?;
+            println!("Wrote branch plan for {} PlayItems and {} connections to {}",
+                plan.play_items.len(), plan.connections.len(), output.display());
         }
         Command::Demux { input, pid, pes_prefix, output, json } => {
             let bytes = fs::read(&input).with_context(|| format!("reading {}", input.display()))?;
