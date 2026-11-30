@@ -76,3 +76,30 @@ pub fn parse_stn_table(data: &[u8], start: usize, item_end: usize) -> Result<Vec
     }
     Ok(result)
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn parses_primary_audio_truehd_pid() {
+        let mut data = vec![0u8; 2];
+        data.extend_from_slice(&[0, 0]); // reserved
+        data.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0]); // one primary audio
+        data.extend_from_slice(&[0, 0, 0, 0]); // reserved
+        data.extend_from_slice(&[3, 1, 0x11, 0x00]); // stream entry: main clip PID
+        data.extend_from_slice(&[5, 0x83, 0x11, b'e', b'n', b'g']); // TrueHD attrs
+        let length = (data.len() - 2) as u16;
+        data[0..2].copy_from_slice(&length.to_be_bytes());
+        let parsed = parse_stn_table(&data, 0, data.len()).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].category, "primary_audio");
+        assert_eq!(parsed[0].pid, Some(0x1100));
+        assert_eq!(parsed[0].coding_type, Some(0x83));
+        assert_eq!(parsed[0].language.as_deref(), Some("eng"));
+    }
+    #[test]
+    fn rejects_stn_table_outside_item() {
+        assert!(parse_stn_table(&[0, 20, 0], 0, 3).is_err());
+    }
+}
