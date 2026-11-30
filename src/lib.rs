@@ -320,6 +320,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn demuxes_a_single_pes_from_ts_pid() {
+        let pid: u16 = 0x1100;
+        let audio = [0xF8, 0x72, 0x6F, 0xBA];
+        let mut pes = vec![0, 0, 1, 0xBD, 0, 7, 0x80, 0, 0];
+        pes.extend_from_slice(&audio);
+        let mut packet = vec![0xff; 188];
+        packet[0] = 0x47;
+        packet[1] = 0x40 | ((pid >> 8) as u8 & 0x1f);
+        packet[2] = pid as u8;
+        packet[3] = 0x30;
+        let adaptation_len = 183 - pes.len();
+        packet[4] = adaptation_len as u8;
+        packet[5] = 0;
+        let payload_at = 5 + adaptation_len;
+        packet[payload_at..payload_at + pes.len()].copy_from_slice(&pes);
+        let (out, report) = demux_pid(&packet, pid, 0).unwrap();
+        assert_eq!(out, audio);
+        assert_eq!(report.pes_packets, 1);
+        assert_eq!(report.continuity_errors, 0);
+    }
+
+    #[test]
     fn upstream_truehd_fixture_can_be_extracted_and_decoded() {
         let report = inspect_truehd(truehd::process::EXAMPLE_DATA, "upstream-fixture", 0).unwrap();
         assert!(!report.access_units.is_empty());
