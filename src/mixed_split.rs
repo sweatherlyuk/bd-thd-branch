@@ -52,13 +52,18 @@ fn assign_frame_pts(
     offsets: &[usize],
     durations: &[Option<i64>],
     segments: &[PesSegment],
+    initial_prefix_bytes: usize,
 ) -> Result<Vec<Option<i64>>> {
     ensure!(offsets.len() == durations.len(), "frame offset/duration arrays differ in length");
     let mut result = Vec::with_capacity(offsets.len());
     let mut next_pts: Option<i128> = None;
     for (&offset, &duration) in offsets.iter().zip(durations) {
         if let Some(anchor) = segments.iter().find(|segment|
-            segment.elementary_start == offset as u64 && segment.unwrapped_pts_90khz.is_some()
+            (segment.elementary_start == offset as u64
+                || (segment.elementary_start == 0
+                    && initial_prefix_bytes > 0
+                    && initial_prefix_bytes as u64 == offset as u64))
+                && segment.unwrapped_pts_90khz.is_some()
         ) {
             next_pts = anchor.unwrapped_pts_90khz.map(|pts|
                 i128::from(pts) * i128::from(crate::PTS_SUBTICKS_PER_TICK)
@@ -245,7 +250,7 @@ pub fn split_mixed_clip(data: &[u8], pes_segments: &[PesSegment]) -> Result<Mixe
     let truehd_offsets: Vec<usize> = truehd_access_units.iter().map(|frame| frame.offset).collect();
     let truehd_durations: Vec<Option<i64>> = truehd_access_units.iter()
         .map(|frame| frame.duration_90khz_subticks).collect();
-    let truehd_pts = assign_frame_pts(&truehd_offsets, &truehd_durations, pes_segments)?;
+    let truehd_pts = assign_frame_pts(&truehd_offsets, &truehd_durations, pes_segments, timestamp_prefix_bytes)?;
     for (frame, pts) in truehd_access_units.iter_mut().zip(truehd_pts) {
         frame.pts_90khz_subticks = pts;
     }
@@ -259,7 +264,7 @@ pub fn split_mixed_clip(data: &[u8], pes_segments: &[PesSegment]) -> Result<Mixe
     let ac3_offsets: Vec<usize> = ac3_frames.iter().map(|frame| frame.offset).collect();
     let ac3_durations: Vec<Option<i64>> = ac3_frames.iter()
         .map(|frame| frame.duration_90khz_subticks).collect();
-    let ac3_pts = assign_frame_pts(&ac3_offsets, &ac3_durations, pes_segments)?;
+    let ac3_pts = assign_frame_pts(&ac3_offsets, &ac3_durations, pes_segments, 0)?;
     for (frame, pts) in ac3_frames.iter_mut().zip(ac3_pts) {
         frame.pts_90khz_subticks = pts;
     }
@@ -344,6 +349,7 @@ mod tests {
                 Some(75 * crate::PTS_SUBTICKS_PER_TICK),
             ],
             &segments,
+            0,
         ).unwrap();
         assert_eq!(pts, vec![
             Some(90_000 * crate::PTS_SUBTICKS_PER_TICK),
@@ -354,13 +360,13 @@ mod tests {
 
     #[test]
     fn leaves_unanchored_frames_without_guessed_timestamps() {
-        let pts = assign_frame_pts(&[10, 20], &[Some(100), Some(100)], &[]).unwrap();
+        let pts = assign_frame_pts(&[10, 20], &[Some(100), Some(100)], &[], 0).unwrap();
         assert_eq!(pts, vec![None, None]);
     }
 
     #[test]
     fn splits_synthetic_interleaved_core_without_losing_truehd_aus() {
-        let source = &truehd::process::EXAMPLE_DATA[16..100];
+        let source = &truehd::process::EXAMPLE_DATA[..100];
         let mut mixed = Vec::new();
         mixed.extend_from_slice(source);
         let ac3_offset = mixed.len();
@@ -373,7 +379,7 @@ mod tests {
             unwrapped_pts_90khz: Some(90_000),
         }];
         let split = split_mixed_clip(&mixed, &segments).unwrap();
-        assert_eq!(split.truehd_bytes, source);
+        assert_eq!(split.truehd_bytes, &source[16..]);
         assert_eq!(split.ac3_bytes, valid_ac3_frame());
         assert_eq!(split.report.truehd_access_units.len(), 1);
         assert_eq!(split.report.ac3_frames.len(), 1);
