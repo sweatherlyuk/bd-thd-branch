@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::{fs, path::PathBuf};
 
-use bd_thd_branch::{demux_pid, inspect_file, inspect_mixed_payload, inspect_mixed_payload_with_pts, load_mpls, scan_disc_folder, split_mixed_clip, write_json};
+use bd_thd_branch::{demux_pid, inspect_file, inspect_mixed_payload, inspect_mixed_payload_with_pts, load_mpls, scan_disc_folder, split_mixed_clip, PesSegment, write_json};
 
 #[derive(Debug, Parser)]
 #[command(name = "bd-thd-branch", version, about = "Blu-ray MPLS and TrueHD seamless-branch diagnostics")]
@@ -19,7 +19,7 @@ enum Command {
     /// Inspect a combined TrueHD/AC-3 elementary payload without writing corrected tracks.
     InspectMixed { input: PathBuf, #[arg(long)] json: Option<PathBuf> },
     /// Split one extracted clip into per-clip THD and AC3 elementary streams (not playlist-corrected).
-    SplitClip { input: PathBuf, #[arg(short, long)] output_dir: PathBuf, #[arg(long)] json: Option<PathBuf> },
+    SplitClip { input: PathBuf, #[arg(short, long)] output_dir: PathBuf, #[arg(long)] pes_report: Option<PathBuf>, #[arg(long)] json: Option<PathBuf> },
     /// Extract one PID's PES elementary payload from a 188-byte TS or 192-byte M2TS file.
     Demux { input: PathBuf, #[arg(long, value_parser = parse_pid)] pid: u16, #[arg(long, default_value_t = 0)] pes_prefix: usize, #[arg(short, long)] output: PathBuf, #[arg(long)] json: Option<PathBuf> },
     /// Extract the uniquely corroborated TrueHD PID from each selected PlayItem's M2TS clip.
@@ -110,10 +110,20 @@ fn run() -> Result<()> {
             println!("{}", report.note);
             if let Some(path) = json { write_json(&report, &path)?; }
         }
-        Command::SplitClip { input, output_dir, json } => {
+        Command::SplitClip { input, output_dir, pes_report, json } => {
             let bytes = fs::read(&input).with_context(|| format!("reading {}", input.display()))?;
-            let split = split_mixed_clip(&bytes, &[]);
-            let split = split.with_context(|| format!("splitting mixed elementary payload {}", input.display()))?;
+            let pes_report_path = pes_report.unwrap_or_else(|| input.with_extension("pes.json"));
+            let pes_segments: Vec<PesSegment> = if pes_report_path.is_file() {
+                let report_bytes = fs::read(&pes_report_path)
+                    .with_context(|| format!("reading {}", pes_report_path.display()))?;
+                let report: bd_thd_branch::DemuxReport = serde_json::from_slice(&report_bytes)
+                    .with_context(|| format!("parsing {}", pes_report_path.display()))?;
+                report.pes_segments
+            } else {
+                Vec::new()
+            };
+            let split = split_mixed_clip(&bytes, &pes_segments)
+                .with_context(|| format!("splitting mixed elementary payload {}", input.display()))?;
             fs::create_dir_all(&output_dir)
                 .with_context(|| format!("creating output directory {}", output_dir.display()))?;
             let stem = input.file_stem().and_then(|value| value.to_str()).unwrap_or("clip");
@@ -136,6 +146,7 @@ fn run() -> Result<()> {
                     "input": input,
                     "truehd_output": truehd_output,
                     "ac3_output": ac3_output,
+                    "pes_report": if pes_report_path.is_file() { Some(pes_report_path) } else { None },
                     "split_report": split.report,
                     "warning": "per-clip split only; not MPLS-trimmed, branch-corrected, or ready to mux as a playlist track"
                 }), &path)?;
@@ -168,6 +179,8 @@ fn run() -> Result<()> {
                 let mixed = inspect_mixed_payload_with_pts(&es, &report.pes_segments);
                 let output = output_dir.join(format!("{:03}-clip-{}-pid-{:04x}.es",
                     item.index, item.clip_id, pid));
+                let pes_report_path = output.with_extension("pes.json");
+                write_json(&report, &pes_report_path)?;
                 fs::write(&output, &es)
                     .with_context(|| format!("writing {}", output.display()))?;
                 println!("PlayItem {} clip {} PID 0x{:04x}: {} PES packets, {} bytes -> {}",
@@ -175,7 +188,7 @@ fn run() -> Result<()> {
                     report.elementary_bytes, output.display());
                 extracted.push(serde_json::json!({
                     "play_item": item.index, "clip_id": item.clip_id, "pid": pid,
-                    "output": output, "demux": report,
+                    "output": output, "pes_report": pes_report_path, "demux": report,
                     "playlist_in_45khz": item.in_time_45khz,
                     "playlist_out_45khz": item.out_time_45khz,
                     "mixed_audio_inspection": mixed,
