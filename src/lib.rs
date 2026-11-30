@@ -206,6 +206,110 @@ pub fn inspect_file(path: &Path, presentation: usize) -> Result<StreamReport> {
     inspect_truehd(&bytes, &path.display().to_string(), presentation)
 }
 
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DemuxReport {
+    pub pid: u16,
+    pub packet_size: usize,
+    pub pes_packets: u64,
+    pub elementary_bytes: u64,
+    pub continuity_errors: u64,
+    pub transport_errors: u64,
+    pub pts_90khz: Vec<u64>,
+}
+
+/// Extract one PID's PES elementary payload from an MPEG-2 TS or 192-byte M2TS.
+/// The caller supplies the PID (normally obtained from the PlayItem STN table/CLPI).
+/// A caller may skip a disc-specific prefix at the start of each PES payload; the
+/// default is zero because this function does not guess at private Blu-ray framing.
+pub fn demux_pid(data: &[u8], pid: u16, pes_payload_prefix: usize) -> Result<(Vec<u8>, DemuxReport)> {
+    ensure!(pid <= 0x1fff, "PID must be in 0..=0x1fff");
+    let packet_size = if data.len() >= 192 && data[4] == 0x47 { 192 }
+        else if data.len() >= 188 && data[0] == 0x47 { 188 }
+        else { bail!("input is not aligned to 188-byte TS or 192-byte M2TS packets") };
+    ensure!(data.len() % packet_size == 0, "input length is not a multiple of {packet_size}");
+    let sync_offset = if packet_size == 192 { 4 } else { 0 };
+
+    let mut elementary = Vec::new();
+    let mut current_pes = Vec::new();
+    let mut current_pts = None;
+    let mut report = DemuxReport {
+        pid, packet_size, pes_packets: 0, elementary_bytes: 0,
+        continuity_errors: 0, transport_errors: 0, pts_90khz: Vec::new(),
+    };
+    let mut last_cc: Option<u8> = None;
+
+    let flush = |pes: &mut Vec<u8>, out: &mut Vec<u8>, rep: &mut DemuxReport,
+                 prefix: usize, pts: &mut Option<u64>| -> Result<()> {
+        if pes.is_empty() { return Ok(()); }
+        ensure!(pes.len() >= 9, "truncated PES header for PID 0x{:04x}", rep.pid);
+        ensure!(pes[0..3] == [0, 0, 1], "invalid PES start code for PID 0x{:04x}", rep.pid);
+        let header_end = 9usize.checked_add(pes[8] as usize).context("PES header length overflow")?;
+        ensure!(header_end <= pes.len(), "PES optional header exceeds assembled packet");
+        let declared = u16::from_be_bytes([pes[4], pes[5]]) as usize;
+        let usable_end = if declared == 0 { pes.len() } else { pes.len().min(6 + declared) };
+        ensure!(header_end <= usable_end, "PES packet length shorter than its header");
+        let start = header_end.checked_add(prefix).context("PES prefix overflow")?;
+        ensure!(start <= usable_end, "configured PES payload prefix exceeds payload length");
+        out.extend_from_slice(&pes[start..usable_end]);
+        rep.pes_packets += 1;
+        rep.elementary_bytes = out.len() as u64;
+        if let Some(p) = pts.take() { rep.pts_90khz.push(p); }
+        pes.clear();
+        Ok(())
+    };
+
+    for packet in data.chunks_exact(packet_size) {
+        let ts = &packet[sync_offset..sync_offset + 188];
+        ensure!(ts[0] == 0x47, "TS sync byte missing at packet {}", report.pes_packets);
+        let tei = ts[1] & 0x80 != 0;
+        let pusi = ts[1] & 0x40 != 0;
+        let packet_pid = (((ts[1] & 0x1f) as u16) << 8) | ts[2] as u16;
+        if packet_pid != pid { continue; }
+        if tei { report.transport_errors += 1; }
+        let adaptation_control = (ts[3] >> 4) & 0x03;
+        ensure!(adaptation_control != 0, "reserved adaptation_control on PID 0x{:04x}", pid);
+        let cc = ts[3] & 0x0f;
+        let has_payload = adaptation_control & 1 != 0;
+        let mut payload_pos = 4usize;
+        if adaptation_control & 2 != 0 {
+            let len = ts[4] as usize;
+            payload_pos = 5usize.checked_add(len).context("adaptation field overflow")?;
+            ensure!(payload_pos <= 188, "adaptation field exceeds TS packet");
+        }
+        if !has_payload || payload_pos == 188 { continue; }
+        if let Some(prev) = last_cc {
+            let expected = (prev + 1) & 0x0f;
+            if cc != expected { report.continuity_errors += 1; }
+        }
+        last_cc = Some(cc);
+        let payload = &ts[payload_pos..];
+
+        if pusi {
+            flush(&mut current_pes, &mut elementary, &mut report, pes_payload_prefix, &mut current_pts)?;
+            ensure!(payload.len() >= 9 && payload[0..3] == [0, 0, 1],
+                "PID 0x{:04x} payload-unit-start is not a PES header", pid);
+            current_pes.extend_from_slice(payload);
+            let flags = (payload[7] >> 6) & 0x03;
+            if flags == 2 || flags == 3 {
+                ensure!(payload.len() >= 14, "truncated PES PTS");
+                let p = &payload[9..14];
+                let pts = (((p[0] as u64 >> 1) & 7) << 30)
+                    | ((p[1] as u64) << 22)
+                    | (((p[2] as u64 >> 1) & 0x7f) << 15)
+                    | ((p[3] as u64) << 7)
+                    | ((p[4] as u64 >> 1) & 0x7f);
+                current_pts = Some(pts);
+            }
+        } else if !current_pes.is_empty() {
+            current_pes.extend_from_slice(payload);
+        }
+    }
+    flush(&mut current_pes, &mut elementary, &mut report, pes_payload_prefix, &mut current_pts)?;
+    ensure!(report.pes_packets > 0, "no PES packets found for PID 0x{:04x}", pid);
+    Ok((elementary, report))
+}
+
 pub fn write_json<T: Serialize>(value: &T, path: &Path) -> Result<()> {
     let json = serde_json::to_vec_pretty(value)?;
     fs::write(path, json).with_context(|| format!("writing {}", path.display()))
