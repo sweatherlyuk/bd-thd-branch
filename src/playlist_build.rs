@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::{fs, io::{BufWriter, Write}, path::Path, time::{Duration, Instant}};
 
 use crate::{
-    ac3_timeline_from_frames, assemble_interleaved_track, assemble_selected_track, assemble_selected_track_to_writer, demux_pid, find_ac3_candidates,
+    ac3_timeline_from_frames, assemble_interleaved_track_to_writer, assemble_selected_track, assemble_selected_track_to_writer, demux_pid, find_ac3_candidates,
     plan_playlist_frames, scan_disc_folder, split_mixed_clip, TrueHdStreamValidator,
     trim_playitem_timeline, truehd_timeline_from_frames, AssembledTrackReport,
     DiscScanReport, InterleavedTrackReport, PlaylistFrameSelectionPlan, PTS_SUBTICKS_PER_TICK,
@@ -265,6 +265,8 @@ pub fn build_playlist_candidates(
     }
 
     let truehd_plan = plan_playlist_frames(&truehd_timelines, 0)?;
+    let write_separate = matches!(audio_layout, "separate" | "both");
+    let write_interleaved = matches!(audio_layout, "interleaved" | "both");
     let truehd_output_path = output_dir.join("playlist.thd");
 
     // Write selected frames directly to a temporary file. The same bounded chunks
@@ -323,20 +325,35 @@ pub fn build_playlist_candidates(
             (None, None, None, None)
         };
 
-    let write_separate = matches!(audio_layout, "separate" | "both");
-    let write_interleaved = matches!(audio_layout, "interleaved" | "both");
     if write_interleaved {
         ensure!(ac3_plan.is_some() && ac3_assembled.is_some(),
             "interleaved output was requested, but the playlist has no AC-3 core");
     }
 
+    let interleaved_output_path = output_dir.join("playlist.interleaved.thd");
     let interleaved_assembled = if write_interleaved {
-        Some(assemble_interleaved_track(
-            &truehd_timelines,
-            &truehd_plan,
-            &ac3_timelines,
-            ac3_plan.as_ref().context("missing AC-3 selection plan")?,
-        )?)
+        ensure!(ac3_plan.is_some() && ac3_assembled.is_some(),
+            "interleaved output was requested, but the playlist has no AC-3 core");
+        let mut temporary = tempfile::NamedTempFile::new_in(output_dir)
+            .context("creating temporary interleaved output file")?;
+        let report = {
+            let mut writer = BufWriter::new(temporary.as_file_mut());
+            let report = assemble_interleaved_track_to_writer(
+                &truehd_timelines,
+                &truehd_plan,
+                &ac3_timelines,
+                ac3_plan.as_ref().context("missing AC-3 selection plan")?,
+                &mut writer,
+                |_| Ok(()),
+            )?;
+            writer.flush().context("flushing temporary interleaved output")?;
+            temporary.as_file().sync_all().context("syncing temporary interleaved output")?;
+            report
+        };
+        temporary.persist(&interleaved_output_path)
+            .map_err(|error| error.error)
+            .with_context(|| format!("publishing {}", interleaved_output_path.display()))?;
+        Some(report)
     } else {
         None
     };
@@ -358,14 +375,7 @@ pub fn build_playlist_candidates(
         None
     };
 
-    let interleaved_output_path = output_dir.join("playlist.interleaved.thd");
-    let interleaved_output = if let Some(assembled) = &interleaved_assembled {
-        fs::write(&interleaved_output_path, &assembled.bytes)
-            .with_context(|| format!("writing {}", interleaved_output_path.display()))?;
-        Some(interleaved_output_path.display().to_string())
-    } else {
-        None
-    };
+    let interleaved_output = interleaved_assembled.as_ref().map(|_| interleaved_output_path.display().to_string());
 
     // In "both" mode the report recommends the conventional split-track mux
     // command; in "interleaved" mode it points at the combined elementary stream.
@@ -393,7 +403,7 @@ pub fn build_playlist_candidates(
         truehd_output,
         ac3_output,
         interleaved_output,
-        interleaved_assembly: interleaved_assembled.map(|track| track.report),
+        interleaved_assembly: interleaved_assembled,
         interleaved_mkvmerge_sync_ms: interleaved_sync,
         truehd_plan,
         ac3_plan,
