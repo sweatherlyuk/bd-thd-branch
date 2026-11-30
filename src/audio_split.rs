@@ -125,7 +125,9 @@ pub fn inspect_mixed_payload_with_pts(data: &[u8], pes_segments: &[crate::PesSeg
                 offset: frame.offset as usize,
                 length: frame.data.len(),
                 major_sync: frame.is_major_sync(),
-                containing_pes_pts_90khz: pes_segments.iter().find(|segment|\n                    segment.elementary_start <= frame.offset && frame.offset < segment.elementary_end\n                ).and_then(|segment| segment.pts_90khz),
+                containing_pes_pts_90khz: pes_segments.iter().find(|segment|
+                    segment.elementary_start <= frame.offset && frame.offset < segment.elementary_end
+                ).and_then(|segment| segment.pts_90khz),
             }),
             Err(_) => extractor_errors += 1,
         }
