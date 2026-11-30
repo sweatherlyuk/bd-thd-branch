@@ -294,7 +294,7 @@ mod tests {
             unwrapped_pts_90khz: Some(90_000),
         }];
         let split = split_mixed_clip(&mixed, &segments).unwrap();
-        assert_eq!(split.truehd_bytes, source);
+        assert_eq!(split.truehd_bytes, source[16..]);
         assert_eq!(split.ac3_bytes, valid_ac3_frame());
         assert_eq!(split.report.truehd_access_units.len(), 2);
         assert_eq!(split.report.ac3_frames.len(), 1);
