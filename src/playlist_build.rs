@@ -325,12 +325,6 @@ pub fn build_playlist_candidates(
             ensure!(validated_frames == report.selected_frame_count,
                 "validated {validated_frames} AC-3 frames but assembled {}",
                 report.selected_frame_count);
-            if write_separate {
-                temporary.persist(&path).map_err(|error| error.error)
-                    .with_context(|| format!("publishing {}", path.display()))?;
-            } else {
-                drop(temporary);
-            }
             (Some(plan), Some(report), Some(path), Some(true), write_separate.then_some(temporary))
         } else {
             (None, None, None, None, None)
@@ -430,7 +424,7 @@ pub fn build_playlist_candidates(
         truehd_plan,
         ac3_plan,
         truehd_assembly: truehd_assembly_report,
-        ac3_assembly: ac3_assembly_report.map(|track| track.report),
+        ac3_assembly: ac3_assembly_report,
         truehd_inspection_performed: truehd_validation.is_some(),
         truehd_validation_elapsed_ms,
         truehd_parse_errors: truehd_validation.as_ref().map(|report| report.parse_errors),
