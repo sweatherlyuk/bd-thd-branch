@@ -130,6 +130,12 @@ pub fn trim_playitem_timeline(timeline: &PlayItemAudioTimeline) -> Result<PlayIt
     ).unwrap_or(timeline.frames.len() - 1);
     ensure!(end >= start, "no audio frames span the PlayItem time range");
 
+    let overlaps_interval = timeline.frames.iter().any(|frame| {
+        let frame_start = i128::from(frame.pts_90khz_subticks);
+        let frame_end = frame_start + i128::from(frame.duration_90khz_subticks);
+        frame_start < out_pts && frame_end > in_pts
+    });
+    ensure!(overlaps_interval, "no audio frame overlaps the PlayItem IN/OUT interval");
     let frames = timeline.frames[start..=end].to_vec();
     ensure!(frames.len() >= 2, "PlayItem boundary window contains fewer than two frames");
     Ok(PlayItemAudioTimeline {
@@ -258,6 +264,16 @@ mod tests {
         let mut unanchored = frame;
         unanchored.pts_90khz_subticks = None;
         assert!(truehd_timeline_from_frames("00001", 100, 200, &[unanchored]).is_err());
+    }
+
+    #[test]
+    fn trims_to_boundary_frames_around_playitem_interval() {
+        let full = timeline("00001", 1_000, 2_000, 1_992, 3_990);
+        let trimmed = trim_playitem_timeline(&full).unwrap();
+        assert_eq!(trimmed.frames.first().unwrap().pts_90khz_subticks,
+            1_993 * PTS_SUBTICKS_PER_TICK);
+        assert_eq!(trimmed.frames.last().unwrap().pts_90khz_subticks,
+            3_990 * PTS_SUBTICKS_PER_TICK);
     }
 
     #[test]
