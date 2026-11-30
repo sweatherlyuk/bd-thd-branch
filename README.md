@@ -1,69 +1,65 @@
 # bd-thd-branch
 
-A playlist-aware Blu-ray TrueHD branch analysis and reconstruction tool.
+Blu-ray playlist inspection and TrueHD seamless-branch diagnostics.
 
-> **Status: experimental foundation — not yet a TrueHD remuxer.**
->
-> This repository is being bootstrapped. The current implementation provides a safe CLI and a machine-readable branch-plan model. It does **not** yet parse MPLS/CLPI/M2TS, select TrueHD access units, rewrite TrueHD restart headers, or certify Dolby lossless-check conformance. The `build` command deliberately refuses to emit an audio stream until those operations are implemented and tested against reference discs.
+**Status: experimental.** This version parses the primary MPLS PlayItem sequence and inspects extracted TrueHD elementary streams using the `truehd` library. It is not yet a complete Blu-ray-to-MKV remuxer.
 
-## Goals
+## Implemented
 
-- Interpret Blu-ray playlist PlayItems and their clip in/out points.
-- Extract TrueHD access units while preserving source clip, packet, PTS and AU provenance.
-- Model seamless-branch boundaries and accumulated audio excess explicitly.
-- Produce an auditable selection plan; never silently drop or duplicate decoded samples.
-- Preserve compressed TrueHD without re-encoding.
-- Validate bitstream integrity, decoded PCM continuity, A/V timing and ordinary MKV playback.
+- MPLS header and primary PlayItem parsing (clip ID, codec ID, STC ID, in/out timestamps, connection condition, multi-angle flag).
+- MPLS 45 kHz timestamps are retained and duration is also exposed in 90 kHz ticks.
+- TrueHD elementary-stream extraction, parsing and presentation decoding through `truehd` 0.7.2.
+- Access-unit byte offsets, frame sizes, major-sync flags, parse/decode errors and decoded sample totals.
+- Branch-point reporting from the TrueHD parser, including the decoder-buffer conditions and failed-condition names.
+- JSON reports for automation and regression testing.
 
-## Current commands
+## Not yet implemented
 
-```text
-bd-thd-branch analyse <playlist.mpls>
-bd-thd-branch plan <playlist.mpls> --output branch-plan.json
-bd-thd-branch validate-plan <branch-plan.json>
-bd-thd-branch build <playlist.mpls> --plan branch-plan.json --output corrected.thd
-```
+- CLPI parsing and STC/EP-map resolution.
+- Blu-ray M2TS demultiplexing (including PES private data handling and PID discovery).
+- Mapping playlist in/out times to exact TrueHD AU boundaries across clip files.
+- A branch-selection algorithm that accounts for accumulated audio excess and proves exact decoded sample continuity.
+- Safe AU stream rewriting and restart-header/lossless-check rewriting.
+- PCM comparison against a reference playlist presentation.
+- MKV muxing and MPC-HC/VLC/Plex interoperability tests.
 
-At this stage, the CLI validates the plan format and its internal timeline invariants. Disc parsing and stream construction are explicitly reported as not implemented; `build` exits non-zero rather than writing a misleading or potentially damaged stream.
+The `build` command intentionally fails closed. It never writes a guessed or unverified TrueHD stream. This is necessary because TrueHD lossless checks can span branch boundaries; blindly patching a check byte is not a valid repair strategy.
 
 ## Build
 
-Requires Rust stable.
+Rust 1.88 or later:
 
 ```sh
 cargo test
 cargo build --release
 ```
 
-## Acceptance status
+The `truehd` dependency is the research parser/decoder from [truehdd/truehdd](https://github.com/truehdd/truehdd/tree/main/truehd). That project describes itself as experimental; this application inherits that limitation.
 
-| Requirement | Status |
-|---|---|
-| MPLS/CLPI interpretation | Not implemented |
-| M2TS/PES TrueHD extraction | Not implemented |
-| AU indexing with clip/PTS provenance | Data model only |
-| Playlist-aware branch AU selection | Not implemented |
-| Accumulated excess accounting | Data model only |
-| TrueHD parity/CRC/restart-header verification | Not implemented |
-| Lossless-check verification with branch exceptions | Not implemented |
-| Corrected TrueHD stream writing | Intentionally disabled |
-| PCM reference comparison | Not implemented |
-| MKV mux and player interoperability tests | Not implemented |
+## Usage
 
-A passing plan validation is **not** evidence that the resulting audio is Dolby-conformant or that it matches a playlist presentation.
+```sh
+# Inspect playlist structure
+bd-thd-branch analyse BDMV/PLAYLIST/00001.mpls
 
-## Safety and verification principles
+# Save playlist report
+bd-thd-branch analyse BDMV/PLAYLIST/00001.mpls --json playlist.json
 
-- Never "fix" a lossless-check byte merely to make a decoder log clean. The check is related to decoded sample state and can span branch boundaries.
-- If a check field is ever changed, its enclosing restart-header integrity field must also be recalculated.
-- Validate the selected presentation by decoding and comparing PCM against a trusted reference, not by checksum success alone.
-- Keep an exception ledger for branch-related check mismatches rather than silently suppressing them.
-- Preserve source provenance for every retained AU and record every omitted AU with a reason.
+# Inspect an already-extracted TrueHD elementary stream
+bd-thd-branch inspect audio.thd --presentation 0
 
-## Contributing test material
+# Machine-readable diagnostics
+bd-thd-branch inspect audio.thd --presentation 0 --json truehd-report.json
+```
 
-Synthetic fixtures are useful for parsers, but end-to-end acceptance requires legally obtained sample material covering at least one seamless branch, with the playlist, clip information, relevant transport-stream segments, and a known-good reference decode. Do not commit copyrighted disc contents; use small, permission-cleared fixtures or private local test data.
+For now, extract the TrueHD elementary stream from the relevant M2TS clips using a Blu-ray-aware demuxer and inspect each clip stream separately. Do not concatenate clips and assume the result represents the playlist: that loses the playlist branch context this project is intended to model.
+
+## Safety and acceptance
+
+A successful parse/decode is not proof that a seamless-branch playlist selects the intended AUs. End-to-end acceptance still requires a legally obtained branched-disc fixture containing MPLS, CLPI and relevant M2TS segments, plus a trusted reference PCM decode.
+
+Never patch a lossless-check field simply to silence a decoder warning. Record branch-related exceptions and validate the actual selected audio by independent PCM comparison.
 
 ## License
 
-See [LICENSE](LICENSE) once a project license has been selected.
+This application is MIT-licensed. The `truehd` dependency is separately licensed; see its upstream repository for its license and notices.
