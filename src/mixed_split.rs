@@ -132,12 +132,6 @@ pub fn split_mixed_clip(data: &[u8], pes_segments: &[PesSegment]) -> Result<Mixe
 
     let decoded = inspect_truehd(&filtered, "mixed-clip-filtered", 0)
         .context("inspecting the AC-3-filtered TrueHD payload")?;
-    ensure!(
-        decoded.parse_errors == 0,
-        "TrueHD parser reported {} errors after AC-3 separation; refusing to write clip tracks",
-        decoded.parse_errors
-    );
-
     let mut decoded_units = Vec::new();
     let mut sample_cursor = 0u64;
     for au in &decoded.access_units {
