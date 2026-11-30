@@ -188,9 +188,7 @@ mod tests {
             cpi.extend_from_slice(&(0x1100u16 + i as u16).to_be_bytes());
             cpi.extend_from_slice(&[0, 1]); // reserved bits + EP stream type
             cpi.extend_from_slice(&1u16.to_be_bytes()); // one coarse
-            cpi.push(0); // high byte of 18-bit fine count\n            cpi.push(0); // low byte follows below
-            cpi.push(0);
-            cpi.push(0);
+            cpi.extend_from_slice(&[0, 0, 2]); // 18-bit fine count: two entries
             cpi.extend_from_slice(&0u32.to_be_bytes()); // patched map offset
         }
         let map_base = 6usize;
