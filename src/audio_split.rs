@@ -337,5 +337,6 @@ mod tests {
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].offset, 16);
         assert!(candidates[0].complete);
+        assert!(!candidates[0].crc_valid());
     }
 }
