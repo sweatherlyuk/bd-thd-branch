@@ -104,6 +104,8 @@ pub struct MixedAudioInspection {
     pub truehd_access_units: Vec<TrueHdRange>,
     pub ac3_candidates: Vec<Ac3Candidate>,
     pub extractor_errors: usize,
+    pub truehd_parse_errors: usize,
+    pub truehd_decode_errors: usize,
     pub note: String,
 }
 
@@ -122,6 +124,8 @@ pub fn inspect_mixed_payload_with_pts(data: &[u8], pes_segments: &[crate::PesSeg
     use truehd::process::extract::Extractor;
 
     let decoded_report = crate::inspect_truehd(data, "mixed-payload", 0).ok();
+    let truehd_parse_errors = decoded_report.as_ref().map(|report| report.parse_errors).unwrap_or(0);
+    let truehd_decode_errors = decoded_report.as_ref().map(|report| report.decode_errors).unwrap_or(0);
     let mut decoded_units = Vec::new();
     let mut sample_cursor = 0u64;
     if let Some(report) = decoded_report {
@@ -173,7 +177,9 @@ pub fn inspect_mixed_payload_with_pts(data: &[u8], pes_segments: &[crate::PesSeg
         truehd_access_units,
         ac3_candidates,
         extractor_errors,
-        note: "diagnostic only: PES PTS is attached at containing-PES granularity; AC-3 CRC, AU-level timing, playlist trimming and branch selection are not validated".to_string(),
+        truehd_parse_errors,
+        truehd_decode_errors,
+        note: "diagnostic only: mixed-stream resynchronisation may skip AUs; AC-3 CRC, exact AU timestamps, playlist trimming and branch selection are not validated".to_string(),
     }
 }
 
