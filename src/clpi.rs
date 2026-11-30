@@ -1,5 +1,6 @@
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
+use crate::mpls_stn::PlaylistStream;
 fn be_u16(data: &[u8], p: usize) -> Result<u16> {
     let end = p.checked_add(2).context("CLPI offset overflow")?;
     let b = data.get(p..end).context("truncated CLPI u16")?;
@@ -117,6 +118,18 @@ pub fn parse_clpi(data: &[u8]) -> Result<ClpiInfo> {
 pub fn truehd_pids(info: &ClpiInfo) -> Vec<&ClpiStream> {
     info.programs.iter().flat_map(|p| p.streams.iter()).filter(|s| s.coding_type == 0x83).collect()
 }
+/// Return PIDs corroborated by both the selected PlayItem audio STN table
+/// and CLPI ProgramInfo. No PID is guessed when either side is ambiguous.
+pub fn discover_truehd_pids(stn: &[PlaylistStream], info: &ClpiInfo) -> Vec<u16> {
+    let mut pids: Vec<u16> = stn.iter()
+        .filter(|s| matches!(s.category.as_str(), "primary_audio" | "secondary_audio") && s.coding_type == Some(0x83))
+        .filter_map(|s| s.pid)
+        .filter(|pid| truehd_pids(info).iter().any(|clpi_stream| clpi_stream.pid == *pid))
+        .collect();
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
 
 
 #[cfg(test)]
@@ -146,6 +159,12 @@ mod tests {
         assert_eq!(parsed.programs.len(), 1);
         assert_eq!(parsed.programs[0].streams[0].pid, 0x1100);
         assert_eq!(truehd_pids(&parsed).iter().map(|s| s.pid).collect::<Vec<_>>(), vec![0x1100]);
+        let stn = vec![PlaylistStream {
+            category: "primary_audio".into(), index: 0, stream_type: 1,
+            pid: Some(0x1100), subpath_id: None, subclip_id: None,
+            coding_type: Some(0x83), language: Some("eng".into()),
+        }];
+        assert_eq!(discover_truehd_pids(&stn, &parsed), vec![0x1100]);
     }
     #[test]
     fn rejects_truncated_program_info() {
