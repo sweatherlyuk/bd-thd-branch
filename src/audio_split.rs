@@ -91,6 +91,7 @@ pub struct TrueHdRange {
     pub major_sync: bool,
     /// PTS of the PES payload containing the AU's first byte; not an AU-level PTS.
     pub containing_pes_pts_90khz: Option<u64>,
+    pub containing_pes_unwrapped_pts_90khz: Option<i64>,
     /// Decoded sample duration for presentation 0, when the AU parses and decodes.
     pub decoded_samples: Option<usize>,
     pub sample_rate_hz: Option<u32>,
@@ -147,6 +148,9 @@ pub fn inspect_mixed_payload_with_pts(data: &[u8], pes_segments: &[crate::PesSeg
                 containing_pes_pts_90khz: pes_segments.iter().find(|segment|
                     segment.elementary_start <= frame.offset && frame.offset < segment.elementary_end
                 ).and_then(|segment| segment.pts_90khz),
+                containing_pes_unwrapped_pts_90khz: pes_segments.iter().find(|segment|
+                    segment.elementary_start <= frame.offset && frame.offset < segment.elementary_end
+                ).and_then(|segment| segment.unwrapped_pts_90khz),
                 decoded_samples: decoded_units.iter().find(|unit|
                     unit.0 == frame.offset && unit.1 == frame.data.len()
                 ).and_then(|unit| unit.2),
@@ -196,11 +200,13 @@ mod tests {
             elementary_start: 0,
             elementary_end: truehd::process::EXAMPLE_DATA.len() as u64,
             pts_90khz: Some(90_000),
+            unwrapped_pts_90khz: Some(90_000),
         }];
         let report = inspect_mixed_payload_with_pts(truehd::process::EXAMPLE_DATA, &segments);
         assert!(!report.truehd_access_units.is_empty());
         assert!(report.truehd_access_units.iter().all(|au|
             au.containing_pes_pts_90khz == Some(90_000)
+                && au.containing_pes_unwrapped_pts_90khz == Some(90_000)
         ));
     }
 
