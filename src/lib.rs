@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use std::{fs, path::Path};
 use truehd::process::{decode::Decoder, extract::Extractor, parse::Parser};
 
+pub mod disc_scan;
+
 pub const MPLS_TIMEBASE: u64 = 45_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
