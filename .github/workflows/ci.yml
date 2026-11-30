@@ -1,8 +1,10 @@
 name: CI
 
 on:
+  # Push builds are for the default branch. Feature branches are validated
+  # by pull_request, avoiding duplicate runs for every PR commit.
   push:
-    branches: [main, "implementation/**"]
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
