@@ -362,6 +362,26 @@ mod tests {
     }
 
     #[test]
+    fn preserves_frames_at_seamless_concatenated_condition_six() {
+        let a = timeline("00001", 900, 1_000, 1_690, 5);
+        let mut b = timeline("00002", 1_000, 1_976, 1_992, 27);
+        b.connection_condition = Some(6);
+        let plan = plan_playlist_frames(&[a, b], 0).unwrap();
+        assert!(plan.connections[0].selection.is_none());
+        assert_eq!(plan.play_items[0].dropped_frame_indices, Vec::<usize>::new());
+        assert_eq!(plan.play_items[1].dropped_frame_indices, Vec::<usize>::new());
+        assert_eq!(plan.total_excess_after_90khz_subticks, 0);
+    }
+
+    #[test]
+    fn refuses_nonseamless_condition_one() {
+        let a = timeline("00001", 900, 1_000, 1_690, 5);
+        let mut b = timeline("00002", 1_000, 1_976, 1_992, 27);
+        b.connection_condition = Some(1);
+        assert!(plan_playlist_frames(&[a, b], 0).is_err());
+    }
+
+    #[test]
     fn rejects_short_interior_play_item() {
         let a = timeline("00001", 900, 1_000, 1_690, 5);
         let mut b = timeline("00002", 1_000, 1_976, 1_992, 27);
