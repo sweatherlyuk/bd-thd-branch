@@ -166,6 +166,99 @@ pub struct StreamReport {
     pub parse_errors: usize,
 }
 
+/// Aggregate result from a streaming TrueHD parser/decoder pass.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrueHdValidationSummary {
+    pub access_units: u64,
+    pub total_decoded_samples: u64,
+    pub sample_rate: Option<u32>,
+    pub parse_errors: usize,
+    pub decode_errors: usize,
+    pub branch_count: usize,
+    pub invalid_branch_count: usize,
+}
+
+/// Incremental playlist validator. Keep one instance for the complete assembled
+/// playlist so parser and decoder state survives seamless PlayItem boundaries.
+///
+/// Feed bounded chunks (64 KiB is a good default). The upstream extractor uses
+/// amortized buffer compaction; feeding an entire multi-gigabyte stream at once
+/// can make its front-consumption path repeatedly move a very large tail.
+pub struct TrueHdStreamValidator {
+    extractor: Extractor,
+    parser: Parser,
+    decoder: Decoder,
+    presentation: usize,
+    access_units: u64,
+    total_decoded_samples: u64,
+    sample_rate: Option<u32>,
+    parse_errors: usize,
+    decode_errors: usize,
+}
+
+impl TrueHdStreamValidator {
+    pub fn new(presentation: usize) -> Result<Self> {
+        ensure!(presentation < 4, "presentation must be 0..=3");
+        Ok(Self {
+            extractor: Extractor::default(),
+            parser: Parser::default(),
+            decoder: Decoder::default(),
+            presentation,
+            access_units: 0,
+            total_decoded_samples: 0,
+            sample_rate: None,
+            parse_errors: 0,
+            decode_errors: 0,
+        })
+    }
+
+    /// Feed another byte range and drain every complete AU currently available.
+    pub fn push_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        self.extractor.push_bytes(bytes);
+        while let Some(extracted) = self.extractor.next() {
+            let frame = match extracted {
+                Ok(frame) => frame,
+                Err(error) => {
+                    self.parse_errors += 1;
+                    continue;
+                }
+            };
+            self.access_units += 1;
+            match self.parser.parse_recovering(&frame) {
+                Some(au) => match self.decoder.decode_presentation(&au, self.presentation) {
+                    Ok(decoded) => {
+                        self.total_decoded_samples = self.total_decoded_samples
+                            .saturating_add(decoded.sample_length as u64);
+                        self.sample_rate = Some(decoded.sampling_frequency);
+                    }
+                    Err(_) => self.decode_errors += 1,
+                },
+                None => {
+                    self.parse_errors += 1;
+                    self.decoder.reset_for_next_major_sync();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn finish(self) -> TrueHdValidationSummary {
+        let branches = self.parser.branches();
+        TrueHdValidationSummary {
+            access_units: self.access_units,
+            total_decoded_samples: self.total_decoded_samples,
+            sample_rate: self.sample_rate,
+            parse_errors: self.parse_errors,
+            decode_errors: self.decode_errors,
+            branch_count: branches.len(),
+            invalid_branch_count: branches.iter().filter(|branch| !branch.conditions.is_valid()).count(),
+        }
+    }
+}
+
 /// Inspect an extracted TrueHD elementary stream. This uses truehdd's extractor,
 /// parser, branch model and decoder. It does not infer Blu-ray clip boundaries.
 pub fn inspect_truehd(bytes: &[u8], input_name: &str, presentation: usize) -> Result<StreamReport> {
