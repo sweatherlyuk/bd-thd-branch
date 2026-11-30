@@ -34,7 +34,7 @@ Blu-ray playlist inspection and TrueHD seamless-branch diagnostics.
 
 `inspect-mixed` can inspect a previously extracted combined elementary payload and report TrueHD AU ranges plus header/length/CRC-checked AC-3 candidates. `split-clip` can separate one clip into raw per-clip `.thd` and `.ac3` files only when every byte is accounted for; these are not corrected playlist tracks and must not be concatenated across PlayItems. Complete AC-3 candidates include both CRC results; the reported containing-PES PTS is not an AU-level timestamp. These are diagnostic candidates, not corrected output tracks.
 
-The `build` command intentionally fails closed. It never writes a guessed or unverified TrueHD stream. Final export must preserve the AC-3 compatibility core: if validated combined interleaving is not possible, it must emit separate corrected `.thd` and `.ac3` tracks with separate timing sidecars. This is necessary because TrueHD lossless checks can span branch boundaries; blindly patching a check byte is not a valid repair strategy.
+The `plan` command accepts a JSON array of `PlayItemAudioTimeline` records (clip ID, MPLS IN/OUT times, and ordered frames with exact PTS/duration in 1/1568th of a 90 kHz tick). Run it separately for TrueHD and AC-3 so the two codecs maintain independent excess counters. It does not derive those timelines from disc files; every frame must already have an exact/propagated PTS and duration.\n\nThe `build` command intentionally fails closed. It never writes a guessed or unverified TrueHD stream. Final export must preserve the AC-3 compatibility core: if validated combined interleaving is not possible, it must emit separate corrected `.thd` and `.ac3` tracks with separate timing sidecars. This is necessary because TrueHD lossless checks can span branch boundaries; blindly patching a check byte is not a valid repair strategy.
 
 ## Build
 
@@ -81,6 +81,9 @@ bd-thd-branch inspect-mixed clip.es --json mixed-audio-report.json
 
 # Split one clip payload only (not a corrected playlist)
 bd-thd-branch split-clip clip.es --output-dir clip-split --json clip-split.json
+
+# Apply the tested branch planner to exact per-PlayItem frame timelines
+bd-thd-branch plan truehd-timelines.json --output truehd-plan.json
 ```
 
 The `extract` command can extract the corroborated TrueHD PID from each PlayItem's M2TS file into separate `.es` combined elementary-payload files. It extracts the full clip PES payload, not the PlayItem in/out interval; it does not interpret Blu-ray private PES framing unless an explicitly verified `--pes-prefix` is supplied. Do not concatenate these files and assume the result represents the playlist: that loses the playlist branch context this project is intended to model.
