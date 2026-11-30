@@ -15,7 +15,7 @@ The tool can produce **separate TrueHD and AC-3 tracks**, **one interleaved True
 - Per-frame timing. A PTS anchor is accepted only when a frame begins exactly at a PES elementary-payload boundary (or immediately after the recognized initial TrueHD timestamp prefix). Frame times are propagated forward/backward using exact sample-derived durations. A 1/1568th-of-a-90-kHz-tick timebase represents supported 32/44.1/48/88.2/96/176.4/192-kHz sample-rate families without rounding drift. Conflicting anchors or discontinuities greater than one 90-kHz tick are rejected.
 - MPLS IN/OUT trimming, per-codec accumulated-excess branch selection, and playlist-wide planning. TrueHD and AC-3 maintain independent excess counters.
 - Connection handling: condition 5 applies the audio splice selection; condition 6 preserves the already logically continuous audio frames; condition 1 (non-seamless) is refused rather than flattened into a continuous elementary stream.
-- Playlist candidate assembly copies selected original AU/frame bytes unchanged. AC-3 output is revalidated frame-by-frame; the optional full assembled-stream TrueHD parser/decoder inspection runs only with `--validate-assembled`.
+- Playlist candidate assembly copies selected original AU/frame bytes unchanged. AC-3 output is revalidated frame-by-frame; the final assembled-stream TrueHD parser/decoder validation runs by default and can be skipped with `--skip-output-file-validation`.
 - One-command `process` pipeline with mandatory `--audio-layout separate|interleaved|both`; lower-level `collect`, `plan`, and `assemble` stages remain available for diagnostics.
 
 ## Quick start
@@ -54,11 +54,11 @@ By default, the output directory contains only the selected playlist-level audio
 ```sh
 bd-thd-branch process /media/mydisc 00800 --output-dir process-output --audio-layout interleaved --debug
 
-# Run the assembled-stream validation pass without retaining per-PlayItem debug files
-bd-thd-branch process /media/mydisc 00800 --output-dir process-output --audio-layout separate --validate-assembled
+# Skip the final assembled-stream validation pass for a faster run
+bd-thd-branch process /media/mydisc 00800 --output-dir process-output --audio-layout separate --skip-output-file-validation
 ```
 
-Without `--debug`, intermediate elementary payloads are held in a temporary working directory and removed after processing. The full TrueHD inspection/decoder pass over the assembled playlist is skipped unless `--validate-assembled` is supplied. This option is independent of `--debug`: use it in normal mode for a final validation pass without retaining intermediates, or combine it with `--debug` to retain diagnostics and run the validation pass. The second pass can be expensive on long playlists. The report sets `truehd_inspection_performed` to `false` and leaves `truehd_parse_errors` / `truehd_decode_errors` as `null` when skipped; when requested, those fields contain the parser/decoder error counts.
+Without `--debug`, intermediate elementary payloads are held in a temporary working directory and removed after processing. The final TrueHD inspection/decoder pass over the assembled playlist runs by default, regardless of `--debug`. Supply `--skip-output-file-validation` to skip it for a faster run. This does not affect whether intermediate diagnostic files are retained. The second pass can be expensive on long playlists. The report sets `truehd_inspection_performed` to `false` and leaves `truehd_parse_errors` / `truehd_decode_errors` as `null` when skipped; otherwise those fields contain the parser/decoder error counts.
 
 The build fails closed on ambiguous TrueHD PIDs, incomplete or unknown frame timing, discontinuous per-clip timelines, unsupported non-seamless joins, or inconsistent AC-3 core presence across PlayItems.
 
@@ -89,7 +89,7 @@ For debugging, the stages can be run separately:
 
 - This is still experimental. The PTS anchoring rule is conservative and must be checked against real Blu-ray PES packetization. If a frame cannot be anchored/propagated safely, the tool refuses to create a timeline instead of guessing.
 - Multi-angle alternate-clip resolution and every Blu-ray-specific private PES framing variant are not fully automated.
-- **TrueHD restart-header/lossless-check repair is not implemented.** The assembler copies original AUs unchanged. With `--validate-assembled`, it reports parser/decoder warnings but does not patch a lossless-check byte or restart-header CRC.
+- **TrueHD restart-header/lossless-check repair is not implemented.** The assembler copies original AUs unchanged. With default output validation enabled, it reports parser/decoder warnings but does not patch a lossless-check byte or restart-header CRC.
 - No trusted reference PCM comparison, real-disc fixture validation, or MPC-HC/VLC/Plex interoperability testing has been performed. The generated tracks are candidates for testing, not certified corrected audio.
 - The `truehd` dependency is the experimental parser/decoder from [truehdd/truehdd](https://github.com/truehdd/truehdd/tree/main/truehd).
 
