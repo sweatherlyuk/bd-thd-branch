@@ -13,8 +13,8 @@ Blu-ray playlist inspection and TrueHD seamless-branch diagnostics.
 - MPLS 45 kHz timestamps are retained and duration is also exposed in 90 kHz ticks.
 - TrueHD PID discovery by intersecting PlayItem primary/secondary audio STN entries marked coding type `0x83` with CLPI ProgramInfo streams marked `0x83`. The report preserves candidate lists and any parse errors rather than silently choosing between ambiguous PIDs.
 - CPI EP_map resolution by PID, with coarse/fine timestamp and source-packet-number reconstruction. The scan resolves the PlayItem STC ID against SequenceInfo and reports the nearest indexed access points at or before the selected PlayItem in/out timestamps, constrained to the selected ATC/STC start SPNs and STC presentation-time interval. Ambiguous STC or EP_map associations are reported, not guessed. These are indexed random-access points, not exact AU splice points.
-- PID-based PES demultiplexing from 188-byte MPEG-TS and 192-byte M2TS packets, with continuity/transport error counters and PTS collection. The demux command still accepts an explicit PID; the scan reports discovered PIDs for the next integration step.
-- TrueHD elementary-stream extraction, parsing and presentation decoding through `truehd` 0.7.2.
+- PID-based PES demultiplexing from 188-byte MPEG-TS and 192-byte M2TS packets, with continuity/transport error counters, PTS collection, and per-PES elementary-byte ranges. The demux command still accepts an explicit PID; the scan reports discovered PIDs for the next integration step.
+- TrueHD elementary-stream extraction, parsing and presentation decoding through `truehd` 0.7.2.\n- Initial mixed TrueHD/AC-3 inspection: TrueHD AU ranges are obtained from the upstream validated extractor; AC-3 syncframe size candidates use the A/52 `fscod`/`frmsizecod` table and reject reserved/E-AC-3 headers. PES-to-elementary byte ranges preserve containing-PES PTS association.
 - Access-unit byte offsets, frame sizes, major-sync flags, parse/decode errors and decoded sample totals.
 - Branch-point reporting from the TrueHD parser, including the decoder-buffer conditions and failed-condition names.
 - JSON reports for automation and regression testing.
@@ -22,14 +22,14 @@ Blu-ray playlist inspection and TrueHD seamless-branch diagnostics.
 ## Not yet implemented
 
 - Full CLPI parsing of all optional sections and extensions, including secondary-stream CPI maps, extent data, and every disc-specific variant. Current CPI support covers the primary CPI section and its per-PID coarse/fine EP_map tables only.
-- Multi-angle alternate-clip STN resolution and Blu-ray-specific PES private-data interpretation. The new `extract` command hands off the uniquely corroborated STN/CLPI TrueHD PID to the demuxer for each PlayItem and writes one elementary payload file per PlayItem. It deliberately does not guess or strip private framing: use `--pes-prefix N` only when the stream prefix has been independently identified.
+- Multi-angle alternate-clip STN resolution and Blu-ray-specific PES private-data interpretation. The new `extract` command hands off the uniquely corroborated STN/CLPI TrueHD PID to the demuxer for each PlayItem and writes one combined PID elementary payload file per PlayItem using the `.es` extension (not `.thd`, because an AC-3 core may be interleaved). The JSON report also includes TrueHD AU byte ranges, header-valid AC-3 frame candidates outside those ranges, and the PTS of the PES containing each TrueHD AU's first byte. It deliberately does not guess or strip private framing: use `--pes-prefix N` only when the stream prefix has been independently identified.
 - Mapping playlist in/out times to exact TrueHD AU boundaries across clip files. CPI entries identify indexed transport-stream access points; they do not identify exact TrueHD access-unit boundaries or prove audio continuity.
 - A branch-selection algorithm that accounts for accumulated audio excess and proves exact decoded sample continuity.
 - Safe AU stream rewriting and restart-header/lossless-check rewriting.
 - PCM comparison against a reference playlist presentation.
 - Corrected playlist-level TrueHD and AC-3 output, including mixed PID frame splitting, branch-aware AU/frame selection, per-track timestamp sidecars, PCM reference comparison, and player interoperability tests. The export command remains disabled until these are validated.
 
-The `build` command intentionally fails closed. It never writes a guessed or unverified TrueHD stream. Final export must preserve the AC-3 compatibility core: if validated combined interleaving is not possible, it must emit separate corrected `.thd` and `.ac3` tracks with separate timing sidecars. This is necessary because TrueHD lossless checks can span branch boundaries; blindly patching a check byte is not a valid repair strategy.
+`inspect-mixed` can inspect a previously extracted combined elementary payload and report TrueHD AU ranges plus header/length-valid AC-3 candidates. AC-3 CRCs are not yet checked, and the reported containing-PES PTS is not an AU-level timestamp. These are diagnostic candidates, not corrected output tracks.\n\nThe `build` command intentionally fails closed. It never writes a guessed or unverified TrueHD stream. Final export must preserve the AC-3 compatibility core: if validated combined interleaving is not possible, it must emit separate corrected `.thd` and `.ac3` tracks with separate timing sidecars. This is necessary because TrueHD lossless checks can span branch boundaries; blindly patching a check byte is not a valid repair strategy.
 
 ## Build
 
@@ -72,7 +72,7 @@ bd-thd-branch inspect audio.thd --presentation 0
 bd-thd-branch inspect audio.thd --presentation 0 --json truehd-report.json
 ```
 
-The `extract` command can extract the corroborated TrueHD PID from each PlayItem's M2TS file into separate `.thd` files. It extracts the full clip PES payload, not the PlayItem in/out interval; it does not interpret Blu-ray private PES framing unless an explicitly verified `--pes-prefix` is supplied. Do not concatenate these files and assume the result represents the playlist: that loses the playlist branch context this project is intended to model.
+The `extract` command can extract the corroborated TrueHD PID from each PlayItem's M2TS file into separate `.es` combined elementary-payload files. It extracts the full clip PES payload, not the PlayItem in/out interval; it does not interpret Blu-ray private PES framing unless an explicitly verified `--pes-prefix` is supplied. Do not concatenate these files and assume the result represents the playlist: that loses the playlist branch context this project is intended to model.
 
 ## Safety and acceptance
 
