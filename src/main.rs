@@ -550,6 +550,9 @@ fn run() -> Result<()> {
                 println!("TrueHD inspection: performed");
                 println!("TrueHD parser errors: {}; decoder/lossless-check warnings: {}",
                     report.truehd_parse_errors.unwrap_or(0), report.truehd_decode_errors.unwrap_or(0));
+                if let Some(elapsed_ms) = report.truehd_validation_elapsed_ms {
+                    println!("TrueHD incremental validation time: {elapsed_ms} ms");
+                }
             } else {
                 println!("TrueHD output validation: skipped (--skip-output-file-validation was supplied).");
             }
