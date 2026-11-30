@@ -284,6 +284,7 @@ pub fn build_playlist_candidates(
             },
         )?;
         writer.flush().context("flushing temporary TrueHD output")?;
+        drop(writer);
         truehd_temp.as_file().sync_all().context("syncing temporary TrueHD output")?;
         report
     };
@@ -319,6 +320,7 @@ pub fn build_playlist_candidates(
                     },
                 )?;
                 writer.flush().context("flushing temporary AC-3 output")?;
+        drop(writer);
                 temporary.as_file().sync_all().context("syncing temporary AC-3 output")?;
                 report
             };
@@ -352,6 +354,7 @@ pub fn build_playlist_candidates(
                 |_| Ok(()),
             )?;
             writer.flush().context("flushing temporary interleaved output")?;
+        drop(writer);
             temporary.as_file().sync_all().context("syncing temporary interleaved output")?;
             report
         };
