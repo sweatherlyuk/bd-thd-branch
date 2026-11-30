@@ -177,6 +177,12 @@ mod tests {
             total_excess_after_90khz_subticks: 0,
         };
         let assembled = assemble_selected_track(&timelines, &plan).unwrap();
+        let mut streamed = Vec::new();
+        let streamed_report = assemble_selected_track_to_writer(
+            &timelines, &plan, &mut streamed, |_| Ok(()),
+        ).unwrap();
+        assert_eq!(streamed, assembled.bytes);
+        assert_eq!(streamed_report, assembled.report);
         assert_eq!(assembled.bytes, vec![0, 1, 4, 5, 8, 9, 10, 11]);
         assert_eq!(assembled.report.selected_frame_count, 4);
         assert_eq!(assembled.report.initial_offset_90khz_subticks, 0);
