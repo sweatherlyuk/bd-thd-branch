@@ -138,7 +138,7 @@ mod tests {
         section.push(17); // StreamCodingInfo length, including coding_type
         section.push(0x83); // TrueHD
         section.extend_from_slice(&[0x11, b'e', b'n', b'g']);
-        section.extend_from_slice(&[0u8; 13]);
+        section.extend_from_slice(&[0u8; 12]);
         let length = (section.len() - 4) as u32;
         section[0..4].copy_from_slice(&length.to_be_bytes());
         data.extend_from_slice(&section);
