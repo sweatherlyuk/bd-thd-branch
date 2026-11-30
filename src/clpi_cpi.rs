@@ -113,7 +113,7 @@ pub fn parse_cpi(data: &[u8], offset: u32) -> Result<Option<CpiInfo>> {
         let packed = u16be(data, p)?; p += 2;
         let ep_stream_type = (packed & 0x000f) as u8;
         let num_coarse = u16be(data, p)? as usize; p += 2;
-        let num_fine = ((data.get(p).context("truncated CPI fine count")?[0] as usize) << 16)
+        let num_fine = ((*data.get(p).context("truncated CPI fine count")? as usize) << 16)
             | ((*data.get(p + 1).context("truncated CPI fine count")? as usize) << 8)
             | (*data.get(p + 2).context("truncated CPI fine count")? as usize);
         p += 3;
