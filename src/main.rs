@@ -517,8 +517,13 @@ fn run() -> Result<()> {
             if let Some(path) = report_path {
                 println!("Build report: {}", path.display());
             }
-            println!("TrueHD parser errors: {}; decoder/lossless-check warnings: {}",
-                report.truehd_parse_errors, report.truehd_decode_errors);
+            if report.truehd_inspection_performed {
+                println!("TrueHD inspection: performed");
+                println!("TrueHD parser errors: {}; decoder/lossless-check warnings: {}",
+                    report.truehd_parse_errors.unwrap_or(0), report.truehd_decode_errors.unwrap_or(0));
+            } else {
+                println!("TrueHD inspection: skipped (use --debug to run the full assembled-stream inspection).");
+            }
             println!("mkvmerge command: {}", report.mkvmerge_command);
         }
     }
