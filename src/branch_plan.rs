@@ -12,14 +12,14 @@ use crate::branch::{select_connection_frames, AudioFrameTiming, ConnectionSelect
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlaylistAudioFrame {
     pub source_offset: u64,
-    pub pts_90khz: i64,
+    pub pts_90khz_subticks: i64,
     pub duration_90khz_subticks: i64,
 }
 
 impl PlaylistAudioFrame {
     fn timing(&self) -> AudioFrameTiming {
         AudioFrameTiming {
-            pts_90khz: self.pts_90khz,
+            pts_90khz_subticks: self.pts_90khz_subticks,
             duration_90khz_subticks: self.duration_90khz_subticks,
         }
     }
@@ -146,10 +146,10 @@ mod tests {
             in_time_45khz: in_time,
             out_time_45khz: out_time,
             frames: vec![
-                PlaylistAudioFrame { source_offset: 0, pts_90khz: first_pts, duration_90khz_subticks: d },
-                PlaylistAudioFrame { source_offset: 84, pts_90khz: first_pts + 1, duration_90khz_subticks: d },
-                PlaylistAudioFrame { source_offset: 168, pts_90khz: last_pts - 1, duration_90khz_subticks: d },
-                PlaylistAudioFrame { source_offset: 252, pts_90khz: last_pts, duration_90khz_subticks: d },
+                PlaylistAudioFrame { source_offset: 0, pts_90khz_subticks: first_pts * PTS_SUBTICKS_PER_TICK, duration_90khz_subticks: d },
+                PlaylistAudioFrame { source_offset: 84, pts_90khz_subticks: (first_pts + 1) * PTS_SUBTICKS_PER_TICK, duration_90khz_subticks: d },
+                PlaylistAudioFrame { source_offset: 168, pts_90khz_subticks: (last_pts - 1) * PTS_SUBTICKS_PER_TICK, duration_90khz_subticks: d },
+                PlaylistAudioFrame { source_offset: 252, pts_90khz_subticks: last_pts * PTS_SUBTICKS_PER_TICK, duration_90khz_subticks: d },
             ],
         }
     }
