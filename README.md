@@ -6,6 +6,8 @@ Blu-ray playlist inspection and TrueHD seamless-branch diagnostics.
 
 ## Implemented
 
+- Cross-platform Windows/Linux folder scan. The user explicitly supplies the MPLS playlist; the scan reports its PlayItems, unique referenced clip IDs, matching M2TS/CLPI file presence, and file sizes. It never auto-selects a playlist.
+
 - MPLS header and primary PlayItem parsing (clip ID, codec ID, STC ID, in/out timestamps, connection condition, multi-angle flag).
 - MPLS 45 kHz timestamps are retained and duration is also exposed in 90 kHz ticks.
 - PID-based PES demultiplexing from 188-byte MPEG-TS and 192-byte M2TS packets, with continuity/transport error counters and PTS collection. The PID is supplied explicitly; the tool does not yet discover it from CLPI/STN metadata.
@@ -16,7 +18,7 @@ Blu-ray playlist inspection and TrueHD seamless-branch diagnostics.
 
 ## Not yet implemented
 
-- CLPI parsing and STC/EP-map resolution.
+- CLPI parsing and STC/EP-map resolution (the scan currently checks CLPI file presence only).
 - Automatic CLPI/STN PID discovery and Blu-ray-specific PES private-data interpretation. The demux command emits PES elementary payload; use `--pes-prefix N` only when the disc's stream framing has been independently identified.
 - Mapping playlist in/out times to exact TrueHD AU boundaries across clip files.
 - A branch-selection algorithm that accounts for accumulated audio excess and proves exact decoded sample continuity.
@@ -39,7 +41,17 @@ The `truehd` dependency is the research parser/decoder from [truehdd/truehdd](ht
 
 ## Usage
 
+The folder scan requires an explicit playlist. The first argument is either the disc
+root (containing `BDMV`) or the `BDMV` folder itself. The playlist may be an absolute
+path, a path relative to that folder, or a bare `.mpls` filename in `PLAYLIST`.
+
 ```sh
+# Windows
+bd-thd-branch scan "D:/Rips/MyDisc" 00001.mpls --json scan.json
+
+# Linux (same command and behavior)
+bd-thd-branch scan /media/mydisc BDMV/PLAYLIST/00001.mpls --json scan.json
+
 # Inspect playlist structure
 bd-thd-branch analyse BDMV/PLAYLIST/00001.mpls
 
