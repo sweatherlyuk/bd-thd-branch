@@ -45,10 +45,10 @@ enum Command {
         /// Retain per-PlayItem .es/.thd/.ac3 files and PES/PlayItem/split diagnostic reports.
         #[arg(long)]
         debug: bool,
-        /// Run a second full parser/decoder inspection of the assembled playlist TrueHD stream.
-        /// Independent of --debug; this can be expensive for long playlists.
+        /// Skip the final parser/decoder validation of the assembled playlist TrueHD output.
+        /// By default validation runs; --debug controls intermediate-file retention only.
         #[arg(long)]
-        validate_assembled: bool,
+        skip_output_file_validation: bool,
         #[arg(long, default_value_t = 0)]
         pes_prefix: usize,
         #[arg(long)]
@@ -93,14 +93,25 @@ mod cli_tests {
     }
 
     #[test]
-    fn validate_assembled_is_independent_of_debug() {
+    fn output_validation_is_default_and_independent_of_debug() {
         let mut args = process_args();
-        args.extend(["--audio-layout", "separate", "--validate-assembled"]);
+        args.extend(["--audio-layout", "separate"]);
         let cli = Cli::try_parse_from(args).unwrap();
         match cli.command {
-            Command::Process { debug, validate_assembled, .. } => {
+            Command::Process { debug, skip_output_file_validation, .. } => {
                 assert!(!debug);
-                assert!(validate_assembled);
+                assert!(!skip_output_file_validation);
+            }
+            _ => panic!("expected process command"),
+        }
+
+        let mut args = process_args();
+        args.extend(["--audio-layout", "separate", "--skip-output-file-validation"]);
+        let cli = Cli::try_parse_from(args).unwrap();
+        match cli.command {
+            Command::Process { debug, skip_output_file_validation, .. } => {
+                assert!(!debug);
+                assert!(skip_output_file_validation);
             }
             _ => panic!("expected process command"),
         }
@@ -508,10 +519,10 @@ fn run() -> Result<()> {
             }
             if let Some(path) = json { write_json(&extracted, &path)?; }
         }
-        Command::Process { disc_root, playlist, output_dir, audio_layout, debug, validate_assembled, pes_prefix, json } => {
+        Command::Process { disc_root, playlist, output_dir, audio_layout, debug, skip_output_file_validation, pes_prefix, json } => {
             let playlist = resolve_playlist_argument(&disc_root, &playlist);
             let report = build_playlist_candidates(
-                &disc_root, &playlist, &output_dir, pes_prefix, &audio_layout, debug, validate_assembled,
+                &disc_root, &playlist, &output_dir, pes_prefix, &audio_layout, debug, skip_output_file_validation,
             )?;
             let report_path = json.or_else(|| debug.then(|| output_dir.join("build-report.json")));
             if let Some(path) = &report_path {
@@ -540,7 +551,7 @@ fn run() -> Result<()> {
                 println!("TrueHD parser errors: {}; decoder/lossless-check warnings: {}",
                     report.truehd_parse_errors.unwrap_or(0), report.truehd_decode_errors.unwrap_or(0));
             } else {
-                println!("TrueHD inspection: skipped (use --validate-assembled to run the full assembled-stream inspection).");
+                println!("TrueHD output validation: skipped (--skip-output-file-validation was supplied).");
             }
             println!("mkvmerge command: {}", report.mkvmerge_command);
         }
