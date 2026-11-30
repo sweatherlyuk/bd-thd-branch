@@ -89,11 +89,14 @@ bd-thd-branch inspect audio.thd --presentation 0 --json truehd-report.json
 # Inspect a combined TrueHD + AC-3 PID elementary payload
 bd-thd-branch inspect-mixed clip.es --json mixed-audio-report.json
 
-# Split one clip payload only (not a corrected playlist)
-bd-thd-branch split-clip clip.es --output-dir clip-split --in-time-45khz 100000 --out-time-45khz 200000 --json clip-split.json
+# Extract and automatically split each selected PlayItem where framing permits
+bd-thd-branch extract /media/mydisc 00001.mpls --output-dir extracted --json extract.json
 
-# Apply the tested branch planner to exact per-PlayItem frame timelines
-bd-thd-branch collect --codec truehd split-001.json split-002.json --output truehd-timelines.json
+# Collect automatically generated per-PlayItem timeline reports in MPLS order
+bd-thd-branch collect --codec truehd extracted/001-clip-00001-pid-1100.split.json extracted/002-clip-00002-pid-1100.split.json --output truehd-timelines.json
+
+# The standalone splitter is also available for a per-clip retry/diagnostic
+bd-thd-branch split-clip extracted/001-clip-00001-pid-1100.es --output-dir clip-split --json clip-split.json
 bd-thd-branch plan truehd-timelines.json --output truehd-plan.json
 bd-thd-branch assemble truehd-timelines.json truehd-plan.json --codec truehd --output playlist.thd --json playlist-thd.json
 
@@ -102,7 +105,7 @@ bd-thd-branch plan ac3-timelines.json --output ac3-plan.json
 bd-thd-branch assemble ac3-timelines.json ac3-plan.json --codec ac3 --output playlist.ac3 --json playlist-ac3.json
 ```
 
-The `extract` command can extract the corroborated TrueHD PID from each PlayItem's M2TS file into separate `.es` combined elementary-payload files. It extracts the full clip PES payload, not the PlayItem in/out interval; it does not interpret Blu-ray private PES framing unless an explicitly verified `--pes-prefix` is supplied. Do not concatenate these files and assume the result represents the playlist: that loses the playlist branch context this project is intended to model.
+The `extract` command writes a combined `.es` payload plus `.pes.json` and `.item.json` sidecars for each PlayItem. It also attempts the mixed-stream split and writes a `.split.json` timeline report. It extracts the full clip PES payload, not just the PlayItem interval; it does not interpret Blu-ray private PES framing unless an explicitly verified `--pes-prefix` is supplied. The `.es` files are source material only; do not concatenate them directly.
 
 ## Safety and acceptance
 
