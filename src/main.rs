@@ -306,6 +306,14 @@ fn run() -> Result<()> {
                     item.index, item.clip_id, pid));
                 let pes_report_path = output.with_extension("pes.json");
                 write_json(&report, &pes_report_path)?;
+                let item_report_path = output.with_extension("item.json");
+                write_json(&serde_json::json!({
+                    "play_item_index": item.index,
+                    "clip_id": item.clip_id,
+                    "connection_condition": item.connection_condition,
+                    "in_time_45khz": item.in_time_45khz,
+                    "out_time_45khz": item.out_time_45khz
+                }), &item_report_path)?;
                 fs::write(&output, &es)
                     .with_context(|| format!("writing {}", output.display()))?;
                 println!("PlayItem {} clip {} PID 0x{:04x}: {} PES packets, {} bytes -> {}",
@@ -313,7 +321,7 @@ fn run() -> Result<()> {
                     report.elementary_bytes, output.display());
                 extracted.push(serde_json::json!({
                     "play_item": item.index, "clip_id": item.clip_id, "pid": pid,
-                    "output": output, "pes_report": pes_report_path, "demux": report,
+                    "output": output, "pes_report": pes_report_path, "item_report": item_report_path, "demux": report,
                     "playlist_in_45khz": item.in_time_45khz,
                     "playlist_out_45khz": item.out_time_45khz,
                     "mixed_audio_inspection": mixed,
