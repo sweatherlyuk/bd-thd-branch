@@ -34,6 +34,8 @@ pub struct PlayItemAudioTimeline {
     #[serde(default)]
     pub play_item_index: Option<usize>,
     #[serde(default)]
+    pub connection_condition: Option<u8>,
+    #[serde(default)]
     pub source_path: Option<PathBuf>,
     pub in_time_45khz: u64,
     pub out_time_45khz: u64,
@@ -45,7 +47,8 @@ pub struct PlayItemAudioTimeline {
 pub struct ConnectionPlanEntry {
     pub outgoing_play_item: usize,
     pub incoming_play_item: usize,
-    pub selection: ConnectionSelection,
+    pub connection_condition: u8,
+    pub selection: Option<ConnectionSelection>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +106,7 @@ pub fn truehd_timeline_from_frames(
     Ok(PlayItemAudioTimeline {
         clip_id: clip_id.into(),
         play_item_index: None,
+        connection_condition: None,
         source_path: None,
         in_time_45khz,
         out_time_45khz,
@@ -173,6 +177,7 @@ pub fn trim_playitem_timeline(timeline: &PlayItemAudioTimeline) -> Result<PlayIt
     Ok(PlayItemAudioTimeline {
         clip_id: timeline.clip_id.clone(),
         play_item_index: timeline.play_item_index,
+        connection_condition: timeline.connection_condition,
         source_path: timeline.source_path.clone(),
         in_time_45khz: timeline.in_time_45khz,
         out_time_45khz: timeline.out_time_45khz,
@@ -214,24 +219,40 @@ pub fn plan_playlist_frames(
         let incoming = &play_items[index + 1];
         let outgoing_last = outgoing.frames.last().expect("validated nonempty frames").timing();
         let incoming_first = incoming.frames.first().expect("validated nonempty frames").timing();
-        let selection = select_connection_frames(
-            outgoing.out_time_45khz,
-            outgoing_last,
-            incoming.in_time_45khz,
-            incoming_first,
-            total_excess,
-        )?;
-
-        let outgoing_last_index = outgoing.frames.len() - 1;
-        selected[index][outgoing_last_index] = selection.process_outgoing_last;
-        selected[index + 1][0] = selection.process_incoming_first;
-        // The adjacent frames AF[m-1] and AF[n+1] are always retained.
-        selected[index][outgoing_last_index - 1] = selection.process_outgoing_previous;
-        selected[index + 1][1] = selection.process_incoming_next;
-        total_excess = selection.total_excess_after_90khz_subticks;
+        let connection_condition = incoming.connection_condition
+            .context("incoming PlayItem has no connection_condition metadata")?;
+        let selection = match connection_condition {
+            5 => {
+                let decision = select_connection_frames(
+                    outgoing.out_time_45khz,
+                    outgoing_last,
+                    incoming.in_time_45khz,
+                    incoming_first,
+                    total_excess,
+                )?;
+                let outgoing_last_index = outgoing.frames.len() - 1;
+                selected[index][outgoing_last_index] = decision.process_outgoing_last;
+                selected[index + 1][0] = decision.process_incoming_first;
+                selected[index][outgoing_last_index - 1] = decision.process_outgoing_previous;
+                selected[index + 1][1] = decision.process_incoming_next;
+                total_excess = decision.total_excess_after_90khz_subticks;
+                Some(decision)
+            }
+            6 => None,
+            1 => anyhow::bail!(
+                "PlayItem {} has a non-seamless connection (condition 1); refusing to flatten it into a continuous elementary track",
+                index + 2
+            ),
+            other => anyhow::bail!(
+                "PlayItem {} has unsupported connection condition {}",
+                index + 2,
+                other
+            ),
+        };
         connections.push(ConnectionPlanEntry {
             outgoing_play_item: index + 1,
             incoming_play_item: index + 2,
+            connection_condition,
             selection,
         });
     }
@@ -271,6 +292,7 @@ mod tests {
         PlayItemAudioTimeline {
             clip_id: clip.to_string(),
             play_item_index: None,
+            connection_condition: Some(5),
             source_path: None,
             in_time_45khz: in_time,
             out_time_45khz: out_time,
