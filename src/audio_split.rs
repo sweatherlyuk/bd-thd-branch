@@ -56,6 +56,32 @@ pub struct Ac3Candidate {
     pub offset: usize,
     pub header: Ac3FrameHeader,
     pub complete: bool,
+    pub crc1_valid: Option<bool>,
+    pub crc2_valid: Option<bool>,
+}
+
+fn ac3_crc16(data: &[u8]) -> u16 {
+    let mut crc = 0u16;
+    for &byte in data {
+        crc ^= (byte as u16) << 8;
+        for _ in 0..8 {
+            crc = if crc & 0x8000 != 0 {
+                (crc << 1) ^ 0x8005
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
+}
+
+fn validate_ac3_crc(frame: &[u8], frame_size: usize) -> (bool, bool) {
+    let words = frame_size / 2;
+    let first_five_eighths = ((words >> 1) + (words >> 3)) * 2;
+    let crc1_valid = ac3_crc16(&frame[2..first_five_eighths]) == 0;
+    let stored_crc2 = u16::from_be_bytes([frame[frame_size - 2], frame[frame_size - 1]]);
+    let crc2_valid = ac3_crc16(&frame[first_five_eighths..frame_size - 2]) == stored_crc2;
+    (crc1_valid, crc2_valid)
 }
 
 /// Find header-valid AC-3 candidates without treating a syncword alone as a frame.
@@ -72,7 +98,19 @@ pub fn find_ac3_candidates(data: &[u8], truehd_ranges: &[(usize, usize)]) -> Vec
                 let end = pos.saturating_add(header.frame_size_bytes);
                 let overlaps = truehd_ranges.iter().any(|(start, stop)| pos < *stop && end > *start);
                 if !overlaps {
-                    found.push(Ac3Candidate { offset: pos, header, complete: end <= data.len() });
+                    let complete = end <= data.len();
+                    let (crc1_valid, crc2_valid) = if complete {
+                        validate_ac3_crc(&data[pos..end], header.frame_size_bytes)
+                    } else {
+                        (false, false)
+                    };
+                    found.push(Ac3Candidate {
+                        offset: pos,
+                        header,
+                        complete,
+                        crc1_valid: complete.then_some(crc1_valid),
+                        crc2_valid: complete.then_some(crc2_valid),
+                    });
                     pos = end.max(pos + 1);
                     continue;
                 }
@@ -213,6 +251,27 @@ mod tests {
             au.containing_pes_pts_90khz == Some(90_000)
                 && au.containing_pes_unwrapped_pts_90khz == Some(90_000)
         ));
+    }
+
+    #[test]
+    fn validates_ac3_crc_regions() {
+        let mut frame = vec![0u8; 128];
+        frame[..8].copy_from_slice(&header(0, 0, 8));
+        let first_five_eighths = 80usize;
+        let mut found_crc1 = false;
+        for value in 0..=u16::MAX {
+            frame[2..4].copy_from_slice(&value.to_be_bytes());
+            if ac3_crc16(&frame[2..first_five_eighths]) == 0 {
+                found_crc1 = true;
+                break;
+            }
+        }
+        assert!(found_crc1);
+        let crc2 = ac3_crc16(&frame[first_five_eighths..126]);
+        frame[126..128].copy_from_slice(&crc2.to_be_bytes());
+        assert_eq!(validate_ac3_crc(&frame, 128), (true, true));
+        frame[90] ^= 1;
+        assert_eq!(validate_ac3_crc(&frame, 128).1, false);
     }
 
     #[test]
