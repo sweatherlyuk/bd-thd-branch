@@ -60,6 +60,8 @@ pub struct Ac3Candidate {
     pub crc2_valid: Option<bool>,
     pub containing_pes_pts_90khz: Option<u64>,
     pub containing_pes_unwrapped_pts_90khz: Option<i64>,
+    pub pts_90khz_subticks: Option<i64>,
+    pub duration_90khz_subticks: Option<i64>,
 }
 
 impl Ac3Candidate {
@@ -121,6 +123,8 @@ pub fn find_ac3_candidates(data: &[u8], truehd_ranges: &[(usize, usize)]) -> Vec
                         crc2_valid: complete.then_some(crc2_valid),
                         containing_pes_pts_90khz: None,
                         containing_pes_unwrapped_pts_90khz: None,
+                        pts_90khz_subticks: None,
+                        duration_90khz_subticks: None,
                     };
                     let crc_valid = candidate.crc_valid();
                     found.push(candidate);
@@ -152,6 +156,8 @@ pub struct TrueHdRange {
     pub sample_rate_hz: Option<u32>,
     /// Cumulative decoded sample position in this extracted clip, not playlist time.
     pub presentation_sample_start: Option<u64>,
+    pub pts_90khz_subticks: Option<i64>,
+    pub duration_90khz_subticks: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -219,6 +225,13 @@ pub fn inspect_mixed_payload_with_pts(data: &[u8], pes_segments: &[crate::PesSeg
                 presentation_sample_start: decoded_units.iter().find(|unit|
                     unit.0 == frame.offset && unit.1 == frame.data.len()
                 ).and_then(|unit| unit.4),
+                pts_90khz_subticks: None,
+                duration_90khz_subticks: decoded_units.iter().find(|unit|
+                    unit.0 == frame.offset && unit.1 == frame.data.len()
+                ).and_then(|unit| match (unit.2, unit.3) {
+                    (Some(samples), Some(rate)) => crate::frame_duration_90khz_subticks(samples as u32, rate).ok(),
+                    _ => None,
+                }),
             }),
             Err(_) => extractor_errors += 1,
         }
