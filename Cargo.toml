@@ -1,10 +1,11 @@
 [package]
 name = "bd-thd-branch"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Playlist-aware Blu-ray TrueHD branch analysis and reconstruction (experimental foundation)"
+description = "Blu-ray MPLS analysis and TrueHD stream diagnostics for seamless-branch investigations"
 license = "MIT"
 readme = "README.md"
+rust-version = "1.88"
 
 [[bin]]
 name = "bd-thd-branch"
@@ -15,6 +16,7 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+truehd = "0.7.2"
 
 [dev-dependencies]
 tempfile = "3"
