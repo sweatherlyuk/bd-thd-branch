@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::{fs, path::PathBuf};
 
-use bd_thd_branch::{demux_pid, inspect_file, load_mpls, write_json};
+use bd_thd_branch::{demux_pid, inspect_file, load_mpls, scan_disc_folder, write_json};
 
 #[derive(Debug, Parser)]
 #[command(name = "bd-thd-branch", version, about = "Blu-ray MPLS and TrueHD seamless-branch diagnostics")]
@@ -12,6 +12,8 @@ struct Cli { #[command(subcommand)] command: Command }
 enum Command {
     /// Parse and report the primary PlayItem sequence from an MPLS playlist.
     Analyse { playlist: PathBuf, #[arg(long)] json: Option<PathBuf> },
+    /// Audit one explicitly selected playlist and its referenced disc files.
+    Scan { disc_root: PathBuf, playlist: PathBuf, #[arg(long)] json: Option<PathBuf> },
     /// Parse and report an extracted TrueHD elementary stream (.thd/.truehd).
     Inspect { input: PathBuf, #[arg(long, default_value_t = 0)] presentation: usize, #[arg(long)] json: Option<PathBuf> },
     /// Extract one PID's PES elementary payload from a 188-byte TS or 192-byte M2TS file.
@@ -43,6 +45,22 @@ fn run() -> Result<()> {
                         i.out_time_45khz, i.duration_90khz, i.connection_condition, i.is_multi_angle);
                 }
             }
+        }
+        Command::Scan { disc_root, playlist, json } => {
+            let report = scan_disc_folder(&disc_root, &playlist)?;
+            println!("Selected playlist: {}", report.playlist_path);
+            println!("PlayItems: {}; unique clips: {}", report.play_item_count, report.unique_clip_count);
+            println!("Missing M2TS files: {}; missing CLPI files: {}", report.missing_stream_count, report.missing_clpi_count);
+            for item in &report.items {
+                println!("{:03} clip={} stream={}{} clpi={}{} in={} out={} connection={}",
+                    item.index, item.clip_id,
+                    if item.stream_exists { "present" } else { "MISSING" },
+                    item.stream_bytes.map(|n| format!(" ({} bytes)", n)).unwrap_or_default(),
+                    if item.clpi_exists { "present" } else { "MISSING" },
+                    item.clpi_bytes.map(|n| format!(" ({} bytes)", n)).unwrap_or_default(),
+                    item.in_time_45khz, item.out_time_45khz, item.connection_condition);
+            }
+            if let Some(path) = json { write_json(&report, &path)?; }
         }
         Command::Inspect { input, presentation, json } => {
             let report = inspect_file(&input, presentation).with_context(|| format!("inspecting {}", input.display()))?;
