@@ -107,6 +107,39 @@ pub fn ac3_timeline_from_frames(
     })
 }
 
+/// Trim a full-clip frame timeline to one PlayItem interval while retaining the
+/// nearest frame at/before IN and the nearest frame after OUT for splice decisions.
+/// PTS and durations must already be exact/propagated; frames are expected in PTS order.
+pub fn trim_playitem_timeline(timeline: &PlayItemAudioTimeline) -> Result<PlayItemAudioTimeline> {
+    ensure!(!timeline.frames.is_empty(), "PlayItem timeline has no frames");
+    ensure!(timeline.out_time_45khz > timeline.in_time_45khz, "invalid PlayItem IN/OUT range");
+    ensure!(timeline.frames.windows(2).all(|pair|
+        pair[0].pts_90khz_subticks <= pair[1].pts_90khz_subticks
+    ), "frame PTS values are not monotonic within the clip");
+
+    let in_pts = i128::from(timeline.in_time_45khz) * 2
+        * i128::from(crate::PTS_SUBTICKS_PER_TICK);
+    let out_pts = i128::from(timeline.out_time_45khz) * 2
+        * i128::from(crate::PTS_SUBTICKS_PER_TICK);
+
+    let start = timeline.frames.iter().rposition(|frame|
+        i128::from(frame.pts_90khz_subticks) <= in_pts
+    ).unwrap_or(0);
+    let end = timeline.frames.iter().position(|frame|
+        i128::from(frame.pts_90khz_subticks) > out_pts
+    ).unwrap_or(timeline.frames.len() - 1);
+    ensure!(end >= start, "no audio frames span the PlayItem time range");
+
+    let frames = timeline.frames[start..=end].to_vec();
+    ensure!(frames.len() >= 2, "PlayItem boundary window contains fewer than two frames");
+    Ok(PlayItemAudioTimeline {
+        clip_id: timeline.clip_id.clone(),
+        in_time_45khz: timeline.in_time_45khz,
+        out_time_45khz: timeline.out_time_45khz,
+        frames,
+    })
+}
+
 /// Apply the accumulated-excess connection rules to one codec across a playlist.
 ///
 /// Call this independently for TrueHD and AC-3 so each codec has its own running
