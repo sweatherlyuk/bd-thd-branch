@@ -139,7 +139,7 @@ pub fn inspect_mixed_payload_with_pts(data: &[u8], pes_segments: &[crate::PesSeg
         truehd_access_units,
         ac3_candidates,
         extractor_errors,
-        note: "diagnostic only: AC-3 CRC, PES timestamp provenance, playlist trimming and branch selection are not validated".to_string(),
+        note: "diagnostic only: PES PTS is attached at containing-PES granularity; AC-3 CRC, AU-level timing, playlist trimming and branch selection are not validated".to_string(),
     }
 }
 
