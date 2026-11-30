@@ -6,11 +6,13 @@ Blu-ray playlist inspection and TrueHD seamless-branch diagnostics.
 
 ## Implemented
 
-- Cross-platform Windows/Linux folder scan. The user explicitly supplies the MPLS playlist; the scan reports its PlayItems, unique referenced clip IDs, matching M2TS/CLPI file presence, and file sizes. It never auto-selects a playlist.
+- Cross-platform Windows/Linux folder scan. The user explicitly supplies the MPLS playlist; the scan reports its PlayItems, stream table, unique referenced clip IDs, matching M2TS/CLPI files, and TrueHD PID candidates. It never auto-selects a playlist.
 
-- MPLS header and primary PlayItem parsing (clip ID, codec ID, STC ID, in/out timestamps, connection condition, multi-angle flag).
+- MPLS header and primary PlayItem parsing (clip ID, codec ID, STC ID, in/out timestamps, connection condition, multi-angle flag) plus primary/secondary stream entries from each PlayItem STN table.
+- CLPI ProgramInfo stream coding metadata and SequenceInfo ATC/STC clock records, with bounded section parsing.
 - MPLS 45 kHz timestamps are retained and duration is also exposed in 90 kHz ticks.
-- PID-based PES demultiplexing from 188-byte MPEG-TS and 192-byte M2TS packets, with continuity/transport error counters and PTS collection. The PID is supplied explicitly; the tool does not yet discover it from CLPI/STN metadata.
+- TrueHD PID discovery by intersecting PlayItem primary/secondary audio STN entries marked coding type `0x83` with CLPI ProgramInfo streams marked `0x83`. The report preserves candidate lists and any parse errors rather than silently choosing between ambiguous PIDs.
+- PID-based PES demultiplexing from 188-byte MPEG-TS and 192-byte M2TS packets, with continuity/transport error counters and PTS collection. The demux command still accepts an explicit PID; the scan reports discovered PIDs for the next integration step.
 - TrueHD elementary-stream extraction, parsing and presentation decoding through `truehd` 0.7.2.
 - Access-unit byte offsets, frame sizes, major-sync flags, parse/decode errors and decoded sample totals.
 - Branch-point reporting from the TrueHD parser, including the decoder-buffer conditions and failed-condition names.
@@ -18,8 +20,8 @@ Blu-ray playlist inspection and TrueHD seamless-branch diagnostics.
 
 ## Not yet implemented
 
-- CLPI parsing and STC/EP-map resolution (the scan currently checks CLPI file presence only).
-- Automatic CLPI/STN PID discovery and Blu-ray-specific PES private-data interpretation. The demux command emits PES elementary payload; use `--pes-prefix N` only when the disc's stream framing has been independently identified.
+- Full CLPI parsing, including CPI/EP_map data, access-point lookup and complete STC/EP-map resolution. This stage parses ProgramInfo and SequenceInfo only.
+- Automatic PID handoff from scan into the demux command, multi-angle alternate-clip STN resolution, and Blu-ray-specific PES private-data interpretation. The demux command emits PES elementary payload; use `--pes-prefix N` only when the disc's stream framing has been independently identified.
 - Mapping playlist in/out times to exact TrueHD AU boundaries across clip files.
 - A branch-selection algorithm that accounts for accumulated audio excess and proves exact decoded sample continuity.
 - Safe AU stream rewriting and restart-header/lossless-check rewriting.
