@@ -9,8 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     audio_split::{find_ac3_candidates, Ac3Candidate, TrueHdRange},
-    frame_duration_90khz_subticks, inspect_truehd, PesSegment,
+    frame_duration_90khz_subticks, PesSegment,
 };
+use truehd::process::{decode::Decoder, extract::Extractor, parse::Parser};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MixedClipSplitReport {
@@ -38,12 +39,12 @@ struct KeptRun {
 }
 
 fn pes_timing(segments: &[PesSegment], offset: usize) -> (Option<u64>, Option<i64>) {
-    segments
-        .iter()
-        .find(|segment| {
-            segment.elementary_start <= offset as u64
-                && (offset as u64) < segment.elementary_end
-        })
+    // PES ranges are emitted in elementary-stream order. Binary-search the
+    // last range whose start is <= offset instead of scanning every PES.
+    let index = segments.partition_point(|segment| segment.elementary_start <= offset as u64);
+    index.checked_sub(1)
+        .and_then(|index| segments.get(index))
+        .filter(|segment| (offset as u64) < segment.elementary_end)
         .map(|segment| (segment.pts_90khz, segment.unwrapped_pts_90khz))
         .unwrap_or((None, None))
 }
@@ -112,11 +113,11 @@ fn append_kept(
 }
 
 fn original_offset(runs: &[KeptRun], filtered_offset: usize) -> Option<usize> {
-    runs.iter()
-        .find(|run| {
-            run.filtered_start <= filtered_offset
-                && filtered_offset < run.filtered_start + run.length
-        })
+    // Kept runs are appended in filtered-stream order.
+    let index = runs.partition_point(|run| run.filtered_start <= filtered_offset);
+    index.checked_sub(1)
+        .and_then(|index| runs.get(index))
+        .filter(|run| filtered_offset < run.filtered_start + run.length)
         .map(|run| run.original_start + filtered_offset - run.filtered_start)
 }
 
@@ -174,29 +175,20 @@ pub fn split_mixed_clip(data: &[u8], pes_segments: &[PesSegment]) -> Result<Mixe
         0
     };
 
-    let decoded = inspect_truehd(&filtered, "mixed-clip-filtered", 0)
-        .context("inspecting the AC-3-filtered TrueHD payload")?;
-    let mut decoded_units = Vec::new();
-    let mut sample_cursor = 0u64;
-    for au in &decoded.access_units {
-        let sample_start = au.decoded_samples.map(|_| sample_cursor);
-        if let Some(samples) = au.decoded_samples {
-            sample_cursor = sample_cursor.saturating_add(samples as u64);
-        }
-        decoded_units.push((
-            au.source_offset as usize,
-            au.byte_len,
-            au.decoded_samples,
-            au.sample_rate,
-            sample_start,
-        ));
-    }
-
+    // Extract, parse and decode in one pass. Previously inspect_truehd()
+    // traversed and decoded the whole filtered stream, then a second Extractor
+    // pass repeated the AU framing work. Keeping the same Parser/Decoder state
+    // here preserves the diagnostic checks while avoiding that duplicate pass.
     let mut extractor = Extractor::default();
+    let mut parser = Parser::default();
+    let mut decoder = Decoder::default();
     extractor.push_bytes(&filtered);
     let mut truehd_bytes = Vec::new();
     let mut truehd_access_units = Vec::new();
     let mut extractor_errors = 0usize;
+    let mut truehd_parse_errors = 0usize;
+    let mut truehd_decode_errors = 0usize;
+    let mut sample_cursor = 0u64;
     let mut expected_filtered_offset = timestamp_prefix_bytes;
 
     for extracted in extractor {
@@ -227,23 +219,40 @@ pub fn split_mixed_clip(data: &[u8], pes_segments: &[PesSegment]) -> Result<Mixe
         );
 
         let (pts, unwrapped_pts) = pes_timing(pes_segments, source_start);
-        let decoded_unit = decoded_units
-            .iter()
-            .find(|unit| unit.0 == filtered_start && unit.1 == frame.data.len());
+        let mut decoded_samples = None;
+        let mut sample_rate_hz = None;
+        let mut presentation_sample_start = None;
+        match parser.parse_recovering(&frame) {
+            Some(au) => match decoder.decode_presentation(&au, 0) {
+                Ok(decoded) => {
+                    decoded_samples = Some(decoded.sample_length);
+                    sample_rate_hz = Some(decoded.sampling_frequency);
+                    presentation_sample_start = Some(sample_cursor);
+                    sample_cursor = sample_cursor.saturating_add(decoded.sample_length as u64);
+                }
+                Err(_) => truehd_decode_errors += 1,
+            },
+            None => {
+                truehd_parse_errors += 1;
+                decoder.reset_for_next_major_sync();
+            }
+        }
+        let duration = match (decoded_samples, sample_rate_hz) {
+            (Some(samples), Some(rate)) =>
+                Some(frame_duration_90khz_subticks(samples as u32, rate)?),
+            _ => None,
+        };
         truehd_access_units.push(TrueHdRange {
             offset: source_start,
             length: frame.data.len(),
             major_sync: frame.is_major_sync(),
             containing_pes_pts_90khz: pts,
             containing_pes_unwrapped_pts_90khz: unwrapped_pts,
-            decoded_samples: decoded_unit.and_then(|unit| unit.2),
-            sample_rate_hz: decoded_unit.and_then(|unit| unit.3),
-            presentation_sample_start: decoded_unit.and_then(|unit| unit.4),
+            decoded_samples,
+            sample_rate_hz,
+            presentation_sample_start,
             pts_90khz_subticks: None,
-            duration_90khz_subticks: decoded_unit.and_then(|unit| match (unit.2, unit.3) {
-                (Some(samples), Some(rate)) => frame_duration_90khz_subticks(samples as u32, rate).ok(),
-                _ => None,
-            }),
+            duration_90khz_subticks: duration,
         });
         truehd_bytes.extend_from_slice(&frame.data);
         expected_filtered_offset = filtered_end;
@@ -301,8 +310,8 @@ pub fn split_mixed_clip(data: &[u8], pes_segments: &[PesSegment]) -> Result<Mixe
             truehd_access_units,
             ac3_frames,
             extractor_errors,
-            truehd_parse_errors: decoded.parse_errors,
-            truehd_decode_errors: decoded.decode_errors,
+            truehd_parse_errors,
+            truehd_decode_errors,
             timestamp_prefix_bytes,
             note: "per-clip separation only; PTS is anchored only when a frame starts exactly at a PES payload boundary (or the recognized initial TrueHD timestamp prefix), then propagated forward/backward by exact frame duration; conflicting anchors are rejected by the timeline builder; not MPLS-trimmed or branch-corrected".to_string(),
         },
