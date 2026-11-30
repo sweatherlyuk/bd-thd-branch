@@ -60,6 +60,13 @@ pub struct Ac3Candidate {
     pub crc2_valid: Option<bool>,
 }
 
+impl Ac3Candidate {
+    /// True only when the complete frame passes both embedded AC-3 CRC checks.
+    pub fn crc_valid(&self) -> bool {
+        self.complete && self.crc1_valid == Some(true) && self.crc2_valid == Some(true)
+    }
+}
+
 fn ac3_crc16(data: &[u8]) -> u16 {
     let mut crc = 0u16;
     for &byte in data {
@@ -84,10 +91,10 @@ fn validate_ac3_crc(frame: &[u8], frame_size: usize) -> (bool, bool) {
     (crc1_valid, crc2_valid)
 }
 
-/// Find header-valid AC-3 candidates without treating a syncword alone as a frame.
+/// Find AC-3 candidates without treating a syncword alone as a frame. Complete candidates include both CRC results.
 /// Candidates overlapping known TrueHD AU ranges are ignored. Because AC-3 CRC
-/// validation and Blu-ray PES provenance are not performed here, callers must treat
-/// these as diagnostics, not yet as safe-to-export core frames.
+/// Blu-ray PES provenance and playlist alignment are not performed here, so candidates
+/// are still not safe-to-export corrected core frames.
 pub fn find_ac3_candidates(data: &[u8], truehd_ranges: &[(usize, usize)]) -> Vec<Ac3Candidate> {
     let mut found = Vec::new();
     let mut pos = 0usize;
@@ -217,7 +224,7 @@ pub fn inspect_mixed_payload_with_pts(data: &[u8], pes_segments: &[crate::PesSeg
         extractor_errors,
         truehd_parse_errors,
         truehd_decode_errors,
-        note: "diagnostic only: mixed-stream resynchronisation may skip AUs; AC-3 CRC, exact AU timestamps, playlist trimming and branch selection are not validated".to_string(),
+        note: "diagnostic only: mixed-stream resynchronisation may skip AUs; exact AU timestamps, playlist trimming and branch selection are not validated".to_string(),
     }
 }
 
