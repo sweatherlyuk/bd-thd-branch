@@ -101,6 +101,7 @@ pub fn parse_cpi(data: &[u8], offset: u32) -> Result<Option<CpiInfo>> {
     ensure!(p.checked_add(4).map(|v| v <= end).unwrap_or(false), "truncated CPI header");
     let type_byte = data[p + 1];
     let cpi_type = type_byte & 0x0f;
+    ensure!(cpi_type == 1, "unsupported CLPI CPI_type {cpi_type}");
     p += 2; // 12 reserved bits and CPI_type
     p += 1; // reserved byte
     let count = *data.get(p).filter(|_| p < end).context("truncated CPI stream count")? as usize;
@@ -123,7 +124,7 @@ pub fn parse_cpi(data: &[u8], offset: u32) -> Result<Option<CpiInfo>> {
     }
     let mut streams = Vec::with_capacity(count);
     for (pid, ep_stream_type, num_coarse, num_fine, map_start) in dirs {
-        ensure!(map_start >= start + 4 && map_start < end,
+        ensure!(map_start >= p && map_start < end,
             "CPI PID 0x{pid:04x}: EP_map offset is outside CPI section");
         let map_len = u32be(data, map_start)? as usize;
         let map_end = map_start.checked_add(4).and_then(|v| v.checked_add(map_len))
@@ -161,7 +162,8 @@ pub fn parse_cpi(data: &[u8], offset: u32) -> Result<Option<CpiInfo>> {
                 spn_ep: v & 0x1ffff,
             });
         }
-        let map = EpMap { pid, ep_stream_type, map_start_offset: map_start as u32, coarse, fine };
+        let map_start_offset = u32::try_from(map_start).context("EP_map offset exceeds 32-bit CLPI address space")?;
+        let map = EpMap { pid, ep_stream_type, map_start_offset, coarse, fine };
         // Validate all cross-table references and reconstructed values at parse time.
         let _ = map.access_points()?;
         streams.push(map);
