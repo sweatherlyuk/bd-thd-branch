@@ -13,6 +13,8 @@ pub mod disc_scan;
 pub mod clpi;
 pub mod clpi_cpi;
 pub mod mpls_stn;
+pub mod audio_split;
+pub use audio_split::{find_ac3_candidates, parse_ac3_header, Ac3Candidate, Ac3FrameHeader};
 pub use clpi::{discover_truehd_pids, parse_clpi, truehd_pids, ClpiInfo, ClpiProgram, ClpiStream, ClpiAtcSequence, ClpiStcSequence};
 pub use clpi_cpi::{parse_cpi, AccessPoint, CpiInfo, EpCoarseEntry, EpFineEntry, EpMap};
 pub use mpls_stn::PlaylistStream;
