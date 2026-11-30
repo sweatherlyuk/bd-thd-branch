@@ -329,6 +329,36 @@ mod tests {
     }
 
     #[test]
+    fn propagates_exact_pes_pts_anchor_using_frame_duration() {
+        let segments = [PesSegment {
+            elementary_start: 100,
+            elementary_end: 400,
+            pts_90khz: Some(90_000),
+            unwrapped_pts_90khz: Some(90_000),
+        }];
+        let pts = assign_frame_pts(
+            &[100, 184, 268],
+            &[
+                Some(75 * crate::PTS_SUBTICKS_PER_TICK),
+                Some(75 * crate::PTS_SUBTICKS_PER_TICK),
+                Some(75 * crate::PTS_SUBTICKS_PER_TICK),
+            ],
+            &segments,
+        ).unwrap();
+        assert_eq!(pts, vec![
+            Some(90_000 * crate::PTS_SUBTICKS_PER_TICK),
+            Some(90_075 * crate::PTS_SUBTICKS_PER_TICK),
+            Some(90_150 * crate::PTS_SUBTICKS_PER_TICK),
+        ]);
+    }
+
+    #[test]
+    fn leaves_unanchored_frames_without_guessed_timestamps() {
+        let pts = assign_frame_pts(&[10, 20], &[Some(100), Some(100)], &[]).unwrap();
+        assert_eq!(pts, vec![None, None]);
+    }
+
+    #[test]
     fn splits_synthetic_interleaved_core_without_losing_truehd_aus() {
         let source = &truehd::process::EXAMPLE_DATA[16..100];
         let mut mixed = Vec::new();
