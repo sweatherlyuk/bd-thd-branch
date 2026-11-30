@@ -36,6 +36,8 @@ pub struct PlaylistItem {
     pub connection_condition: u8,
     pub is_multi_angle: bool,
     pub duration_90khz: u64,
+    #[serde(default)]
+    pub streams: Vec<PlaylistStream>,
 }
 
 fn be_u16(b: &[u8], p: usize) -> Result<u16> {
@@ -82,12 +84,23 @@ pub fn parse_mpls(data: &[u8]) -> Result<Playlist> {
         ensure!(out_time > in_time, "PlayItem {} has non-positive duration", index + 1);
         let connection_condition = (flags & 0x000f) as u8;
         let is_multi_angle = flags & 0x0010 != 0;
+        let mut stn_start = start.checked_add(32).context("PlayItem STN offset overflow")?;
+        if is_multi_angle {
+            ensure!(stn_start < end, "truncated multi-angle PlayItem header");
+            let angle_count = data[stn_start] as usize;
+            ensure!(angle_count >= 1, "multi-angle PlayItem has zero angles");
+            stn_start = stn_start.checked_add(2 + (angle_count - 1) * 10)
+                .context("multi-angle PlayItem length overflow")?;
+        }
+        ensure!(stn_start < end, "PlayItem has no STN table");
+        let streams = crate::mpls_stn::parse_stn_table(data, stn_start, end)
+            .with_context(|| format!("parsing STN table for PlayItem {}", index + 1))?;
 
         items.push(PlaylistItem {
             index: index + 1, clip_id, codec_id, stc_id,
             in_time_45khz: in_time, out_time_45khz: out_time,
             connection_condition, is_multi_angle,
-            duration_90khz: (out_time - in_time) * 2,
+            duration_90khz: (out_time - in_time) * 2, streams,
         });
         pos = end;
     }
@@ -388,6 +401,8 @@ mod tests {
         item.push(0);
         item.push(0);
         item.extend_from_slice(&0u16.to_be_bytes());
+        item.extend_from_slice(&14u16.to_be_bytes());
+        item.extend_from_slice(&[0u8; 14]);
         sec.extend_from_slice(&(item.len() as u16).to_be_bytes());
         sec.extend_from_slice(&item);
         let len = (sec.len() - 4) as u32;
