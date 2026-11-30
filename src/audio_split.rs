@@ -91,6 +91,11 @@ pub struct TrueHdRange {
     pub major_sync: bool,
     /// PTS of the PES payload containing the AU's first byte; not an AU-level PTS.
     pub containing_pes_pts_90khz: Option<u64>,
+    /// Decoded sample duration for presentation 0, when the AU parses and decodes.
+    pub decoded_samples: Option<usize>,
+    pub sample_rate_hz: Option<u32>,
+    /// Cumulative decoded sample position in this extracted clip, not playlist time.
+    pub presentation_sample_start: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,6 +120,19 @@ pub fn inspect_mixed_payload(data: &[u8]) -> MixedAudioInspection {
 pub fn inspect_mixed_payload_with_pts(data: &[u8], pes_segments: &[crate::PesSegment]) -> MixedAudioInspection {
     use truehd::process::extract::Extractor;
 
+    let decoded_report = crate::inspect_truehd(data, "mixed-payload", 0).ok();
+    let mut decoded_units = Vec::new();
+    let mut sample_cursor = 0u64;
+    if let Some(report) = decoded_report {
+        for au in report.access_units {
+            let start = sample_cursor;
+            if let Some(samples) = au.decoded_samples {
+                sample_cursor = sample_cursor.saturating_add(samples as u64);
+            }
+            decoded_units.push((au.source_offset, au.byte_len, au.decoded_samples, au.sample_rate, Some(start)));
+        }
+    }
+
     let mut extractor = Extractor::default();
     extractor.push_bytes(data);
     let mut truehd_access_units = Vec::new();
@@ -128,6 +146,15 @@ pub fn inspect_mixed_payload_with_pts(data: &[u8], pes_segments: &[crate::PesSeg
                 containing_pes_pts_90khz: pes_segments.iter().find(|segment|
                     segment.elementary_start <= frame.offset && frame.offset < segment.elementary_end
                 ).and_then(|segment| segment.pts_90khz),
+                decoded_samples: decoded_units.iter().find(|unit|
+                    unit.0 == frame.offset && unit.1 == frame.data.len()
+                ).and_then(|unit| unit.2),
+                sample_rate_hz: decoded_units.iter().find(|unit|
+                    unit.0 == frame.offset && unit.1 == frame.data.len()
+                ).and_then(|unit| unit.3),
+                presentation_sample_start: decoded_units.iter().find(|unit|
+                    unit.0 == frame.offset && unit.1 == frame.data.len()
+                ).and_then(|unit| unit.4),
             }),
             Err(_) => extractor_errors += 1,
         }
@@ -159,6 +186,7 @@ mod tests {
         assert!(!report.truehd_access_units.is_empty());
         assert!(report.ac3_candidates.is_empty());
         assert_eq!(report.extractor_errors, 0);
+        assert!(report.truehd_access_units.iter().any(|au| au.decoded_samples.is_some()));
     }
 
     #[test]
