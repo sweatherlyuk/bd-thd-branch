@@ -47,8 +47,12 @@ pub struct PlaylistBuildReport {
     pub ac3_plan: Option<PlaylistFrameSelectionPlan>,
     pub truehd_assembly: AssembledTrackReport,
     pub ac3_assembly: Option<AssembledTrackReport>,
-    pub truehd_parse_errors: usize,
-    pub truehd_decode_errors: usize,
+    /// Whether the assembled playlist TrueHD stream was fully inspected/decoded.
+    pub truehd_inspection_performed: bool,
+    /// `None` means inspection was skipped (normal non-debug processing).
+    pub truehd_parse_errors: Option<usize>,
+    /// `None` means inspection was skipped (normal non-debug processing).
+    pub truehd_decode_errors: Option<usize>,
     pub ac3_crc_valid: Option<bool>,
     pub truehd_mkvmerge_sync_ms: f64,
     pub ac3_mkvmerge_sync_ms: Option<f64>,
@@ -232,7 +236,14 @@ pub fn build_playlist_candidates(
 
     let truehd_plan = plan_playlist_frames(&truehd_timelines, 0)?;
     let truehd_assembled = assemble_selected_track(&truehd_timelines, &truehd_plan)?;
-    let truehd_validation = inspect_truehd(&truehd_assembled.bytes, "assembled-playlist", 0)?;
+    // A full parser/decoder pass over the assembled playlist is diagnostic work,
+    // not a prerequisite for writing the candidate stream. Keep it behind --debug
+    // so normal processing does not decode the entire assembled track a second time.
+    let truehd_validation = if debug {
+        Some(inspect_truehd(&truehd_assembled.bytes, "assembled-playlist", 0)?)
+    } else {
+        None
+    };
     let truehd_output_path = output_dir.join("playlist.thd");
 
     let (ac3_plan, ac3_assembled, ac3_output_path, ac3_crc_valid) =
@@ -326,8 +337,9 @@ pub fn build_playlist_candidates(
         ac3_plan,
         truehd_assembly: truehd_assembled.report,
         ac3_assembly: ac3_assembled.map(|track| track.report),
-        truehd_parse_errors: truehd_validation.parse_errors,
-        truehd_decode_errors: truehd_validation.decode_errors,
+        truehd_inspection_performed: truehd_validation.is_some(),
+        truehd_parse_errors: truehd_validation.as_ref().map(|report| report.parse_errors),
+        truehd_decode_errors: truehd_validation.as_ref().map(|report| report.decode_errors),
         ac3_crc_valid,
         truehd_mkvmerge_sync_ms: truehd_sync,
         ac3_mkvmerge_sync_ms: ac3_sync,
