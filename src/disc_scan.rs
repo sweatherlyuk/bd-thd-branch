@@ -2,7 +2,14 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, fs, path::{Path, PathBuf}};
 
-use crate::{discover_truehd_pids, load_mpls, parse_clpi, truehd_pids};
+use crate::{discover_truehd_pids, load_mpls, parse_clpi, truehd_pids, AccessPoint};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrueHdEpLookup {
+    pub pid: u16,
+    pub in_access_point: Option<AccessPoint>,
+    pub out_access_point: Option<AccessPoint>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscPlayItemReport {
@@ -21,6 +28,10 @@ pub struct DiscPlayItemReport {
     pub playlist_truehd_pids: Vec<u16>,
     pub clpi_truehd_pids: Vec<u16>,
     pub matched_truehd_pids: Vec<u16>,
+    pub stc_start_spn: Option<u32>,
+    pub ep_map_pids: Vec<u16>,
+    pub truehd_ep_lookups: Vec<TrueHdEpLookup>,
+    pub ep_map_error: Option<String>,
     pub clpi_error: Option<String>,
 }
 
@@ -93,7 +104,8 @@ pub fn scan_disc_folder(disc_root: &Path, supplied_playlist: &Path) -> Result<Di
         let playlist_truehd_pids: Vec<u16> = item.streams.iter()
             .filter(|s| matches!(s.category.as_str(), "primary_audio" | "secondary_audio") && s.coding_type == Some(0x83))
             .filter_map(|s| s.pid).collect();
-        let (clpi_program_count, clpi_truehd_pids, matched_truehd_pids, clpi_error) =
+        let (clpi_program_count, clpi_truehd_pids, matched_truehd_pids,
+            stc_start_spn, ep_map_pids, truehd_ep_lookups, ep_map_error, clpi_error) =
             if clpi_meta.is_some() {
                 match fs::read(&clpi).with_context(|| format!("reading {}", clpi.display()))
                     .and_then(|bytes| parse_clpi(&bytes)) {
@@ -101,11 +113,46 @@ pub fn scan_disc_folder(disc_root: &Path, supplied_playlist: &Path) -> Result<Di
                         let mut pids: Vec<u16> = truehd_pids(&info).into_iter().map(|s| s.pid).collect();
                         pids.sort_unstable(); pids.dedup();
                         let matched = discover_truehd_pids(&item.streams, &info);
-                        (Some(info.programs.len()), pids, matched, None)
+                        let mut map_pids: Vec<u16> = info.cpi.as_ref().map(|c| c.streams.iter().map(|m| m.pid).collect()).unwrap_or_default();
+                        map_pids.sort_unstable(); map_pids.dedup();
+                        let stc_matches: Vec<u32> = info.atc_sequences.iter()
+                            .filter(|atc| item.stc_id >= atc.offset_stc_id
+                                && (item.stc_id as usize) < atc.offset_stc_id as usize + atc.stc_sequences.len())
+                            .filter_map(|atc| atc.stc_sequences.get((item.stc_id - atc.offset_stc_id) as usize))
+                            .map(|stc| stc.spn_stc_start).collect();
+                        let mut lookups = Vec::new();
+                        let mut ep_error = None;
+                        let stc_start = if stc_matches.len() == 1 { Some(stc_matches[0]) }
+                            else {
+                                if !matched.is_empty() { ep_error = Some(format!("STC ID {} resolves to {} sequence entries; refusing to guess", item.stc_id, stc_matches.len())); }
+                                None
+                            };
+                        if let (Some(cpi), Some(stc_start)) = (&info.cpi, stc_start) {
+                            for pid in &matched {
+                                let maps: Vec<_> = cpi.streams.iter().filter(|m| m.pid == *pid).collect();
+                                if maps.len() != 1 {
+                                    ep_error = Some(format!("TrueHD PID 0x{pid:04x} has {} CPI EP_map entries; refusing to guess", maps.len()));
+                                    continue;
+                                }
+                                match maps[0].access_points() {
+                                    Ok(points) => {
+                                        let eligible: Vec<_> = points.into_iter().filter(|p| p.spn >= stc_start).collect();
+                                        let before = |time: u64| eligible.iter().filter(|p| p.pts_45khz <= time).last().cloned();
+                                        lookups.push(TrueHdEpLookup {
+                                            pid: *pid,
+                                            in_access_point: before(item.in_time_45khz),
+                                            out_access_point: before(item.out_time_45khz),
+                                        });
+                                    }
+                                    Err(error) => ep_error = Some(format!("CPI PID 0x{pid:04x}: {error:#}")),
+                                }
+                            }
+                        }
+                        (Some(info.programs.len()), pids, matched, stc_start, map_pids, lookups, ep_error, None)
                     }
-                    Err(error) => (None, Vec::new(), Vec::new(), Some(format!("{error:#}"))),
+                    Err(error) => (None, Vec::new(), Vec::new(), None, Vec::new(), Vec::new(), None, Some(format!("{error:#}"))),
                 }
-            } else { (None, Vec::new(), Vec::new(), None) };
+            } else { (None, Vec::new(), Vec::new(), None, Vec::new(), Vec::new(), None, None) };
         items.push(DiscPlayItemReport {
             index: item.index,
             clip_id: item.clip_id.clone(),
@@ -122,6 +169,10 @@ pub fn scan_disc_folder(disc_root: &Path, supplied_playlist: &Path) -> Result<Di
             playlist_truehd_pids,
             clpi_truehd_pids,
             matched_truehd_pids,
+            stc_start_spn,
+            ep_map_pids,
+            truehd_ep_lookups,
+            ep_map_error,
             clpi_error,
         });
     }
