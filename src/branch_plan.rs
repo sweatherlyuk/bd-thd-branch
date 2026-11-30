@@ -183,6 +183,8 @@ pub fn plan_playlist_frames(
             ensure!(item.frames.len() >= 4, "interior PlayItem {} needs at least four boundary frames", index + 1);
         }
         ensure!(item.out_time_45khz > item.in_time_45khz, "PlayItem {} has invalid time range", index + 1);
+        validate_contiguous_timeline(&item.frames)
+            .with_context(|| format!("validating frame timing for PlayItem {}", index + 1))?;
     }
 
     let mut selected: Vec<Vec<bool>> = play_items
