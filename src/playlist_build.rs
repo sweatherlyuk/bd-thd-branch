@@ -49,7 +49,9 @@ pub struct PlaylistBuildReport {
     pub ac3_assembly: Option<AssembledTrackReport>,
     /// Whether the assembled playlist TrueHD stream was fully inspected/decoded.
     pub truehd_inspection_performed: bool,
-    /// `None` means inspection was skipped (normal non-debug processing).
+    /// Whether --validate-assembled was requested, independently of --debug.
+    pub assembled_validation_requested: bool,
+    /// `None` means inspection was skipped (unless --validate-assembled was requested).
     pub truehd_parse_errors: Option<usize>,
     /// `None` means inspection was skipped (normal non-debug processing).
     pub truehd_decode_errors: Option<usize>,
@@ -86,6 +88,7 @@ fn validate_ac3(bytes: &[u8]) -> Result<usize> {
 
 /// Build playlist-level candidate elementary streams for an explicitly selected MPLS.
 /// Intermediate diagnostics are retained only when `debug` is true.
+/// The expensive assembled-stream inspection is controlled independently by `validate_assembled`.
 pub fn build_playlist_candidates(
     disc_root: &Path,
     playlist: &Path,
@@ -93,6 +96,7 @@ pub fn build_playlist_candidates(
     pes_prefix: usize,
     audio_layout: &str,
     debug: bool,
+    validate_assembled: bool,
 ) -> Result<PlaylistBuildReport> {
     ensure!(matches!(audio_layout, "separate" | "interleaved" | "both"),
         "invalid audio layout {audio_layout:?}; expected separate, interleaved, or both");
@@ -237,9 +241,9 @@ pub fn build_playlist_candidates(
     let truehd_plan = plan_playlist_frames(&truehd_timelines, 0)?;
     let truehd_assembled = assemble_selected_track(&truehd_timelines, &truehd_plan)?;
     // A full parser/decoder pass over the assembled playlist is diagnostic work,
-    // not a prerequisite for writing the candidate stream. Keep it behind --debug
-    // so normal processing does not decode the entire assembled track a second time.
-    let truehd_validation = if debug {
+    // not a prerequisite for writing the candidate stream. Run it only when explicitly
+    // requested; --debug controls intermediate-file retention independently.
+    let truehd_validation = if validate_assembled {
         Some(inspect_truehd(&truehd_assembled.bytes, "assembled-playlist", 0)?)
     } else {
         None
@@ -327,6 +331,7 @@ pub fn build_playlist_candidates(
         disc_scan: scan,
         audio_layout: audio_layout.to_string(),
         debug_files_retained: debug,
+        assembled_validation_requested: validate_assembled,
         play_items: play_item_reports,
         truehd_output,
         ac3_output,
