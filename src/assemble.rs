@@ -295,6 +295,12 @@ pub fn assemble_interleaved_track(
     })
 }
 
+#[cfg(test)]
+mod interleaved_tests {
+    use super::*;
+    use crate::{PlaylistAudioFrame, PlayItemFrameSelection};
+    use tempfile::tempdir;
+
     #[test]
     fn interleaves_selected_truehd_and_ac3_frames_by_pts_and_source_order() {
         let dir = tempdir().unwrap();
@@ -332,4 +338,4 @@ pub fn assemble_interleaved_track(
         assert_eq!(merged.report.selected_truehd_frame_count, 2);
         assert_eq!(merged.report.selected_ac3_frame_count, 1);
     }
-
+}
