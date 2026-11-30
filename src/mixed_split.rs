@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     audio_split::{find_ac3_candidates, Ac3Candidate, TrueHdRange},
-    inspect_truehd, PesSegment,
+    frame_duration_90khz_subticks, inspect_truehd, PesSegment,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +46,36 @@ fn pes_timing(segments: &[PesSegment], offset: usize) -> (Option<u64>, Option<i6
         })
         .map(|segment| (segment.pts_90khz, segment.unwrapped_pts_90khz))
         .unwrap_or((None, None))
+}
+
+fn assign_frame_pts(
+    offsets: &[usize],
+    durations: &[Option<i64>],
+    segments: &[PesSegment],
+) -> Result<Vec<Option<i64>>> {
+    ensure!(offsets.len() == durations.len(), "frame offset/duration arrays differ in length");
+    let mut result = Vec::with_capacity(offsets.len());
+    let mut next_pts: Option<i128> = None;
+    for (&offset, &duration) in offsets.iter().zip(durations) {
+        if let Some(anchor) = segments.iter().find(|segment|
+            segment.elementary_start == offset as u64 && segment.unwrapped_pts_90khz.is_some()
+        ) {
+            next_pts = anchor.unwrapped_pts_90khz.map(|pts|
+                i128::from(pts) * i128::from(crate::PTS_SUBTICKS_PER_TICK)
+            );
+        }
+        let current = next_pts;
+        result.push(match current {
+            Some(value) => Some(i64::try_from(value)
+                .map_err(|_| anyhow::anyhow!("frame PTS exceeds signed 64-bit sub-tick range"))?),
+            None => None,
+        });
+        next_pts = match (current, duration) {
+            (Some(value), Some(duration)) => Some(value + i128::from(duration)),
+            _ => None,
+        };
+    }
+    Ok(result)
 }
 
 fn append_kept(
@@ -195,6 +225,11 @@ pub fn split_mixed_clip(data: &[u8], pes_segments: &[PesSegment]) -> Result<Mixe
             decoded_samples: decoded_unit.and_then(|unit| unit.2),
             sample_rate_hz: decoded_unit.and_then(|unit| unit.3),
             presentation_sample_start: decoded_unit.and_then(|unit| unit.4),
+            pts_90khz_subticks: None,
+            duration_90khz_subticks: decoded_unit.and_then(|unit| match (unit.2, unit.3) {
+                (Some(samples), Some(rate)) => frame_duration_90khz_subticks(samples as u32, rate).ok(),
+                _ => None,
+            }),
         });
         truehd_bytes.extend_from_slice(&frame.data);
         expected_filtered_offset = filtered_end;
@@ -206,6 +241,28 @@ pub fn split_mixed_clip(data: &[u8], pes_segments: &[PesSegment]) -> Result<Mixe
         "{} trailing/unclassified bytes remain after the final TrueHD AU",
         filtered.len().saturating_sub(expected_filtered_offset)
     );
+
+    let truehd_offsets: Vec<usize> = truehd_access_units.iter().map(|frame| frame.offset).collect();
+    let truehd_durations: Vec<Option<i64>> = truehd_access_units.iter()
+        .map(|frame| frame.duration_90khz_subticks).collect();
+    let truehd_pts = assign_frame_pts(&truehd_offsets, &truehd_durations, pes_segments)?;
+    for (frame, pts) in truehd_access_units.iter_mut().zip(truehd_pts) {
+        frame.pts_90khz_subticks = pts;
+    }
+
+    for frame in &mut ac3_frames {
+        frame.duration_90khz_subticks = Some(frame_duration_90khz_subticks(
+            u32::from(frame.header.samples_per_frame),
+            frame.header.sample_rate_hz,
+        )?);
+    }
+    let ac3_offsets: Vec<usize> = ac3_frames.iter().map(|frame| frame.offset).collect();
+    let ac3_durations: Vec<Option<i64>> = ac3_frames.iter()
+        .map(|frame| frame.duration_90khz_subticks).collect();
+    let ac3_pts = assign_frame_pts(&ac3_offsets, &ac3_durations, pes_segments)?;
+    for (frame, pts) in ac3_frames.iter_mut().zip(ac3_pts) {
+        frame.pts_90khz_subticks = pts;
+    }
 
     let truehd_ranges: Vec<(usize, usize)> = truehd_access_units
         .iter()
