@@ -139,12 +139,12 @@ mod tests {
     use super::*;
     use crate::branch::PTS_SUBTICKS_PER_TICK;
 
-    fn timeline(clip: &str, first_pts: i64, last_pts: i64) -> PlayItemAudioTimeline {
+    fn timeline(clip: &str, in_time: u64, out_time: u64, first_pts: i64, last_pts: i64) -> PlayItemAudioTimeline {
         let d = 75 * PTS_SUBTICKS_PER_TICK;
         PlayItemAudioTimeline {
             clip_id: clip.to_string(),
-            in_time_45khz: 1_000,
-            out_time_45khz: 2_000,
+            in_time_45khz: in_time,
+            out_time_45khz: out_time,
             frames: vec![
                 PlaylistAudioFrame { source_offset: 0, pts_90khz: first_pts, duration_90khz_subticks: d },
                 PlaylistAudioFrame { source_offset: 84, pts_90khz: first_pts + 1, duration_90khz_subticks: d },
@@ -156,8 +156,8 @@ mod tests {
 
     #[test]
     fn plans_two_item_connection_and_preserves_order() {
-        let a = timeline("00001", 1_000, 1_990);
-        let b = timeline("00002", 1_992, 2_990);
+        let a = timeline("00001", 900, 1_000, 1_000, 1_990);
+        let b = timeline("00002", 1_000, 2_000, 1_992, 3_990);
         let plan = plan_playlist_frames(&[a, b], 0).unwrap();
         assert_eq!(plan.connections.len(), 1);
         assert_eq!(plan.play_items[0].dropped_frame_indices, Vec::<usize>::new());
@@ -166,20 +166,21 @@ mod tests {
 
     #[test]
     fn carries_excess_across_multiple_connections() {
-        let a = timeline("00001", 1_000, 1_990);
-        let b = timeline("00002", 1_992, 2_990);
-        let c = timeline("00003", 2_995, 3_990);
+        let a = timeline("00001", 900, 1_000, 1_000, 1_990);
+        let b = timeline("00002", 1_000, 2_000, 1_992, 3_990);
+        let c = timeline("00003", 2_000, 3_000, 3_992, 5_990);
         let plan = plan_playlist_frames(&[a, b, c], 0).unwrap();
         assert_eq!(plan.connections.len(), 2);
-        assert!(plan.total_excess_after_90khz_subticks >= 0);
+        assert_eq!(plan.play_items[2].dropped_frame_indices, vec![0]);
+        assert_eq!(plan.total_excess_after_90khz_subticks, 138 * PTS_SUBTICKS_PER_TICK);
     }
 
     #[test]
     fn rejects_short_interior_play_item() {
-        let a = timeline("00001", 1_000, 1_990);
-        let mut b = timeline("00002", 1_992, 2_990);
+        let a = timeline("00001", 900, 1_000, 1_000, 1_990);
+        let mut b = timeline("00002", 1_000, 2_000, 1_992, 3_990);
         b.frames.truncate(2);
-        let c = timeline("00003", 2_995, 3_990);
+        let c = timeline("00003", 2_000, 3_000, 3_992, 5_990);
         assert!(plan_playlist_frames(&[a, b, c], 0).is_err());
     }
 }
