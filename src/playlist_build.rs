@@ -3,7 +3,7 @@
 //! Produces separate TrueHD and AC-3 candidate elementary streams (output mode B).
 //! It never patches TrueHD restart headers or claims reference/player correctness.
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::{Path, PathBuf}};
 
