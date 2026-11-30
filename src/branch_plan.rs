@@ -57,6 +57,23 @@ pub struct PlaylistFrameSelectionPlan {
     pub total_excess_after_90khz_subticks: i64,
 }
 
+fn validate_contiguous_timeline(frames: &[PlaylistAudioFrame]) -> Result<()> {
+    for (index, pair) in frames.windows(2).enumerate() {
+        let expected = i128::from(pair[0].pts_90khz_subticks)
+            + i128::from(pair[0].duration_90khz_subticks);
+        let actual = i128::from(pair[1].pts_90khz_subticks);
+        let delta = actual - expected;
+        ensure!(
+            delta.abs() <= i128::from(crate::PTS_SUBTICKS_PER_TICK),
+            "frame timeline discontinuity between frames {} and {}: delta {} sub-ticks",
+            index,
+            index + 1,
+            delta
+        );
+    }
+    Ok(())
+}
+
 /// Build a playlist timeline from split TrueHD AU metadata. Every frame must have
 /// an anchored/propagated PTS and a decoded duration; missing timing fails closed.
 pub fn truehd_timeline_from_frames(
@@ -74,6 +91,7 @@ pub fn truehd_timeline_from_frames(
                 .context("TrueHD AU has no decoded duration")?,
         })
     }).collect::<Result<Vec<_>>>()?;
+    validate_contiguous_timeline(&frames)?;
     Ok(PlayItemAudioTimeline {
         clip_id: clip_id.into(),
         in_time_45khz,
@@ -99,6 +117,7 @@ pub fn ac3_timeline_from_frames(
                 .context("AC-3 frame has no header-derived duration")?,
         })
     }).collect::<Result<Vec<_>>>()?;
+    validate_contiguous_timeline(&frames)?;
     Ok(PlayItemAudioTimeline {
         clip_id: clip_id.into(),
         in_time_45khz,
