@@ -91,8 +91,12 @@ where
             ensure!(start >= previous_end, "selected frame byte ranges overlap or are out of order in PlayItem {}", item_index + 1);
             ensure!(end <= source_len, "selected frame exceeds source file for PlayItem {}", item_index + 1);
 
-            source.seek(SeekFrom::Start(start))
-                .with_context(|| format!("seeking to byte {start} in {}", source_path.display()))?;
+            // Selected ranges are source-ordered. Avoid a syscall per AU when
+            // the next selected range immediately follows the previous one.
+            if start != previous_end {
+                source.seek(SeekFrom::Start(start))
+                    .with_context(|| format!("seeking to byte {start} in {}", source_path.display()))?;
+            }
             let mut remaining = frame.byte_len as u64;
             while remaining > 0 {
                 let count = remaining.min(buffer.len() as u64) as usize;
@@ -319,6 +323,7 @@ where
     let mut source_files: Vec<Option<fs::File>> =
         std::iter::repeat_with(|| None).take(truehd_timelines.len()).collect();
     let mut output_bytes = 0u64;
+    let mut source_positions = vec![0u64; truehd_timelines.len()];
     let mut buffer = [0u8; 64 * 1024];
     for frame in &frames {
         let timeline = &truehd_timelines[frame.source_index];
@@ -330,8 +335,10 @@ where
         let source = source_files[frame.source_index]
             .as_mut()
             .expect("source file was just opened");
-        source.seek(SeekFrom::Start(frame.source_offset))
-            .with_context(|| format!("seeking to byte {} in {}", frame.source_offset, path.display()))?;
+        if source_positions[frame.source_index] != frame.source_offset {
+            source.seek(SeekFrom::Start(frame.source_offset))
+                .with_context(|| format!("seeking to byte {} in {}", frame.source_offset, path.display()))?;
+        }
         let mut remaining = frame.byte_len as u64;
         while remaining > 0 {
             let count = remaining.min(buffer.len() as u64) as usize;
@@ -343,6 +350,7 @@ where
                 .context("interleaved output byte count overflow")?;
             remaining -= count as u64;
         }
+        source_positions[frame.source_index] = frame.source_offset + frame.byte_len as u64;
     }
     ensure!(output_bytes > 0, "assembled interleaved elementary stream is empty");
 
