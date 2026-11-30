@@ -86,7 +86,7 @@ For debugging, the stages can be run separately:
 
 - This is still experimental. The PTS anchoring rule is conservative and must be checked against real Blu-ray PES packetization. If a frame cannot be anchored/propagated safely, the tool refuses to create a timeline instead of guessing.
 - Multi-angle alternate-clip resolution and every Blu-ray-specific private PES framing variant are not fully automated.
-- **TrueHD restart-header/lossless-check repair is not implemented.** The assembler copies original AUs unchanged. It reports decoder warnings but does not patch a lossless-check byte or restart-header CRC.
+- **TrueHD restart-header/lossless-check repair is not implemented.** The assembler copies original AUs unchanged. With `--debug`, it reports decoder warnings but does not patch a lossless-check byte or restart-header CRC.
 - No trusted reference PCM comparison, real-disc fixture validation, or MPC-HC/VLC/Plex interoperability testing has been performed. The generated tracks are candidates for testing, not certified corrected audio.
 - The `truehd` dependency is the experimental parser/decoder from [truehdd/truehdd](https://github.com/truehdd/truehdd/tree/main/truehd).
 
