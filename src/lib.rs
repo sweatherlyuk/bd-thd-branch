@@ -232,6 +232,14 @@ pub fn inspect_file(path: &Path, presentation: usize) -> Result<StreamReport> {
 
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PesSegment {
+    /// Byte range in the concatenated elementary payload, end-exclusive.
+    pub elementary_start: u64,
+    pub elementary_end: u64,
+    pub pts_90khz: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DemuxReport {
     pub pid: u16,
     pub packet_size: usize,
@@ -240,6 +248,8 @@ pub struct DemuxReport {
     pub continuity_errors: u64,
     pub transport_errors: u64,
     pub pts_90khz: Vec<u64>,
+    /// Per-PES elementary payload ranges, retaining PTS association for AU mapping.
+    pub pes_segments: Vec<PesSegment>,
 }
 
 /// Extract one PID's PES elementary payload from an MPEG-2 TS or 192-byte M2TS.
@@ -259,7 +269,7 @@ pub fn demux_pid(data: &[u8], pid: u16, pes_payload_prefix: usize) -> Result<(Ve
     let mut current_pts = None;
     let mut report = DemuxReport {
         pid, packet_size, pes_packets: 0, elementary_bytes: 0,
-        continuity_errors: 0, transport_errors: 0, pts_90khz: Vec::new(),
+        continuity_errors: 0, transport_errors: 0, pts_90khz: Vec::new(), pes_segments: Vec::new(),
     };
     let mut last_cc: Option<u8> = None;
 
@@ -275,10 +285,14 @@ pub fn demux_pid(data: &[u8], pid: u16, pes_payload_prefix: usize) -> Result<(Ve
         ensure!(header_end <= usable_end, "PES packet length shorter than its header");
         let start = header_end.checked_add(prefix).context("PES prefix overflow")?;
         ensure!(start <= usable_end, "configured PES payload prefix exceeds payload length");
+        let elementary_start = out.len() as u64;
         out.extend_from_slice(&pes[start..usable_end]);
+        let elementary_end = out.len() as u64;
         rep.pes_packets += 1;
-        rep.elementary_bytes = out.len() as u64;
-        if let Some(p) = pts.take() { rep.pts_90khz.push(p); }
+        rep.elementary_bytes = elementary_end;
+        let packet_pts = pts.take();
+        if let Some(p) = packet_pts { rep.pts_90khz.push(p); }
+        rep.pes_segments.push(PesSegment { elementary_start, elementary_end, pts_90khz: packet_pts });
         pes.clear();
         Ok(())
     };
