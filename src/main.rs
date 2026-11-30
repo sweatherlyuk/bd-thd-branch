@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::{fs, path::PathBuf};
 
-use bd_thd_branch::{demux_pid, inspect_file, inspect_mixed_payload, inspect_mixed_payload_with_pts, load_mpls, scan_disc_folder, split_mixed_clip, plan_playlist_frames, truehd_timeline_from_frames, ac3_timeline_from_frames, trim_playitem_timeline, PlayItemAudioTimeline, PesSegment, write_json};
+use bd_thd_branch::{demux_pid, inspect_file, inspect_mixed_payload, inspect_mixed_payload_with_pts, load_mpls, scan_disc_folder, split_mixed_clip, plan_playlist_frames, truehd_timeline_from_frames, ac3_timeline_from_frames, trim_playitem_timeline, assemble_selected_track, find_ac3_candidates, inspect_truehd, PlaylistFrameSelectionPlan, PlayItemAudioTimeline, PesSegment, write_json};
 
 #[derive(Debug, Parser)]
 #[command(name = "bd-thd-branch", version, about = "Blu-ray MPLS and TrueHD seamless-branch diagnostics")]
@@ -22,6 +22,8 @@ enum Command {
     SplitClip { input: PathBuf, #[arg(short, long)] output_dir: PathBuf, #[arg(long)] pes_report: Option<PathBuf>, #[arg(long)] in_time_45khz: Option<u64>, #[arg(long)] out_time_45khz: Option<u64>, #[arg(long)] json: Option<PathBuf> },
     /// Apply the per-codec branch planner to a JSON array of exact PlayItem frame timelines.
     Plan { input: PathBuf, #[arg(short, long)] output: PathBuf, #[arg(long, default_value_t = 0)] initial_excess_subticks: i64 },
+    /// Assemble selected original frames into a playlist-level TrueHD or AC-3 candidate track.
+    Assemble { timelines: PathBuf, plan: PathBuf, #[arg(long, value_parser = ["truehd", "ac3"])] codec: String, #[arg(short, long)] output: PathBuf, #[arg(long)] json: Option<PathBuf> },
     /// Extract one PID's PES elementary payload from a 188-byte TS or 192-byte M2TS file.
     Demux { input: PathBuf, #[arg(long, value_parser = parse_pid)] pid: u16, #[arg(long, default_value_t = 0)] pes_prefix: usize, #[arg(short, long)] output: PathBuf, #[arg(long)] json: Option<PathBuf> },
     /// Extract the uniquely corroborated TrueHD PID from each selected PlayItem's M2TS clip.
@@ -196,6 +198,50 @@ fn run() -> Result<()> {
             write_json(&plan, &output)?;
             println!("Wrote branch plan for {} PlayItems and {} connections to {}",
                 plan.play_items.len(), plan.connections.len(), output.display());
+        }
+        Command::Assemble { timelines, plan, codec, output, json } => {
+            let timeline_bytes = fs::read(&timelines)
+                .with_context(|| format!("reading {}", timelines.display()))?;
+            let timeline_items: Vec<PlayItemAudioTimeline> = serde_json::from_slice(&timeline_bytes)
+                .with_context(|| format!("parsing {}", timelines.display()))?;
+            let plan_bytes = fs::read(&plan).with_context(|| format!("reading {}", plan.display()))?;
+            let selection: PlaylistFrameSelectionPlan = serde_json::from_slice(&plan_bytes)
+                .with_context(|| format!("parsing {}", plan.display()))?;
+            let assembled = assemble_selected_track(&timeline_items, &selection)?;
+            let validation = if codec == "ac3" {
+                let frames = find_ac3_candidates(&assembled.bytes, &[]);
+                let mut cursor = 0usize;
+                for frame in &frames {
+                    anyhow::ensure!(frame.offset == cursor && frame.crc_valid(),
+                        "assembled AC-3 stream has an invalid or non-contiguous frame at byte {}", frame.offset);
+                    cursor += frame.header.frame_size_bytes;
+                }
+                anyhow::ensure!(cursor == assembled.bytes.len(),
+                    "assembled AC-3 stream has {} unclassified trailing bytes",
+                    assembled.bytes.len().saturating_sub(cursor));
+                serde_json::json!({"ac3_crc_valid": true, "ac3_frames": frames.len()})
+            } else {
+                let report = inspect_truehd(&assembled.bytes, &output.display().to_string(), 0)?;
+                serde_json::json!({
+                    "truehd_parse_errors": report.parse_errors,
+                    "truehd_decode_errors": report.decode_errors,
+                    "truehd_access_units": report.access_units.len(),
+                    "warning": "TrueHD decoder/lossless-check warnings are reported, not repaired"
+                })
+            };
+            fs::write(&output, &assembled.bytes)
+                .with_context(|| format!("writing {}", output.display()))?;
+            println!("Wrote {} selected {} frames ({} bytes) to {}",
+                assembled.report.selected_frame_count, codec, assembled.report.output_bytes, output.display());
+            if let Some(path) = json {
+                write_json(&serde_json::json!({
+                    "codec": codec,
+                    "output": output,
+                    "assembly": assembled.report,
+                    "validation": validation,
+                    "warning": "candidate playlist track; real-disc PCM and player validation are still required"
+                }), &path)?;
+            }
         }
         Command::Demux { input, pid, pes_prefix, output, json } => {
             let bytes = fs::read(&input).with_context(|| format!("reading {}", input.display()))?;
