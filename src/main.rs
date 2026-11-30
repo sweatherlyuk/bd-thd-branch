@@ -59,6 +59,11 @@ fn run() -> Result<()> {
                     if item.clpi_exists { "present" } else { "MISSING" },
                     item.clpi_bytes.map(|n| format!(" ({} bytes)", n)).unwrap_or_default(),
                     item.in_time_45khz, item.out_time_45khz, item.connection_condition);
+                println!("    playlist TrueHD PIDs: {:?}; CLPI TrueHD PIDs: {:?}; matched: {:?}",
+                    item.playlist_truehd_pids, item.clpi_truehd_pids, item.matched_truehd_pids);
+                if let Some(error) = &item.clpi_error {
+                    println!("    CLPI parse warning: {error}");
+                }
             }
             if let Some(path) = json { write_json(&report, &path)?; }
         }
