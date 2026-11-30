@@ -97,6 +97,13 @@ pub fn build_playlist_candidates(
             .with_context(|| format!("reading {}", item.stream_path))?;
         let (es, demux_report) = demux_pid(&m2ts, pid, pes_prefix)
             .with_context(|| format!("demuxing PlayItem {} PID 0x{pid:04x}", item.index))?;
+        ensure!(demux_report.pes_packets > 0, "PlayItem {} contains no PES packets for PID 0x{pid:04x}", item.index);
+        ensure!(demux_report.continuity_errors == 0,
+            "PlayItem {} PID 0x{pid:04x} has {} transport continuity errors",
+            item.index, demux_report.continuity_errors);
+        ensure!(demux_report.transport_errors == 0,
+            "PlayItem {} PID 0x{pid:04x} has {} transport error indicators",
+            item.index, demux_report.transport_errors);
 
         let stem = format!("{:03}-clip-{}-pid-{:04x}", item.index, item.clip_id, pid);
         let es_path = output_dir.join(format!("{stem}.es"));
