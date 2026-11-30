@@ -2,7 +2,7 @@
 
 Blu-ray playlist inspection and TrueHD seamless-branch diagnostics.
 
-**Status: experimental.** This version parses the primary MPLS PlayItem sequence and inspects extracted TrueHD elementary streams using the `truehd` library. It is not yet a complete Blu-ray-to-MKV remuxer.
+**Status: experimental.** This version parses the primary MPLS PlayItem sequence and inspects extracted TrueHD elementary streams using the `truehd` library. The application will export corrected playlist audio elementary streams for muxing with MKVToolNix `mkvmerge`; it does not need to create the MKV itself. The final output contract is either a corrected combined TrueHD+AC-3 stream, or separate corrected TrueHD and AC-3 streams. See [the audio output design](docs/audio-output-design.md).
 
 ## Implemented
 
@@ -27,9 +27,9 @@ Blu-ray playlist inspection and TrueHD seamless-branch diagnostics.
 - A branch-selection algorithm that accounts for accumulated audio excess and proves exact decoded sample continuity.
 - Safe AU stream rewriting and restart-header/lossless-check rewriting.
 - PCM comparison against a reference playlist presentation.
-- MKV muxing and MPC-HC/VLC/Plex interoperability tests.
+- Corrected playlist-level TrueHD and AC-3 output, including mixed PID frame splitting, branch-aware AU/frame selection, per-track timestamp sidecars, PCM reference comparison, and player interoperability tests. The export command remains disabled until these are validated.
 
-The `build` command intentionally fails closed. It never writes a guessed or unverified TrueHD stream. This is necessary because TrueHD lossless checks can span branch boundaries; blindly patching a check byte is not a valid repair strategy.
+The `build` command intentionally fails closed. It never writes a guessed or unverified TrueHD stream. Final export must preserve the AC-3 compatibility core: if validated combined interleaving is not possible, it must emit separate corrected `.thd` and `.ac3` tracks with separate timing sidecars. This is necessary because TrueHD lossless checks can span branch boundaries; blindly patching a check byte is not a valid repair strategy.
 
 ## Build
 
