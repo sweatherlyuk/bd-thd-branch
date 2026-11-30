@@ -304,7 +304,7 @@ pub fn split_mixed_clip(data: &[u8], pes_segments: &[PesSegment]) -> Result<Mixe
             truehd_parse_errors: decoded.parse_errors,
             truehd_decode_errors: decoded.decode_errors,
             timestamp_prefix_bytes,
-            note: "per-clip separation only; PTS is anchored only when a frame starts exactly at a PES payload boundary, then propagated by decoded frame duration; not MPLS-trimmed or branch-corrected".to_string(),
+            note: "per-clip separation only; PTS is anchored only when a frame starts exactly at a PES payload boundary (or the recognized initial TrueHD timestamp prefix), then propagated forward/backward by exact frame duration; conflicting anchors are rejected by the timeline builder; not MPLS-trimmed or branch-corrected".to_string(),
         },
     })
 }
