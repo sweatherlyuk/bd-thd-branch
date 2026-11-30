@@ -14,7 +14,7 @@ pub mod clpi;
 pub mod clpi_cpi;
 pub mod mpls_stn;
 pub mod audio_split;
-pub use audio_split::{find_ac3_candidates, inspect_mixed_payload, parse_ac3_header, Ac3Candidate, Ac3FrameHeader, MixedAudioInspection, TrueHdRange};
+pub use audio_split::{find_ac3_candidates, inspect_mixed_payload, inspect_mixed_payload_with_pts, parse_ac3_header, Ac3Candidate, Ac3FrameHeader, MixedAudioInspection, TrueHdRange};
 pub use clpi::{discover_truehd_pids, parse_clpi, truehd_pids, ClpiInfo, ClpiProgram, ClpiStream, ClpiAtcSequence, ClpiStcSequence};
 pub use clpi_cpi::{parse_cpi, AccessPoint, CpiInfo, EpCoarseEntry, EpFineEntry, EpMap};
 pub use mpls_stn::PlaylistStream;
