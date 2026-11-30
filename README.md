@@ -73,6 +73,9 @@ bd-thd-branch inspect audio.thd --presentation 0
 
 # Machine-readable diagnostics
 bd-thd-branch inspect audio.thd --presentation 0 --json truehd-report.json
+
+# Inspect a combined TrueHD + AC-3 PID elementary payload
+bd-thd-branch inspect-mixed clip.es --json mixed-audio-report.json
 ```
 
 The `extract` command can extract the corroborated TrueHD PID from each PlayItem's M2TS file into separate `.es` combined elementary-payload files. It extracts the full clip PES payload, not the PlayItem in/out interval; it does not interpret Blu-ray private PES framing unless an explicitly verified `--pes-prefix` is supplied. Do not concatenate these files and assume the result represents the playlist: that loses the playlist branch context this project is intended to model.
