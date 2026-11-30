@@ -292,17 +292,11 @@ pub fn build_playlist_candidates(
         u64::try_from(validation_elapsed.as_millis()).unwrap_or(u64::MAX)
     });
 
-    // Only publish the final pathname after assembly and validation have completed.
-    // If validation or writing fails, NamedTempFile removes the incomplete candidate.
-    if write_separate {
-        truehd_temp.persist(&truehd_output_path)
-            .map_err(|error| error.error)
-            .with_context(|| format!("publishing {}", truehd_output_path.display()))?;
-    } else {
-        drop(truehd_temp);
-    }
+    // Keep the temporary file unpublished until every requested output has
+    // assembled successfully. A failure later in the pipeline must not expose
+    // a partially completed set of playlist tracks.
 
-    let (ac3_plan, ac3_assembly_report, ac3_output_path, ac3_crc_valid) =
+    let (ac3_plan, ac3_assembly_report, ac3_output_path, ac3_crc_valid, ac3_temp) =
         if ac3_presence.unwrap_or(false) {
             let plan = plan_playlist_frames(&ac3_timelines, 0)?;
             let path = output_dir.join("playlist.ac3");
@@ -337,9 +331,9 @@ pub fn build_playlist_candidates(
             } else {
                 drop(temporary);
             }
-            (Some(plan), Some(report), Some(path), Some(true))
+            (Some(plan), Some(report), Some(path), Some(true), write_separate.then_some(temporary))
         } else {
-            (None, None, None, None)
+            (None, None, None, None, None)
         };
 
     if write_interleaved {
@@ -348,7 +342,7 @@ pub fn build_playlist_candidates(
     }
 
     let interleaved_output_path = output_dir.join("playlist.interleaved.thd");
-    let interleaved_assembled = if write_interleaved {
+    let (interleaved_assembled, interleaved_temp) = if write_interleaved {
         ensure!(ac3_plan.is_some() && ac3_assembly_report.is_some(),
             "interleaved output was requested, but the playlist has no AC-3 core");
         let mut temporary = tempfile::NamedTempFile::new_in(output_dir)
@@ -367,17 +361,33 @@ pub fn build_playlist_candidates(
             temporary.as_file().sync_all().context("syncing temporary interleaved output")?;
             report
         };
+        (Some(report), Some(temporary))
+    } else {
+        (None, None)
+    };
+
+    if write_separate {
+        truehd_temp.persist(&truehd_output_path)
+            .map_err(|error| error.error)
+            .with_context(|| format!("publishing {}", truehd_output_path.display()))?;
+        if let (Some(temporary), Some(path)) = (ac3_temp, ac3_output_path.as_ref()) {
+            temporary.persist(path)
+                .map_err(|error| error.error)
+                .with_context(|| format!("publishing {}", path.display()))?;
+        }
+    } else {
+        drop(truehd_temp);
+        drop(ac3_temp);
+    }
+    if let Some(temporary) = interleaved_temp {
         temporary.persist(&interleaved_output_path)
             .map_err(|error| error.error)
             .with_context(|| format!("publishing {}", interleaved_output_path.display()))?;
-        Some(report)
-    } else {
-        None
-    };
+    }
 
     let truehd_sync = sync_ms(&truehd_assembly_report);
     let ac3_sync = ac3_assembly_report.as_ref().map(sync_ms);
-    let interleaved_sync = interleaved_assembled.as_ref().map(|track| interleaved_sync_ms(&track.report));
+    let interleaved_sync = interleaved_assembled.as_ref().map(interleaved_sync_ms);
 
     let truehd_output = write_separate.then(|| truehd_output_path.display().to_string());
     let ac3_output = if write_separate {
