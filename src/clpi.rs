@@ -41,14 +41,15 @@ pub struct ClpiAtcSequence {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ClpiInfo {
     pub version: String, pub program_info_offset: u32, pub sequence_info_offset: u32,
-    pub programs: Vec<ClpiProgram>, pub atc_sequences: Vec<ClpiAtcSequence>,
+    pub cpi_offset: u32, pub programs: Vec<ClpiProgram>,
+    pub atc_sequences: Vec<ClpiAtcSequence>, pub cpi: Option<CpiInfo>,
 }
 fn parse_language(bytes: &[u8]) -> Option<String> {
     if bytes.len() >= 3 && bytes[..3].iter().all(|b| b.is_ascii_alphabetic()) {
         Some(String::from_utf8_lossy(&bytes[..3]).to_string())
     } else { None }
 }
-/// Parse CLPI header, ProgramInfo and SequenceInfo. CPI and extension blocks are not parsed.
+/// Parse CLPI header, ProgramInfo, SequenceInfo and CPI/EP_map tables.
 pub fn parse_clpi(data: &[u8]) -> Result<ClpiInfo> {
     ensure!(data.len() >= 28, "CLPI file is shorter than its header");
     ensure!(&data[0..4] == b"HDMV", "not a CLPI file (bad signature)");
@@ -56,6 +57,7 @@ pub fn parse_clpi(data: &[u8]) -> Result<ClpiInfo> {
     ensure!(matches!(version.as_str(), "0100" | "0200" | "0240" | "0300"), "unsupported CLPI version {version}");
     let sequence_info_offset = be_u32(data, 8)?;
     let program_info_offset = be_u32(data, 12)?;
+    let cpi_offset = be_u32(data, 16)?;
     let program_end = section_end(data, program_info_offset, "ProgramInfo")?;
     let mut p = program_info_offset as usize + 4;
     ensure!(p + 2 <= program_end, "truncated CLPI ProgramInfo header");
