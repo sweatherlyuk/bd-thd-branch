@@ -21,7 +21,10 @@ pub mod branch_plan;
 pub mod assemble;
 pub mod playlist_build;
 pub use playlist_build::{build_playlist_candidates, BuiltPlayItemReport, PlaylistBuildReport};
-pub use assemble::{assemble_selected_track, AssembledTrack, AssembledTrackReport};
+pub use assemble::{
+    assemble_interleaved_track, assemble_selected_track, AssembledInterleavedTrack,
+    AssembledTrack, AssembledTrackReport, InterleavedTrackReport,
+};
 pub use branch_plan::{ac3_timeline_from_frames, plan_playlist_frames, trim_playitem_timeline, truehd_timeline_from_frames, PlaylistAudioFrame, PlayItemAudioTimeline, PlaylistFrameSelectionPlan, PlayItemFrameSelection, ConnectionPlanEntry};
 pub use branch::{frame_duration_90khz_subticks, select_connection_frames, AudioFrameTiming, ConnectionSelection, PTS_SUBTICKS_PER_TICK};
 pub use mixed_split::{split_mixed_clip, MixedClipSplit, MixedClipSplitReport};
