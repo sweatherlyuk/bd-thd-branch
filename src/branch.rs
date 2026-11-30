@@ -162,6 +162,7 @@ mod tests {
         assert_eq!(frame_duration_90khz_subticks(40, 44_100).unwrap(), 128_000);
         assert_eq!(frame_duration_90khz_subticks(40, 48_000).unwrap(), 75 * PTS_SUBTICKS_PER_TICK);
         assert_eq!(frame_duration_90khz_subticks(1_536, 48_000).unwrap(), 2_880 * PTS_SUBTICKS_PER_TICK);
+        assert_eq!(frame_duration_90khz_subticks(1_536, 44_100).unwrap(), 4_915_200);
     }
 
     #[test]
