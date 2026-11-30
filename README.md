@@ -39,10 +39,10 @@ Blu-ray playlist inspection and TrueHD seamless-branch diagnostics.
 Example mux after both candidate tracks have been generated:
 
 ```sh
-mkvmerge -o output.mkv video.mkv playlist.thd playlist.ac3
+mkvmerge --timestamp-scale 1000 -o output.mkv video.mkv --sync 0:<THD_SYNC_MS> playlist.thd --sync 0:<AC3_SYNC_MS> playlist.ac3
 ```
 
-The assembled files are candidate playlist tracks, not independently reference-validated audio. TrueHD restart-header/lossless-check repair is not implemented, and the `mkvmerge` output must be checked against a trusted PCM reference and real players before treating it as final.
+The `assemble` JSON report gives `recommended_mkvmerge_sync_ms` separately for each codec; use those values for the corresponding `--sync 0:...` arguments (omit the AC-3 input if no AC-3 core exists). `--timestamp-scale 1000` requests 1 µs Matroska timestamp resolution. The assembled files are candidate playlist tracks, not independently reference-validated audio. TrueHD restart-header/lossless-check repair is not implemented, and the `mkvmerge` output must be checked against a trusted PCM reference and real players before treating it as final.
 
 The `build` command intentionally fails closed. It never writes a guessed or unverified TrueHD stream. Final export must preserve the AC-3 compatibility core: if validated combined interleaving is not possible, it must emit separate corrected `.thd` and `.ac3` tracks with separate timing sidecars. This is necessary because TrueHD lossless checks can span branch boundaries; blindly patching a check byte is not a valid repair strategy.
 
