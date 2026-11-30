@@ -223,6 +223,7 @@ pub fn plan_playlist_frames(
         let connection_condition = incoming.connection_condition
             .context("incoming PlayItem has no connection_condition metadata")?;
         let selection = match connection_condition {
+            // CC=5 guarantees seamless video/PG/IG, but not audio: apply the audio splice rules.
             5 => {
                 let decision = select_connection_frames(
                     outgoing.out_time_45khz,
@@ -239,6 +240,7 @@ pub fn plan_playlist_frames(
                 total_excess = decision.total_excess_after_90khz_subticks;
                 Some(decision)
             }
+            // CC=6 guarantees logically continuous audio and video: preserve the original frames.
             6 => None,
             1 => anyhow::bail!(
                 "PlayItem {} has a non-seamless connection (condition 1); refusing to flatten it into a continuous elementary track",
