@@ -42,7 +42,7 @@ pub struct ClpiAtcSequence {
 pub struct ClpiInfo {
     pub version: String, pub program_info_offset: u32, pub sequence_info_offset: u32,
     pub cpi_offset: u32, pub programs: Vec<ClpiProgram>,
-    pub atc_sequences: Vec<ClpiAtcSequence>, pub cpi: Option<CpiInfo>,
+    pub atc_sequences: Vec<ClpiAtcSequence>, pub cpi: Option<CpiInfo>, pub cpi_error: Option<String>,
 }
 fn parse_language(bytes: &[u8]) -> Option<String> {
     if bytes.len() >= 3 && bytes[..3].iter().all(|b| b.is_ascii_alphabetic()) {
@@ -116,8 +116,11 @@ pub fn parse_clpi(data: &[u8]) -> Result<ClpiInfo> {
             atc_sequences.push(ClpiAtcSequence { spn_atc_start, offset_stc_id, stc_sequences: stcs });
         }
     }
-    let cpi = parse_cpi(data, cpi_offset).context("parsing CLPI CPI/EP_map")?;
-    Ok(ClpiInfo { version, program_info_offset, sequence_info_offset, cpi_offset, programs, atc_sequences, cpi })
+    let (cpi, cpi_error) = match parse_cpi(data, cpi_offset) {
+        Ok(cpi) => (cpi, None),
+        Err(error) => (None, Some(format!("parsing CLPI CPI/EP_map: {error:#}"))),
+    };
+    Ok(ClpiInfo { version, program_info_offset, sequence_info_offset, cpi_offset, programs, atc_sequences, cpi, cpi_error })
 }
 pub fn truehd_pids(info: &ClpiInfo) -> Vec<&ClpiStream> {
     info.programs.iter().flat_map(|p| p.streams.iter()).filter(|s| s.coding_type == 0x83).collect()
