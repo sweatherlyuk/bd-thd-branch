@@ -8,6 +8,7 @@ use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::branch::{select_connection_frames, AudioFrameTiming, ConnectionSelection};
+use crate::audio_split::{Ac3Candidate, TrueHdRange};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlaylistAudioFrame {
@@ -54,6 +55,56 @@ pub struct PlaylistFrameSelectionPlan {
     pub connections: Vec<ConnectionPlanEntry>,
     pub total_excess_before_90khz_subticks: i64,
     pub total_excess_after_90khz_subticks: i64,
+}
+
+/// Build a playlist timeline from split TrueHD AU metadata. Every frame must have
+/// an anchored/propagated PTS and a decoded duration; missing timing fails closed.
+pub fn truehd_timeline_from_frames(
+    clip_id: impl Into<String>,
+    in_time_45khz: u64,
+    out_time_45khz: u64,
+    frames: &[TrueHdRange],
+) -> Result<PlayItemAudioTimeline> {
+    let frames = frames.iter().map(|frame| {
+        Ok(PlaylistAudioFrame {
+            source_offset: frame.offset as u64,
+            pts_90khz_subticks: frame.pts_90khz_subticks
+                .context("TrueHD AU has no exact/propagated PTS")?,
+            duration_90khz_subticks: frame.duration_90khz_subticks
+                .context("TrueHD AU has no decoded duration")?,
+        })
+    }).collect::<Result<Vec<_>>>()?;
+    Ok(PlayItemAudioTimeline {
+        clip_id: clip_id.into(),
+        in_time_45khz,
+        out_time_45khz,
+        frames,
+    })
+}
+
+/// Build a playlist timeline from split AC-3 core-frame metadata. Every frame must
+/// have an anchored/propagated PTS and a header-derived duration.
+pub fn ac3_timeline_from_frames(
+    clip_id: impl Into<String>,
+    in_time_45khz: u64,
+    out_time_45khz: u64,
+    frames: &[Ac3Candidate],
+) -> Result<PlayItemAudioTimeline> {
+    let frames = frames.iter().map(|frame| {
+        Ok(PlaylistAudioFrame {
+            source_offset: frame.offset as u64,
+            pts_90khz_subticks: frame.pts_90khz_subticks
+                .context("AC-3 frame has no exact/propagated PTS")?,
+            duration_90khz_subticks: frame.duration_90khz_subticks
+                .context("AC-3 frame has no header-derived duration")?,
+        })
+    }).collect::<Result<Vec<_>>>()?;
+    Ok(PlayItemAudioTimeline {
+        clip_id: clip_id.into(),
+        in_time_45khz,
+        out_time_45khz,
+        frames,
+    })
 }
 
 /// Apply the accumulated-excess connection rules to one codec across a playlist.
