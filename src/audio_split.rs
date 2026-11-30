@@ -96,19 +96,44 @@ fn validate_ac3_crc(frame: &[u8], frame_size: usize) -> (bool, bool) {
 }
 
 /// Find AC-3 candidates without treating a syncword alone as a frame. Complete candidates include both CRC results.
-/// Candidates overlapping known TrueHD AU ranges are ignored. Because AC-3 CRC
-/// Blu-ray PES provenance and playlist alignment are not performed here, so candidates
-/// are still not safe-to-export corrected core frames.
+/// Candidates overlapping known TrueHD AU ranges are ignored. The ranges are
+/// sorted once, then traversed with a moving cursor so each byte is checked
+/// against at most one relevant range rather than rescanning every AU.
 pub fn find_ac3_candidates(data: &[u8], truehd_ranges: &[(usize, usize)]) -> Vec<Ac3Candidate> {
     let mut found = Vec::new();
+
+    // The extractor normally emits ranges in stream order, but this function is
+    // public and accepts caller-provided ranges too. Normalize once for a
+    // predictable linear scan, and ignore empty/reversed ranges.
+    let mut ranges: Vec<(usize, usize)> = truehd_ranges
+        .iter()
+        .copied()
+        .filter(|(start, end)| start < end)
+        .collect();
+    ranges.sort_unstable_by_key(|(start, end)| (*start, *end));
+
+    let mut range_index = 0usize;
     let mut pos = 0usize;
     while pos + 7 <= data.len() {
-        let overlaps_truehd = truehd_ranges.iter().any(|(start, end)| pos < *end && pos + 2 > *start);
-        if !overlaps_truehd {
+        // Retire ranges that have ended before the current scan position.
+        while range_index < ranges.len() && ranges[range_index].1 <= pos {
+            range_index += 1;
+        }
+
+        let current_range = ranges.get(range_index).copied();
+        let syncword_overlaps_truehd = current_range
+            .map(|(start, end)| pos < end && pos + 2 > start)
+            .unwrap_or(false);
+
+        // AC-3 syncwords are only two bytes. Avoid parsing a header at every
+        // byte offset; only inspect positions carrying the actual syncword.
+        if !syncword_overlaps_truehd && data[pos] == 0x0b && data[pos + 1] == 0x77 {
             if let Ok(header) = parse_ac3_header(&data[pos..]) {
                 let end = pos.saturating_add(header.frame_size_bytes);
-                let overlaps = truehd_ranges.iter().any(|(start, stop)| pos < *stop && end > *start);
-                if !overlaps {
+                let frame_overlaps_truehd = current_range
+                    .map(|(start, stop)| pos < stop && end > start)
+                    .unwrap_or(false);
+                if !frame_overlaps_truehd {
                     let complete = end <= data.len();
                     let (crc1_valid, crc2_valid) = if complete {
                         validate_ac3_crc(&data[pos..end], header.frame_size_bytes)
@@ -130,10 +155,8 @@ pub fn find_ac3_candidates(data: &[u8], truehd_ranges: &[(usize, usize)]) -> Vec
                     found.push(candidate);
                     if crc_valid {
                         pos = end.max(pos + 1);
-                    } else {
-                        pos += 1;
+                        continue;
                     }
-                    continue;
                 }
             }
         }
@@ -350,5 +373,26 @@ mod tests {
         assert_eq!(candidates[0].offset, 16);
         assert!(candidates[0].complete);
         assert!(!candidates[0].crc_valid());
+    }
+
+    #[test]
+    fn ignores_candidate_whose_frame_overlaps_a_later_truehd_range() {
+        let h = header(0, 0, 8);
+        let mut bytes = vec![0u8; 256];
+        bytes[16..24].copy_from_slice(&h);
+        // The candidate starts before the AU, but its 128-byte frame would
+        // overlap this AU. The range cursor must catch this too.
+        let candidates = find_ac3_candidates(&bytes, &[(64, 96)]);
+        assert!(candidates.is_empty());
+    }
+
+    #[test]
+    fn handles_unsorted_truehd_ranges() {
+        let h = header(0, 0, 8);
+        let mut bytes = vec![0u8; 320];
+        bytes[16..24].copy_from_slice(&h);
+        bytes[200..208].copy_from_slice(&h);
+        let candidates = find_ac3_candidates(&bytes, &[(240, 280), (0, 128)]);
+        assert_eq!(candidates.iter().map(|candidate| candidate.offset).collect::<Vec<_>>(), vec![200]);
     }
 }
