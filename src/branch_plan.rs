@@ -206,6 +206,28 @@ mod tests {
     }
 
     #[test]
+    fn builds_timeline_only_when_frame_pts_and_duration_are_known() {
+        let frame = TrueHdRange {
+            offset: 12,
+            length: 84,
+            major_sync: true,
+            containing_pes_pts_90khz: Some(90_000),
+            containing_pes_unwrapped_pts_90khz: Some(90_000),
+            decoded_samples: Some(40),
+            sample_rate_hz: Some(48_000),
+            presentation_sample_start: Some(0),
+            pts_90khz_subticks: Some(90_000 * PTS_SUBTICKS_PER_TICK),
+            duration_90khz_subticks: Some(75 * PTS_SUBTICKS_PER_TICK),
+        };
+        let timeline = truehd_timeline_from_frames("00001", 100, 200, &[frame]).unwrap();
+        assert_eq!(timeline.frames.len(), 1);
+        assert_eq!(timeline.frames[0].source_offset, 12);
+        let mut unanchored = frame;
+        unanchored.pts_90khz_subticks = None;
+        assert!(truehd_timeline_from_frames("00001", 100, 200, &[unanchored]).is_err());
+    }
+
+    #[test]
     fn plans_two_item_connection_and_preserves_order() {
         let a = timeline("00001", 900, 1_000, 1_000, 1_990);
         let b = timeline("00002", 1_000, 2_000, 1_992, 3_990);
