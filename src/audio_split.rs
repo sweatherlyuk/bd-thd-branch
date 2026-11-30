@@ -1,0 +1,141 @@
+//! Conservative AC-3 syncframe header parsing for mixed TrueHD/core diagnostics.
+//!
+//! This module deliberately does not claim playlist reconstruction or corrected
+//! stream output. AC-3 frame-size parsing is one prerequisite for that work.
+
+use anyhow::{ensure, Result};
+use serde::{Deserialize, Serialize};
+
+const BITRATES_KBPS: [u32; 19] = [
+    32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640,
+];
+const WORDS_44100: [usize; 19] = [
+    69, 87, 104, 121, 139, 174, 208, 243, 278, 348, 417, 487, 557, 696, 835, 975, 1114, 1253, 1393,
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ac3FrameHeader {
+    pub sample_rate_hz: u32,
+    pub bitrate_kbps: u32,
+    pub frame_size_bytes: usize,
+    pub samples_per_frame: u16,
+    pub bsid: u8,
+}
+
+/// Parse the fixed AC-3 sync/header fields and derive the exact syncframe size.
+/// E-AC-3 (bsid >= 11), reserved sample-rate codes and reserved frame-size codes
+/// are rejected. This does not by itself validate AC-3 CRCs or full BSI syntax.
+pub fn parse_ac3_header(data: &[u8]) -> Result<Ac3FrameHeader> {
+    ensure!(data.len() >= 7, "AC-3 header requires at least 7 bytes");
+    ensure!(data[0] == 0x0b && data[1] == 0x77, "AC-3 syncword not found");
+    let fscod = data[4] >> 6;
+    let frmsizecod = data[4] & 0x3f;
+    ensure!(fscod != 3, "reserved AC-3 fscod");
+    ensure!(frmsizecod <= 37, "reserved AC-3 frmsizecod {frmsizecod}");
+    let bsid = data[5] >> 3;
+    ensure!(bsid <= 10, "bsid {bsid} identifies E-AC-3 or an unsupported syntax");
+    let rate_index = (frmsizecod / 2) as usize;
+    let bitrate = BITRATES_KBPS[rate_index];
+    let frame_size = match fscod {
+        0 => (bitrate * 4) as usize,
+        1 => 2 * (WORDS_44100[rate_index] + (frmsizecod as usize & 1)),
+        2 => (bitrate * 6) as usize,
+        _ => unreachable!(),
+    };
+    Ok(Ac3FrameHeader {
+        sample_rate_hz: [48_000, 44_100, 32_000][fscod as usize],
+        bitrate_kbps: bitrate,
+        frame_size_bytes: frame_size,
+        samples_per_frame: 1536,
+        bsid,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ac3Candidate {
+    pub offset: usize,
+    pub header: Ac3FrameHeader,
+    pub complete: bool,
+}
+
+/// Find header-valid AC-3 candidates without treating a syncword alone as a frame.
+/// Candidates overlapping known TrueHD AU ranges are ignored. Because AC-3 CRC
+/// validation and Blu-ray PES provenance are not performed here, callers must treat
+/// these as diagnostics, not yet as safe-to-export core frames.
+pub fn find_ac3_candidates(data: &[u8], truehd_ranges: &[(usize, usize)]) -> Vec<Ac3Candidate> {
+    let mut found = Vec::new();
+    let mut pos = 0usize;
+    while pos + 7 <= data.len() {
+        let overlaps_truehd = truehd_ranges.iter().any(|(start, end)| pos < *end && pos + 2 > *start);
+        if !overlaps_truehd {
+            if let Ok(header) = parse_ac3_header(&data[pos..]) {
+                let end = pos.saturating_add(header.frame_size_bytes);
+                let overlaps = truehd_ranges.iter().any(|(start, stop)| pos < *stop && end > *start);
+                if !overlaps {
+                    found.push(Ac3Candidate { offset: pos, header, complete: end <= data.len() });
+                    pos = end.max(pos + 1);
+                    continue;
+                }
+            }
+        }
+        pos += 1;
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn header(fscod: u8, code: u8, bsid: u8) -> [u8; 8] {
+        [0x0b, 0x77, 0, 0, (fscod << 6) | code, bsid << 3, 0, 0]
+    }
+
+    #[test]
+    fn parses_48khz_frame_size() {
+        let h = parse_ac3_header(&header(0, 0, 8)).unwrap();
+        assert_eq!(h.sample_rate_hz, 48_000);
+        assert_eq!(h.frame_size_bytes, 128);
+        assert_eq!(h.samples_per_frame, 1536);
+    }
+
+    #[test]
+    fn parses_alternating_44100_frame_sizes() {
+        assert_eq!(parse_ac3_header(&header(1, 8, 8)).unwrap().frame_size_bytes, 278);
+        assert_eq!(parse_ac3_header(&header(1, 9, 8)).unwrap().frame_size_bytes, 280);
+    }
+
+    #[test]
+    fn parses_32khz_frame_size() {
+        let h = parse_ac3_header(&header(2, 0, 8)).unwrap();
+        assert_eq!(h.sample_rate_hz, 32_000);
+        assert_eq!(h.frame_size_bytes, 192);
+    }
+
+    #[test]
+    fn rejects_reserved_and_eac3_headers() {
+        assert!(parse_ac3_header(&header(3, 0, 8)).is_err());
+        assert!(parse_ac3_header(&header(0, 38, 8)).is_err());
+        assert!(parse_ac3_header(&header(0, 0, 11)).is_err());
+    }
+
+    #[test]
+    fn ignores_candidates_inside_truehd_ranges() {
+        let h = header(0, 0, 8);
+        let mut bytes = vec![0u8; 256];
+        bytes[32..40].copy_from_slice(&h);
+        let candidates = find_ac3_candidates(&bytes, &[(0, 128)]);
+        assert!(candidates.is_empty());
+    }
+
+    #[test]
+    fn finds_only_complete_header_sized_candidate() {
+        let h = header(0, 0, 8);
+        let mut bytes = vec![0u8; 160];
+        bytes[16..24].copy_from_slice(&h);
+        let candidates = find_ac3_candidates(&bytes, &[]);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].offset, 16);
+        assert!(candidates[0].complete);
+    }
+}
