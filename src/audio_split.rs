@@ -58,6 +58,8 @@ pub struct Ac3Candidate {
     pub complete: bool,
     pub crc1_valid: Option<bool>,
     pub crc2_valid: Option<bool>,
+    pub containing_pes_pts_90khz: Option<u64>,
+    pub containing_pes_unwrapped_pts_90khz: Option<i64>,
 }
 
 impl Ac3Candidate {
@@ -111,14 +113,22 @@ pub fn find_ac3_candidates(data: &[u8], truehd_ranges: &[(usize, usize)]) -> Vec
                     } else {
                         (false, false)
                     };
-                    found.push(Ac3Candidate {
+                    let candidate = Ac3Candidate {
                         offset: pos,
                         header,
                         complete,
                         crc1_valid: complete.then_some(crc1_valid),
                         crc2_valid: complete.then_some(crc2_valid),
-                    });
-                    pos = end.max(pos + 1);
+                        containing_pes_pts_90khz: None,
+                        containing_pes_unwrapped_pts_90khz: None,
+                    };
+                    let crc_valid = candidate.crc_valid();
+                    found.push(candidate);
+                    if crc_valid {
+                        pos = end.max(pos + 1);
+                    } else {
+                        pos += 1;
+                    }
                     continue;
                 }
             }
