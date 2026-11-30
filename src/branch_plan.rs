@@ -4,7 +4,7 @@
 //! to the selected PlayItem time ranges. This planner applies the per-connection
 //! selection rules and carries accumulated excess across the entire playlist.
 
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::branch::{select_connection_frames, AudioFrameTiming, ConnectionSelection};
