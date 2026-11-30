@@ -32,6 +32,8 @@ impl PlaylistAudioFrame {
 pub struct PlayItemAudioTimeline {
     pub clip_id: String,
     #[serde(default)]
+    pub play_item_index: Option<usize>,
+    #[serde(default)]
     pub source_path: Option<PathBuf>,
     pub in_time_45khz: u64,
     pub out_time_45khz: u64,
@@ -99,6 +101,7 @@ pub fn truehd_timeline_from_frames(
     validate_contiguous_timeline(&frames)?;
     Ok(PlayItemAudioTimeline {
         clip_id: clip_id.into(),
+        play_item_index: None,
         source_path: None,
         in_time_45khz,
         out_time_45khz,
@@ -167,6 +170,7 @@ pub fn trim_playitem_timeline(timeline: &PlayItemAudioTimeline) -> Result<PlayIt
     ensure!(frames.len() >= 2, "PlayItem boundary window contains fewer than two frames");
     Ok(PlayItemAudioTimeline {
         clip_id: timeline.clip_id.clone(),
+        play_item_index: timeline.play_item_index,
         source_path: timeline.source_path.clone(),
         in_time_45khz: timeline.in_time_45khz,
         out_time_45khz: timeline.out_time_45khz,
@@ -263,6 +267,7 @@ mod tests {
         let d = 75 * PTS_SUBTICKS_PER_TICK;
         PlayItemAudioTimeline {
             clip_id: clip.to_string(),
+            play_item_index: None,
             source_path: None,
             in_time_45khz: in_time,
             out_time_45khz: out_time,
