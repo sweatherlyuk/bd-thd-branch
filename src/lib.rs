@@ -509,7 +509,23 @@ mod tests {
     fn upstream_truehd_fixture_can_be_extracted_and_decoded() {
         let report = inspect_truehd(truehd::process::EXAMPLE_DATA, "upstream-fixture", 0).unwrap();
         assert!(!report.access_units.is_empty());
-        assert!(!report.access_units.is_empty());
+        assert_eq!(report.parse_errors, 0);
+    }
+
+    #[test]
+    fn incremental_validator_matches_whole_buffer_inspection_for_small_chunks() {
+        let bytes = truehd::process::EXAMPLE_DATA;
+        let expected = inspect_truehd(bytes, "upstream-fixture", 0).unwrap();
+        let mut validator = TrueHdStreamValidator::new(0).unwrap();
+        for chunk in bytes.chunks(7) {
+            validator.push_bytes(chunk).unwrap();
+        }
+        let actual = validator.finish();
+        assert_eq!(actual.access_units, expected.access_units.len() as u64);
+        assert_eq!(actual.parse_errors, expected.parse_errors);
+        assert_eq!(actual.decode_errors, expected.decode_errors);
+        assert_eq!(actual.total_decoded_samples, expected.total_decoded_samples);
+        assert_eq!(actual.sample_rate, expected.sample_rate);
     }
 
     #[test]
