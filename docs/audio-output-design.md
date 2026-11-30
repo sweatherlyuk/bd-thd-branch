@@ -2,12 +2,15 @@
 
 The application does not need to create an MKV. The user will mux elementary audio tracks with MKVToolNix `mkvmerge`.
 
-For a selected MPLS playlist, the final processing command must produce one of:
+For a selected MPLS playlist, `process` requires an explicit `--audio-layout` value:
 
-1. **Combined output:** one corrected TrueHD elementary stream retaining the associated interleaved AC-3 compatibility core, but only if both substreams can be reconstructed with independently verified packet boundaries and timing.
-2. **Split output:** one corrected TrueHD elementary stream and one separately corrected AC-3 elementary stream. This is the required fallback whenever combined interleaving cannot be retained safely.
+1. **`separate`:** playlist-level TrueHD (`.thd`) and AC-3 (`.ac3`) elementary streams.
+2. **`interleaved`:** one playlist-level elementary stream containing selected TrueHD access units and AC-3 core frames merged by reconstructed presentation timestamp.
+3. **`both`:** write both the separate tracks and the interleaved elementary stream.
 
-The command must never silently discard the AC-3 core. The JSON report must state which mode was produced, identify each output file, report its packet/AU counts and timing basis, and record warnings. A missing or ambiguous AC-3 core must be explicit.
+Interleaved output is currently a candidate stream: ordering is derived from reconstructed frame timestamps, and it has not yet been validated against a real-disc reference stream. Raw elementary streams do not embed PES timestamps; the report records the initial sync offset, but this first implementation does not recreate timestamped PES packets. The command must never silently discard the AC-3 core. Interleaved and both modes fail if the playlist does not contain an AC-3 core consistently across all PlayItems. The JSON report identifies the selected layout, output files, frame counts, timing basis and warnings.
+
+Per-PlayItem intermediate files (`.es`, per-clip `.thd`/`.ac3`, and PES/PlayItem/split JSON sidecars) are retained only when `process --debug` is supplied. Otherwise they are created in a temporary working directory and removed after assembly.
 
 ## Elementary-stream model
 
@@ -42,4 +45,4 @@ No guessed constant-rate timestamps may be emitted when source timing is ambiguo
 - Decode the exported TrueHD and AC-3 independently and compare both against a trusted reference decode of the intended playlist presentation. Compare sample counts, alignment, and PCM content, not just parser checks.
 - Verify the resulting streams and timestamp sidecars with MKVToolNix and at least two independent playback/decoding paths.
 
-The `process` command now runs the extraction, split, timing, branch-planning and assembly stages and writes separate playlist-level `.thd` and `.ac3` candidate tracks. It does not repair TrueHD restart headers or certify reference correctness. Keep the outputs labelled as candidates until real-disc fixtures, trusted PCM comparison and independent player tests pass. Never describe diagnostic per-clip payloads as corrected playlist tracks.
+The `process` command runs the extraction, split, timing, branch-planning and assembly stages. Its required `--audio-layout` argument selects `separate`, `interleaved`, or `both`. It does not repair TrueHD restart headers or certify reference correctness. Keep all outputs labelled as candidates until real-disc fixtures, trusted PCM comparison and independent player tests pass. Never describe diagnostic per-clip payloads as corrected playlist tracks.
