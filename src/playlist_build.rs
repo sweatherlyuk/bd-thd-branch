@@ -61,6 +61,11 @@ fn sync_ms(report: &AssembledTrackReport) -> f64 {
         / (90.0 * PTS_SUBTICKS_PER_TICK as f64)
 }
 
+fn interleaved_sync_ms(report: &InterleavedTrackReport) -> f64 {
+    report.initial_offset_90khz_subticks as f64
+        / (90.0 * PTS_SUBTICKS_PER_TICK as f64)
+}
+
 fn validate_ac3(bytes: &[u8]) -> Result<usize> {
     let frames = find_ac3_candidates(bytes, &[]);
     let mut cursor = 0usize;
@@ -260,7 +265,7 @@ pub fn build_playlist_candidates(
 
     let truehd_sync = sync_ms(&truehd_assembled.report);
     let ac3_sync = ac3_assembled.as_ref().map(|track| sync_ms(&track.report));
-    let interleaved_sync = interleaved_assembled.as_ref().map(|track| sync_ms(&track.report));
+    let interleaved_sync = interleaved_assembled.as_ref().map(|track| interleaved_sync_ms(&track.report));
 
     let truehd_output = if write_separate {
         fs::write(&truehd_output_path, &truehd_assembled.bytes)
