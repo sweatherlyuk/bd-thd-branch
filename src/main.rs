@@ -432,6 +432,8 @@ fn run() -> Result<()> {
                 println!("Wrote candidate AC-3 track: {path}");
             }
             println!("Build report: {}", report_path.display());
+            println!("TrueHD parser errors: {}; decoder/lossless-check warnings: {}",
+                report.truehd_parse_errors, report.truehd_decode_errors);
             println!("mkvmerge command: {}", report.mkvmerge_command);
         }
     }
