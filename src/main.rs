@@ -53,6 +53,43 @@ enum Command {
 }
 
 
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    fn process_args() -> Vec<&'static str> {
+        vec![
+            "bd-thd-branch",
+            "process",
+            "/disc",
+            "00800",
+            "--output-dir",
+            "output",
+        ]
+    }
+
+    #[test]
+    fn process_requires_audio_layout() {
+        let error = Cli::try_parse_from(process_args()).unwrap_err();
+        assert!(error.to_string().contains("--audio-layout"));
+    }
+
+    #[test]
+    fn process_accepts_each_audio_layout() {
+        for layout in ["separate", "interleaved", "both"] {
+            let mut args = process_args();
+            args.extend(["--audio-layout", layout]);
+            let cli = Cli::try_parse_from(args).unwrap();
+            match cli.command {
+                Command::Process { audio_layout, .. } => assert_eq!(audio_layout, layout),
+                _ => panic!("expected process command"),
+            }
+        }
+    }
+}
+
+
 /// Resolve a playlist identifier, filename, or explicit path.
 fn resolve_playlist_argument(disc_root: &std::path::Path, playlist: &std::path::Path) -> PathBuf {
     let raw = playlist.to_string_lossy();
