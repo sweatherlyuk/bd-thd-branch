@@ -59,16 +59,28 @@ fn assign_frame_pts(
     let mut result = Vec::with_capacity(offsets.len());
     let mut next_pts: Option<i128> = None;
     for (&offset, &duration) in offsets.iter().zip(durations) {
-        if let Some(anchor) = segments.iter().find(|segment|
-            (segment.elementary_start == offset as u64
-                || (segment.elementary_start == 0
-                    && initial_prefix_bytes > 0
-                    && initial_prefix_bytes as u64 == offset as u64))
-                && segment.unwrapped_pts_90khz.is_some()
-        ) {
-            next_pts = anchor.unwrapped_pts_90khz.map(|pts|
+        // PES segments are ordered by elementary-stream position. Use a
+        // binary search for exact PES-boundary anchors instead of rescanning
+        // every PES segment for every frame.
+        let prefix_anchor = (initial_prefix_bytes > 0
+            && initial_prefix_bytes as u64 == offset as u64)
+            .then(|| segments.first())
+            .flatten()
+            .filter(|segment| {
+                segment.elementary_start == 0 && segment.unwrapped_pts_90khz.is_some()
+            });
+        let exact_index =
+            segments.partition_point(|segment| segment.elementary_start < offset as u64);
+        let exact_anchor = segments
+            .get(exact_index)
+            .filter(|segment| {
+                segment.elementary_start == offset as u64
+                    && segment.unwrapped_pts_90khz.is_some()
+            });
+        if let Some(anchor) = prefix_anchor.or(exact_anchor) {
+            next_pts = anchor.unwrapped_pts_90khz.map(|pts| {
                 i128::from(pts) * i128::from(crate::PTS_SUBTICKS_PER_TICK)
-            );
+            });
         }
         let current = next_pts;
         result.push(match current {
