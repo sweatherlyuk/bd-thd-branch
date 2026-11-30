@@ -14,6 +14,8 @@ pub mod clpi;
 pub mod clpi_cpi;
 pub mod mpls_stn;
 pub mod audio_split;
+pub mod timing;
+pub use timing::{unwrap_pts_33, PTS_MODULUS};
 pub use audio_split::{find_ac3_candidates, inspect_mixed_payload, inspect_mixed_payload_with_pts, parse_ac3_header, Ac3Candidate, Ac3FrameHeader, MixedAudioInspection, TrueHdRange};
 pub use clpi::{discover_truehd_pids, parse_clpi, truehd_pids, ClpiInfo, ClpiProgram, ClpiStream, ClpiAtcSequence, ClpiStcSequence};
 pub use clpi_cpi::{parse_cpi, AccessPoint, CpiInfo, EpCoarseEntry, EpFineEntry, EpMap};
@@ -248,6 +250,9 @@ pub struct DemuxReport {
     pub continuity_errors: u64,
     pub transport_errors: u64,
     pub pts_90khz: Vec<u64>,
+    /// PTS values unwrapped across the 33-bit MPEG clock rollover.
+    #[serde(default)]
+    pub unwrapped_pts_90khz: Vec<i64>,
     /// Per-PES elementary payload ranges, retaining PTS association for AU mapping.
     #[serde(default)]
     pub pes_segments: Vec<PesSegment>,
@@ -270,7 +275,7 @@ pub fn demux_pid(data: &[u8], pid: u16, pes_payload_prefix: usize) -> Result<(Ve
     let mut current_pts = None;
     let mut report = DemuxReport {
         pid, packet_size, pes_packets: 0, elementary_bytes: 0,
-        continuity_errors: 0, transport_errors: 0, pts_90khz: Vec::new(), pes_segments: Vec::new(),
+        continuity_errors: 0, transport_errors: 0, pts_90khz: Vec::new(), unwrapped_pts_90khz: Vec::new(), pes_segments: Vec::new(),
     };
     let mut last_cc: Option<u8> = None;
 
@@ -346,6 +351,7 @@ pub fn demux_pid(data: &[u8], pid: u16, pes_payload_prefix: usize) -> Result<(Ve
     }
     flush(&mut current_pes, &mut elementary, &mut report, pes_payload_prefix, &mut current_pts)?;
     ensure!(report.pes_packets > 0, "no PES packets found for PID 0x{:04x}", pid);
+    report.unwrapped_pts_90khz = crate::timing::unwrap_pts_33(&report.pts_90khz)?;
     Ok((elementary, report))
 }
 
