@@ -132,7 +132,8 @@ fn run() -> Result<()> {
                 let (es, report) = demux_pid(&bytes, pid, pes_prefix)
                     .with_context(|| format!("extracting PID 0x{pid:04x} from PlayItem {} clip {}",
                         item.index, item.clip_id))?;
-                let mixed = inspect_mixed_payload_with_pts(&es, &report.pes_segments);\n                let output = output_dir.join(format!("{:03}-clip-{}-pid-{:04x}.es",
+                let mixed = inspect_mixed_payload_with_pts(&es, &report.pes_segments);
+                let output = output_dir.join(format!("{:03}-clip-{}-pid-{:04x}.es",
                     item.index, item.clip_id, pid));
                 fs::write(&output, &es)
                     .with_context(|| format!("writing {}", output.display()))?;
@@ -144,7 +145,8 @@ fn run() -> Result<()> {
                     "output": output, "demux": report,
                     "playlist_in_45khz": item.in_time_45khz,
                     "playlist_out_45khz": item.out_time_45khz,
-                    "note": "full clip PES payload; not trimmed to PlayItem timestamps"
+                    "mixed_audio_inspection": mixed,
+                    "note": "full clip combined elementary payload; not trimmed to PlayItem timestamps; .es does not claim pure TrueHD"
                 }));
             }
             if let Some(path) = json { write_json(&extracted, &path)?; }
