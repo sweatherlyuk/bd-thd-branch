@@ -5,7 +5,7 @@
 
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{fs, path::{Path, PathBuf}};
+use std::{fs, path::Path};
 
 use crate::{
     ac3_timeline_from_frames, assemble_interleaved_track, assemble_selected_track, demux_pid, find_ac3_candidates,
