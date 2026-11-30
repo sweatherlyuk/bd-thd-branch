@@ -89,6 +89,8 @@ pub struct TrueHdRange {
     pub offset: usize,
     pub length: usize,
     pub major_sync: bool,
+    /// PTS of the PES payload containing the AU's first byte; not an AU-level PTS.
+    pub containing_pes_pts_90khz: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,6 +108,11 @@ pub struct MixedAudioInspection {
 /// candidate parser does not validate both AC-3 CRC regions, and the extractor's
 /// AU sequence alone does not establish playlist splice selection or PTS timing.
 pub fn inspect_mixed_payload(data: &[u8]) -> MixedAudioInspection {
+    inspect_mixed_payload_with_pts(data, &[])
+}
+
+/// As above, additionally associates each AU start with the PTS of its containing PES.
+pub fn inspect_mixed_payload_with_pts(data: &[u8], pes_segments: &[crate::PesSegment]) -> MixedAudioInspection {
     use truehd::process::extract::Extractor;
 
     let mut extractor = Extractor::default();
@@ -118,6 +125,7 @@ pub fn inspect_mixed_payload(data: &[u8]) -> MixedAudioInspection {
                 offset: frame.offset as usize,
                 length: frame.data.len(),
                 major_sync: frame.is_major_sync(),
+                containing_pes_pts_90khz: pes_segments.iter().find(|segment|\n                    segment.elementary_start <= frame.offset && frame.offset < segment.elementary_end\n                ).and_then(|segment| segment.pts_90khz),
             }),
             Err(_) => extractor_errors += 1,
         }
