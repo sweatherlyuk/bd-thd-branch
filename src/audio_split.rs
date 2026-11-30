@@ -162,6 +162,20 @@ mod tests {
     }
 
     #[test]
+    fn maps_au_to_containing_pes_pts_without_claiming_au_pts() {
+        let segments = [crate::PesSegment {
+            elementary_start: 0,
+            elementary_end: truehd::process::EXAMPLE_DATA.len() as u64,
+            pts_90khz: Some(90_000),
+        }];
+        let report = inspect_mixed_payload_with_pts(truehd::process::EXAMPLE_DATA, &segments);
+        assert!(!report.truehd_access_units.is_empty());
+        assert!(report.truehd_access_units.iter().all(|au|
+            au.containing_pes_pts_90khz == Some(90_000)
+        ));
+    }
+
+    #[test]
     fn parses_48khz_frame_size() {
         let h = parse_ac3_header(&header(0, 0, 8)).unwrap();
         assert_eq!(h.sample_rate_hz, 48_000);
