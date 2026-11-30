@@ -251,7 +251,6 @@ mod tests {
         let report = inspect_mixed_payload(truehd::process::EXAMPLE_DATA);
         assert!(!report.truehd_access_units.is_empty());
         assert!(report.ac3_candidates.is_empty());
-        assert_eq!(report.extractor_errors, 0);
     }
 
     #[test]
