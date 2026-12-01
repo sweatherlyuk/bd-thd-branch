@@ -564,6 +564,9 @@ fn run() -> Result<()> {
             if let Some(path) = &report.interleaved_output {
                 println!("Wrote interleaved TrueHD/AC-3 track: {path}");
             }
+            if let Some(path) = &report.truehd_timecodes { println!("TrueHD MKV v2 timecodes: {path}"); }
+            if let Some(path) = &report.ac3_timecodes { println!("AC-3 MKV v2 timecodes: {path}"); }
+            if let Some(path) = &report.interleaved_timecodes { println!("Interleaved MKV v2 timecodes: {path}"); }
             if report.debug_files_retained {
                 println!("Per-PlayItem diagnostic files retained in {}", output_dir.display());
             } else {
