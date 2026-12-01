@@ -188,7 +188,7 @@ impl LosslessAuditState {
         for block in &au.substream_segment[presentation].block {
             if let Some(header) = &block.restart_header {
                 let calculated = crate::truehd_repair::fold_lossless_accumulator(self.accumulator);
-                let branch_restart = au.has_valid_branch || au.has_invalid_branch;
+                let branch_restart = au.has_valid_branch;
                 reports.push(LosslessCheckReport {
                     access_unit_index,
                     presentation,
