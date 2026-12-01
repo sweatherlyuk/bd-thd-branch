@@ -7,7 +7,7 @@
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::Path};
-use truehd::{process::{decode::Decoder, extract::Extractor, parse::Parser}, utils::errors::ExtractError};
+use truehd::{process::{decode::{Decoder, DecodedAccessUnit}, extract::Extractor, parse::Parser}, structs::access_unit::AccessUnit, utils::errors::ExtractError};
 
 pub mod disc_scan;
 pub mod clpi;
@@ -160,6 +160,80 @@ pub struct BranchReport {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LosslessCheckReport {
+    pub access_unit_index: u64,
+    pub presentation: usize,
+    pub expected: u8,
+    pub calculated: u8,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct LosslessAuditState {
+    accumulator: u32,
+    channel_assignment: [u8; 16],
+    max_matrix_channel: Option<u8>,
+}
+
+impl LosslessAuditState {
+    fn consume_access_unit(
+        &mut self,
+        au: &AccessUnit,
+        decoded: &DecodedAccessUnit,
+        presentation: usize,
+        access_unit_index: u64,
+    ) -> Result<Vec<LosslessCheckReport>> {
+        let mut reports = Vec::new();
+        let mut sample_offset = 0usize;
+        for block in &au.substream_segment[presentation].block {
+            if let Some(header) = &block.restart_header {
+                let calculated = crate::truehd_repair::fold_lossless_accumulator(self.accumulator);
+                let branch_restart = au.has_valid_branch || au.has_invalid_branch;
+                reports.push(LosslessCheckReport {
+                    access_unit_index,
+                    presentation,
+                    expected: header.lossless_check,
+                    calculated,
+                    status: if branch_restart {
+                        "not-compared-after-branch".into()
+                    } else if calculated == header.lossless_check {
+                        "passed".into()
+                    } else {
+                        "mismatch".into()
+                    },
+                });
+                self.accumulator = 0;
+                self.max_matrix_channel = Some(header.max_matrix_chan);
+                for index in 0..=header.max_matrix_chan as usize {
+                    ensure!(header.ch_assign[index] < 16, "TrueHD channel assignment is outside PCM channel array");
+                    self.channel_assignment[index] = header.ch_assign[index] as u8;
+                }
+            }
+
+            let block_samples = block.block_data.len();
+            ensure!(block_samples > 0, "parsed TrueHD block has no decoded sample rows");
+            let end = sample_offset.checked_add(block_samples)
+                .context("TrueHD block sample offset overflow")?;
+            ensure!(end <= decoded.sample_length && end <= decoded.pcm_data.len(),
+                "TrueHD parsed block samples exceed decoded PCM length");
+            if let Some(max_matrix) = self.max_matrix_channel {
+                crate::truehd_repair::accumulate_decoded_pcm(
+                    &mut self.accumulator,
+                    &decoded.pcm_data[sample_offset..end],
+                    &self.channel_assignment,
+                    max_matrix,
+                )?;
+            }
+            sample_offset = end;
+        }
+        ensure!(sample_offset == decoded.sample_length,
+            "TrueHD parsed block sample count ({sample_offset}) does not match decoded PCM sample count ({})",
+            decoded.sample_length);
+        Ok(reports)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StreamReport {
     pub input: String,
     pub access_units: Vec<AuReport>,
@@ -238,6 +312,16 @@ impl TrueHdStreamValidator {
                         self.total_decoded_samples = self.total_decoded_samples
                             .saturating_add(decoded.sample_length as u64);
                         self.sample_rate = Some(decoded.sampling_frequency);
+                        match self.lossless_state.consume_access_unit(
+                            &au, &decoded, self.presentation, self.access_units - 1,
+                        ) {
+                            Ok(checks) => {
+                                self.lossless_check_count += checks.len();
+                                self.lossless_check_mismatch_count += checks.iter()
+                                    .filter(|check| check.status == "mismatch").count();
+                            }
+                            Err(_) => self.decode_errors += 1,
+                        }
                     }
                     Err(_) => self.decode_errors += 1,
                 },
@@ -317,6 +401,13 @@ pub fn inspect_truehd(bytes: &[u8], input_name: &str, presentation: usize) -> Re
                 report.decoded_samples = Some(decoded.sample_length);
                 report.sample_rate = Some(decoded.sampling_frequency);
                 report.channels = Some(decoded.channel_count);
+                match lossless_state.consume_access_unit(&au, &decoded, presentation, frame.index) {
+                    Ok(mut checks) => lossless_checks.append(&mut checks),
+                    Err(e) => {
+                        decode_errors += 1;
+                        report.decode_error = Some(format!("lossless-check audit: {e:#}"));
+                    }
+                }
             }
             Err(e) => {
                 decode_errors += 1;
