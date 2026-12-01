@@ -227,7 +227,8 @@ pub struct PlaylistBuildReport {
     pub ac3_decode_check: Option<CodecDecodeCheck>,
     pub truehd_timeline_continuity: TimelineContinuityCheck,
     pub ac3_timeline_continuity: Option<TimelineContinuityCheck>,
-    /// Not applicable: TrueHD and its AC-3 core are parallel representations, not one sequential timeline.\n    pub interleaved_timeline_continuity: Option<TimelineContinuityCheck>,
+    /// Not applicable: TrueHD and its AC-3 core are parallel representations, not one sequential timeline.
+    pub interleaved_timeline_continuity: Option<TimelineContinuityCheck>,
     pub truehd_mkvmerge_sync_ms: f64,
     pub ac3_mkvmerge_sync_ms: Option<f64>,
     pub mkvmerge_command: String,
