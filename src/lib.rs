@@ -37,7 +37,7 @@ pub use clpi::{discover_truehd_pids, parse_clpi, truehd_pids, ClpiInfo, ClpiProg
 pub use clpi_cpi::{parse_cpi, AccessPoint, CpiInfo, EpCoarseEntry, EpFineEntry, EpMap};
 pub use mpls_stn::PlaylistStream;
 pub use disc_scan::{scan_disc_folder, DiscScanReport, DiscPlayItemReport};
-pub use truehd_repair::{accumulate_lossless_samples, crc8_bits, fold_lossless_accumulator, patch_restart_integrity, verify_restart_integrity, RestartIntegrityReport as TrueHdRestartIntegrityReport, read_bits as read_truehd_bits, substream_parity, write_bits as write_truehd_bits, BitRange as TrueHdBitRange, LosslessSample as TrueHdLosslessSample, RestartIntegrityLayout as TrueHdRestartIntegrityLayout};
+pub use truehd_repair::{accumulate_lossless_samples, crc8_bits, fold_lossless_accumulator, locate_restart_headers, patch_restart_header_lossless, patch_restart_integrity, verify_restart_integrity, RestartHeaderLocation as TrueHdRestartHeaderLocation, RestartIntegrityReport as TrueHdRestartIntegrityReport, read_bits as read_truehd_bits, substream_parity, write_bits as write_truehd_bits, BitRange as TrueHdBitRange, LosslessSample as TrueHdLosslessSample, RestartIntegrityLayout as TrueHdRestartIntegrityLayout};
 
 pub const MPLS_TIMEBASE: u64 = 45_000;
 
