@@ -1030,6 +1030,81 @@ mod lossless_audit_tests {
     }
 
     #[test]
+    fn repairs_a_synthetic_lossless_check_corruption_end_to_end() {
+        let mut source = truehd::process::EXAMPLE_DATA.to_vec();
+        let mut extractor = Extractor::default();
+        extractor.push_bytes(&source);
+        let frame = extractor.next().expect("example stream contains an access unit").unwrap();
+        let mut parser = Parser::default();
+        let au = parser.parse_recovering(&frame).expect("example access unit parses");
+        let mut decoder = Decoder::default();
+        let decoded = decoder.decode_presentations(&au, &[true; 4]).unwrap();
+
+        let locations = crate::truehd_repair::locate_restart_headers(&frame.data).unwrap();
+        let associated = associate_restart_headers(&au, &frame.data, &locations).unwrap();
+        let mut states: [LosslessAuditState; 4] =
+            std::array::from_fn(|_| LosslessAuditState::default());
+        let mut selected = None;
+        for presentation in 0..4 {
+            if let Some(decoded_presentation) = decoded[presentation].as_ref() {
+                let (_, accumulators) = states[presentation]
+                    .consume_access_unit_with_accumulators(
+                        &au, decoded_presentation, presentation, frame.index, false,
+                    ).unwrap();
+                if let Some((block_index, accumulator)) = accumulators.first().copied() {
+                    selected = Some((presentation, block_index, accumulator));
+                    break;
+                }
+            }
+        }
+        let (presentation, block_index, accumulator) =
+            selected.expect("example access unit contains a restart header");
+        let location = associated.iter()
+            .find(|(p, b, _)| *p == presentation && *b == block_index)
+            .map(|(_, _, location)| *location)
+            .expect("restart header is associated with its parsed block");
+
+        let mut corrupted = frame.data.to_vec();
+        if au.substream_directory[presentation].crc_present {
+            let envelopes = derive_substream_repair_envelopes(&au, &frame.data).unwrap();
+            let envelope = envelopes.iter().find(|item| item.presentation == presentation).unwrap();
+            crate::truehd_repair::patch_restart_integrity(
+                &mut corrupted,
+                crate::truehd_repair::RestartIntegrityLayout {
+                    header: location.header,
+                    lossless_check_bit: location.lossless_check_bit,
+                    restart_crc_bit: location.restart_crc_bit,
+                    substream_data: envelope.protected_data,
+                    substream_parity_bit: envelope.parity_bit.unwrap(),
+                    substream_crc_bit: envelope.crc_bit.unwrap(),
+                },
+                accumulator ^ 1,
+            ).unwrap();
+        } else {
+            crate::truehd_repair::patch_restart_header_lossless(
+                &mut corrupted, location, accumulator ^ 1,
+            ).unwrap();
+        }
+
+        let start = frame.offset as usize;
+        let end = start + corrupted.len();
+        source[start..end].copy_from_slice(&corrupted);
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        fs::write(temp.path(), &source).unwrap();
+
+        let repaired = repair_truehd_file(temp.path()).unwrap();
+        assert!(repaired.lossless_check_mismatches >= 1);
+        assert!(repaired.restart_headers_patched >= 1);
+
+        let mut validator = TrueHdStreamValidator::new_all_presentations().unwrap();
+        validator.push_bytes(&fs::read(temp.path()).unwrap()).unwrap();
+        let report = validator.finish();
+        assert_eq!(report.parse_errors, 0);
+        assert_eq!(report.decode_errors, 0);
+        assert_eq!(report.lossless_check_mismatch_count, 0);
+    }
+
+    #[test]
     fn derives_substream_crc_envelope_from_end_pointer() {
         let mut data = [0u8; 6];
         let protected = crate::truehd_repair::BitRange { start: 0, len: 32 };
