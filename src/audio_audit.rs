@@ -137,6 +137,13 @@ pub fn build_audio_audit(
         let track = if layout == "interleaved" { "playlist.interleaved.thd" } else { "playlist.ac3" };
         changes.extend(collect_changes("AC3", track, source, timelines, plan, &ac3_indices));
     }
+    if layout == "both" {
+        let mut interleaved_changes = collect_changes("TrueHD", "playlist.interleaved.thd", truehd_source, truehd_timelines, truehd_plan, &thd_indices);
+        if let (Some(timelines), Some(plan)) = (ac3_timelines, ac3_plan) {
+            interleaved_changes.extend(collect_changes("AC3", "playlist.interleaved.thd", ac3_source, timelines, plan, &ac3_indices));
+        }
+        changes.extend(interleaved_changes);
+    }
     changes.sort_by_key(|c| (c.play_item, c.codec.clone(), c.source_frame_index));
     AudioAuditReport {
         format_version: 1, policy: "changes-only".into(), audio_layout: layout.into(),
