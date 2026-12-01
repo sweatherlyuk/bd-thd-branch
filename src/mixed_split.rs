@@ -145,6 +145,17 @@ fn pcm_local_stats(samples: &[[i32; 16]], channels: usize) -> (Option<i64>, Opti
     if count == 0 { (None, None, 0) } else { (Some(peak), Some(sum_squares), count) }
 }
 
+/// Return only decoded PCM samples, excluding the decoder buffer's unused capacity.
+fn valid_pcm_samples(pcm_data: &[[i32; 16]], sample_length: usize) -> Result<&[[i32; 16]]> {
+    ensure!(
+        sample_length <= pcm_data.len(),
+        "decoded sample_length {} exceeds PCM buffer capacity {}",
+        sample_length,
+        pcm_data.len()
+    );
+    Ok(&pcm_data[..sample_length])
+}
+
 fn append_kept(
     source: &[u8],
     start: usize,
@@ -294,14 +305,18 @@ pub fn split_mixed_clip(data: &[u8], pes_segments: &[PesSegment]) -> Result<Mixe
                     presentation_sample_start = Some(sample_cursor);
                     pcm_channel_count = Some(decoded.channel_count);
                     const PCM_EDGE_SAMPLES: usize = 16;
-                    pcm_first_sample = decoded.pcm_data.first().copied();
-                    pcm_last_sample = decoded.pcm_data.last().copied();
-                    let head_end = decoded.pcm_data.len().min(PCM_EDGE_SAMPLES);
-                    let tail_start = decoded.pcm_data.len().saturating_sub(PCM_EDGE_SAMPLES);
+                    // The decoder's PCM array is a fixed-capacity buffer. Only
+                    // sample_length entries contain decoded audio; the remainder
+                    // is padding and must not be used for edge diagnostics.
+                    let valid_pcm = valid_pcm_samples(&decoded.pcm_data, decoded.sample_length)?;
+                    pcm_first_sample = valid_pcm.first().copied();
+                    pcm_last_sample = valid_pcm.last().copied();
+                    let head_end = valid_pcm.len().min(PCM_EDGE_SAMPLES);
+                    let tail_start = valid_pcm.len().saturating_sub(PCM_EDGE_SAMPLES);
                     (pcm_head_local_peak_abs_delta, pcm_head_local_sum_squares, pcm_head_local_delta_count) =
-                        pcm_local_stats(&decoded.pcm_data[..head_end], 16);
+                        pcm_local_stats(&valid_pcm[..head_end], decoded.channel_count);
                     (pcm_tail_local_peak_abs_delta, pcm_tail_local_sum_squares, pcm_tail_local_delta_count) =
-                        pcm_local_stats(&decoded.pcm_data[tail_start..], 16);
+                        pcm_local_stats(&valid_pcm[tail_start..], decoded.channel_count);
                     sample_cursor = sample_cursor.saturating_add(decoded.sample_length as u64);
                 }
                 Err(_) => truehd_decode_errors += 1,
@@ -433,6 +448,35 @@ pub fn split_mixed_clip(data: &[u8], pes_segments: &[PesSegment]) -> Result<Mixe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pcm_edge_diagnostics_ignore_unused_decoder_buffer_capacity() {
+        let mut pcm = vec![[0i32;  16]; 160];
+        // Populate a 40-sample decoded AU; slots 40..160 remain zero padding.
+        for index in 0..40 {
+            pcm[index][0] = index as i32 * 10;
+            pcm[index][1] = -(index as i32) * 5;
+        }
+        let valid = valid_pcm_samples(&pcm, 40).unwrap();
+        assert_eq!(valid.len(), 40);
+        assert_eq!(valid.first().copied(), Some([0; 16]));
+        assert_eq!(valid.last().unwrap()[0], 390);
+        assert_eq!(valid.last().unwrap()[1], -195);
+
+        let tail_start = valid.len() - 16;
+        let (peak, _, count) = pcm_local_stats(&valid[tail_start..], 2);
+        assert_eq!(peak, Some(10));
+        assert_eq!(count, 15 * 2);
+
+        // The old full-capacity tail ended in padding and reported a false zero.
+        assert_eq!(pcm.last().unwrap(), &[0; 16]);
+    }
+
+    #[test]
+    fn rejects_sample_length_larger_than_decoder_buffer() {
+        let pcm = vec![[0i32; 16]; 8];
+        assert!(valid_pcm_samples(&pcm, 9).is_err());
+    }
 
     #[test]
     fn records_exact_pes_anchor_and_forward_propagation_provenance() {
