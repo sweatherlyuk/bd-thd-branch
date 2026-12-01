@@ -192,6 +192,36 @@ mod tests {
     }
 
     #[test]
+    fn repeated_drops_preserve_accumulated_excess_across_connections() {
+        let scale = PTS_SUBTICKS_PER_TICK;
+        let d = 75 * scale;
+
+        // First join: A_m=33, B_n=0. Processing the outgoing AU adds 42
+        // ticks, taking excess from 109 to 151; the incoming AU is dropped.
+        let first = select_connection_frames(
+            1_000,
+            AudioFrameTiming { pts_90khz_subticks: 2_000 * scale - 33 * scale, duration_90khz_subticks: d },
+            1_000,
+            AudioFrameTiming { pts_90khz_subticks: 2_000 * scale, duration_90khz_subticks: d },
+            109 * scale,
+        ).unwrap();
+        assert!(!first.process_incoming_first);
+        assert_eq!(first.total_excess_after_90khz_subticks, 151 * scale);
+
+        // Next join: A_m=74 adds one more tick. The accumulator is not
+        // reset/subtracted merely because the previous incoming AU was dropped.
+        let second = select_connection_frames(
+            1_000,
+            AudioFrameTiming { pts_90khz_subticks: 2_000 * scale - 74 * scale, duration_90khz_subticks: d },
+            1_000,
+            AudioFrameTiming { pts_90khz_subticks: 2_000 * scale, duration_90khz_subticks: d },
+            first.total_excess_after_90khz_subticks,
+        ).unwrap();
+        assert!(!second.process_incoming_first);
+        assert_eq!(second.total_excess_after_90khz_subticks, 152 * scale);
+    }
+
+    #[test]
     fn applies_codec_specific_ac3_duration() {
         let d = 2_880 * PTS_SUBTICKS_PER_TICK;
         let result = select_connection_frames(
