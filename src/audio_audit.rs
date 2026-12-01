@@ -50,7 +50,6 @@ fn collect_changes(
     source: &[Vec<AuditSourceFrame>],
     timelines: &[PlayItemAudioTimeline],
     plan: &PlaylistFrameSelectionPlan,
-    _output_indices: &HashMap<(usize, usize), usize>,
 ) -> Vec<AudioAuditChange> {
     let mut changes = Vec::new();
     for (item_idx, source_frames) in source.iter().enumerate() {
@@ -89,31 +88,6 @@ fn selected_output_count(plan: &PlaylistFrameSelectionPlan) -> usize {
     plan.play_items.iter().map(|p| p.selected_frame_indices.len()).sum()
 }
 
-fn interleaved_indices(
-    truehd: &[PlayItemAudioTimeline], truehd_plan: &PlaylistFrameSelectionPlan,
-    ac3: &[PlayItemAudioTimeline], ac3_plan: &PlaylistFrameSelectionPlan,
-) -> (HashMap<(usize, usize), usize>, HashMap<(usize, usize), usize>) {
-    let mut ordered: Vec<(i64, u8, usize, usize)> = Vec::new();
-    for (item, (timeline, selection)) in truehd.iter().zip(&truehd_plan.play_items).enumerate() {
-        for &idx in &selection.selected_frame_indices {
-            ordered.push((timeline.frames[idx].pts_90khz_subticks, 0, item, idx));
-        }
-    }
-    for (item, (timeline, selection)) in ac3.iter().zip(&ac3_plan.play_items).enumerate() {
-        for &idx in &selection.selected_frame_indices {
-            ordered.push((timeline.frames[idx].pts_90khz_subticks, 1, item, idx));
-        }
-    }
-    ordered.sort_unstable();
-    let mut thd = HashMap::new();
-    let mut ac = HashMap::new();
-    for (out_idx, (_, codec, item, frame_idx)) in ordered.into_iter().enumerate() {
-        if codec == 0 { thd.insert((item, frame_idx), out_idx); }
-        else { ac.insert((item, frame_idx), out_idx); }
-    }
-    (thd, ac)
-}
-
 pub fn build_audio_audit(
     layout: &str,
     truehd_source: &[Vec<AuditSourceFrame>],
@@ -128,19 +102,15 @@ pub fn build_audio_audit(
 ) -> AudioAuditReport {
     let mut changes = Vec::new();
     let thd_track = if layout == "interleaved" { "playlist.interleaved.thd" } else { "playlist.thd" };
-    let (thd_indices, ac3_indices) = match (ac3_timelines, ac3_plan) {
-        (Some(ac3_t), Some(ac3_p)) if layout != "separate" => interleaved_indices(truehd_timelines, truehd_plan, ac3_t, ac3_p),
-        _ => (HashMap::new(), HashMap::new()),
-    };
-    changes.extend(collect_changes("TrueHD", thd_track, truehd_source, truehd_timelines, truehd_plan, &thd_indices));
+    changes.extend(collect_changes("TrueHD", thd_track, truehd_source, truehd_timelines, truehd_plan));
     if let (Some(source), Some(timelines), Some(plan)) = (Some(ac3_source), ac3_timelines, ac3_plan) {
         let track = if layout == "interleaved" { "playlist.interleaved.thd" } else { "playlist.ac3" };
-        changes.extend(collect_changes("AC3", track, source, timelines, plan, &ac3_indices));
+        changes.extend(collect_changes("AC3", track, source, timelines, plan));
     }
     if layout == "both" {
-        let mut interleaved_changes = collect_changes("TrueHD", "playlist.interleaved.thd", truehd_source, truehd_timelines, truehd_plan, &thd_indices);
+        let mut interleaved_changes = collect_changes("TrueHD", "playlist.interleaved.thd", truehd_source, truehd_timelines, truehd_plan);
         if let (Some(timelines), Some(plan)) = (ac3_timelines, ac3_plan) {
-            interleaved_changes.extend(collect_changes("AC3", "playlist.interleaved.thd", ac3_source, timelines, plan, &ac3_indices));
+            interleaved_changes.extend(collect_changes("AC3", "playlist.interleaved.thd", ac3_source, timelines, plan));
         }
         changes.extend(interleaved_changes);
     }
