@@ -125,6 +125,9 @@ pub struct PlaylistBuildReport {
     pub warning: String,
     pub audio_audit_json: String,
     pub audio_audit_csv: String,
+    pub truehd_timecodes: Option<String>,
+    pub ac3_timecodes: Option<String>,
+    pub interleaved_timecodes: Option<String>,
 }
 
 fn sync_ms(report: &AssembledTrackReport) -> f64 {
@@ -450,6 +453,27 @@ pub fn build_playlist_candidates(
             .with_context(|| format!("publishing {}", interleaved_output_path.display()))?;
     }
 
+    // Export external MKV v2 timecodes from the exact selected output-frame sequences.
+    let truehd_timecodes_path = output_dir.join("playlist.truehd.timecodes.txt");
+    let ac3_timecodes_path = output_dir.join("playlist.ac3.timecodes.txt");
+    let interleaved_timecodes_path = output_dir.join("playlist.interleaved.timecodes.txt");
+    let truehd_timecodes = if write_separate {
+        let selected = crate::mkv_timecodes::selected_timestamps(&truehd_timelines, &truehd_plan)?;
+        crate::mkv_timecodes::write_mkv_v2_timecodes(&selected, &truehd_timecodes_path)?;
+        Some(truehd_timecodes_path.display().to_string())
+    } else { None };
+    let ac3_timecodes = if write_separate && ac3_plan.is_some() {
+        let selected = crate::mkv_timecodes::selected_timestamps(&ac3_timelines, ac3_plan.as_ref().expect("AC3 plan exists"))?;
+        crate::mkv_timecodes::write_mkv_v2_timecodes(&selected, &ac3_timecodes_path)?;
+        Some(ac3_timecodes_path.display().to_string())
+    } else { None };
+    let interleaved_timecodes = if write_interleaved {
+        let selected = crate::mkv_timecodes::interleaved_timestamps(&truehd_timelines, &truehd_plan,
+            &ac3_timelines, ac3_plan.as_ref().expect("interleaved requires AC3 plan"))?;
+        crate::mkv_timecodes::write_mkv_v2_timecodes(&selected, &interleaved_timecodes_path)?;
+        Some(interleaved_timecodes_path.display().to_string())
+    } else { None };
+
     let truehd_timeline_continuity = check_timeline_continuity(&truehd_timelines, &truehd_plan);
     let ac3_timeline_continuity = ac3_plan.as_ref().map(|plan| check_timeline_continuity(&ac3_timelines, plan));
     let interleaved_timeline_continuity = interleaved_assembled.as_ref().map(|_| {
@@ -491,14 +515,16 @@ pub fn build_playlist_candidates(
     let mkvmerge_command = if audio_layout == "interleaved" {
         let sync = interleaved_sync.context("missing interleaved sync offset")?;
         let path = interleaved_output.as_deref().context("missing interleaved output path")?;
-        format!("mkvmerge --timestamp-scale -1 -o output.mkv video.mkv --sync 0:{sync:.6} {path}")
+        let timecodes = interleaved_timecodes.as_deref().context("missing interleaved timecode sidecar")?;
+        format!("mkvmerge --timestamp-scale -1 -o output.mkv video.mkv --timestamps 0:{timecodes} --sync 0:{sync:.6} {path}")
     } else {
         let truehd_path = truehd_output.as_deref().context("missing separate TrueHD output path")?;
         let mut command = format!(
             "mkvmerge --timestamp-scale -1 -o output.mkv video.mkv --sync 0:{truehd_sync:.6} {truehd_path}"
         );
         if let (Some(sync), Some(path)) = (ac3_sync, &ac3_output) {
-            command.push_str(&format!(" --sync 0:{sync:.6} {path}"));
+            command.push_str(&format!(" --timestamps 0:{} --sync 0:{sync:.6} {path}",
+                ac3_timecodes.as_deref().context("missing AC-3 timecode sidecar")?));
         }
         command
     };
@@ -533,6 +559,9 @@ pub fn build_playlist_candidates(
         warning: "candidate streams only: TrueHD restart-header/lossless-check repair, reference PCM comparison and player interoperability have not been validated; interleaved elementary-stream ordering is timestamp-derived and has not yet been validated against a real-disc reference stream".to_string(),
         audio_audit_json: audio_audit_json_path.display().to_string(),
         audio_audit_csv: audio_audit_csv_path.display().to_string(),
+        truehd_timecodes,
+        ac3_timecodes,
+        interleaved_timecodes,
     })
 }
 
