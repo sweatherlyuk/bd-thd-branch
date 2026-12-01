@@ -123,6 +123,8 @@ pub struct PlaylistBuildReport {
     pub ac3_mkvmerge_sync_ms: Option<f64>,
     pub mkvmerge_command: String,
     pub warning: String,
+    pub audio_audit_json: String,
+    pub audio_audit_csv: String,
 }
 
 fn sync_ms(report: &AssembledTrackReport) -> f64 {
@@ -199,6 +201,8 @@ pub fn build_playlist_candidates(
     let mut ac3_timelines = Vec::with_capacity(scan.items.len());
     let mut ac3_presence: Option<bool> = None;
     let mut play_item_reports = Vec::with_capacity(scan.items.len());
+    let mut truehd_source_frames: Vec<Vec<crate::audio_audit::AuditSourceFrame>> = Vec::with_capacity(scan.items.len());
+    let mut ac3_source_frames: Vec<Vec<crate::audio_audit::AuditSourceFrame>> = Vec::with_capacity(scan.items.len());
 
     for item in &scan.items {
         ensure!(item.stream_exists, "PlayItem {} references missing M2TS {}",
@@ -238,6 +242,8 @@ pub fn build_playlist_candidates(
 
         let split = split_mixed_clip(&es, &demux_report.pes_segments)
             .with_context(|| format!("splitting mixed audio for PlayItem {}", item.index))?;
+        truehd_source_frames.push(split.report.truehd_access_units.iter().map(|f| crate::audio_audit::AuditSourceFrame { offset: f.offset as u64, byte_len: f.length, pts: f.pts_90khz_subticks, duration: f.duration_90khz_subticks }).collect());
+        ac3_source_frames.push(split.report.ac3_frames.iter().map(|f| crate::audio_audit::AuditSourceFrame { offset: f.offset as u64, byte_len: f.header.frame_size_bytes, pts: f.pts_90khz_subticks, duration: f.duration_90khz_subticks }).collect());
         let truehd_clip_path = output_dir.join(format!("{stem}.thd"));
         if debug {
             fs::write(&truehd_clip_path, &split.truehd_bytes)?;
@@ -464,6 +470,11 @@ pub fn build_playlist_candidates(
     let truehd_sync = sync_ms(&truehd_assembly_report);
     let ac3_sync = ac3_assembly_report.as_ref().map(sync_ms);
     let interleaved_sync = interleaved_assembled.as_ref().map(interleaved_sync_ms);
+    let audio_audit = crate::audio_audit::build_audio_audit(audio_layout, &truehd_source_frames, &ac3_source_frames, &truehd_timelines, &truehd_plan, ac3_plan.as_ref().map(|_| ac3_timelines.as_slice()), ac3_plan.as_ref(), truehd_assembly_report.initial_offset_90khz_subticks, ac3_assembly_report.as_ref().map(|r| r.initial_offset_90khz_subticks), interleaved_assembled.as_ref().map(|r| r.initial_offset_90khz_subticks));
+    let audio_audit_json_path = output_dir.join("audio-audit.json");
+    let audio_audit_csv_path = output_dir.join("audio-audit-changes.csv");
+    crate::write_json(&audio_audit, &audio_audit_json_path)?;
+    crate::audio_audit::write_changes_csv(&audio_audit, &audio_audit_csv_path)?;
 
     let truehd_output = write_separate.then(|| truehd_output_path.display().to_string());
     let ac3_output = if write_separate {
@@ -520,6 +531,8 @@ pub fn build_playlist_candidates(
         ac3_mkvmerge_sync_ms: ac3_sync,
         mkvmerge_command,
         warning: "candidate streams only: TrueHD restart-header/lossless-check repair, reference PCM comparison and player interoperability have not been validated; interleaved elementary-stream ordering is timestamp-derived and has not yet been validated against a real-disc reference stream".to_string(),
+        audio_audit_json: audio_audit_json_path.display().to_string(),
+        audio_audit_csv: audio_audit_csv_path.display().to_string(),
     })
 }
 
