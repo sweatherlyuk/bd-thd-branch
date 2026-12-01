@@ -102,7 +102,7 @@ pub struct TrueHdPcmBoundaryDiagnostic {
     pub sample_rate_hz: Option<u32>,
     pub channel_count: Option<usize>,
     pub sample_window_per_side: usize,
-    pub per_channel_seam_delta: Vec<i64>,
+    pub per_matrix_channel_seam_delta: Vec<i64>,
     pub seam_peak_abs_delta: Option<i64>,
     pub seam_rms_delta: Option<f64>,
     pub local_peak_abs_delta: Option<i64>,
@@ -253,7 +253,7 @@ fn build_truehd_pcm_boundary_diagnostics(
 
         let mut sample_rate_hz = None;
         let mut channel_count = None;
-        let mut per_channel_seam_delta = Vec::new();
+        let mut per_matrix_channel_seam_delta = Vec::new();
         let mut seam_peak: Option<i64> = None;
         let mut seam_squares = 0.0f64;
         let mut seam_count = 0usize;
@@ -269,7 +269,7 @@ fn build_truehd_pcm_boundary_diagnostics(
             {
                 sample_rate_hz = out.sample_rate_hz;
                 channel_count = out.channel_count;
-                let channels = channel_count.unwrap_or(0).min(16);
+                let channels = 16;
                 let last = out.last_sample.as_ref().expect("checked above");
                 let first = input.first_sample.as_ref().expect("checked above");
                 for channel in 0..channels {
