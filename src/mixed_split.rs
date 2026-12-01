@@ -6,7 +6,6 @@
 
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
 
 use crate::{
     audio_split::{find_ac3_candidates, Ac3Candidate, TrueHdRange},
@@ -128,6 +127,22 @@ fn assign_frame_pts(
         }
     }
     Ok(result)
+}
+
+fn pcm_local_stats(samples: &[[i32; 16]], channels: usize) -> (Option<i64>, Option<u64>, usize) {
+    let mut peak = 0i64;
+    let mut sum_squares = 0u64;
+    let mut count = 0usize;
+    for pair in samples.windows(2) {
+        for channel in 0..channels.min(16) {
+            let delta = i64::from(pair[1][channel]) - i64::from(pair[0][channel]);
+            peak = peak.max(delta.saturating_abs());
+            let square = (delta as i128 * delta as i128).min(i128::from(u64::MAX)) as u64;
+            sum_squares = sum_squares.saturating_add(square);
+            count += 1;
+        }
+    }
+    if count == 0 { (None, None, 0) } else { (Some(peak), Some(sum_squares), count) }
 }
 
 fn append_kept(
@@ -262,9 +277,15 @@ pub fn split_mixed_clip(data: &[u8], pes_segments: &[PesSegment]) -> Result<Mixe
         let mut decoded_samples = None;
         let mut sample_rate_hz = None;
         let mut presentation_sample_start = None;
-        let mut pcm_head = Vec::new();
+        let mut pcm_first_sample = None;
+        let mut pcm_last_sample = None;
+        let mut pcm_head_local_peak_abs_delta = None;
+        let mut pcm_head_local_sum_squares = None;
+        let mut pcm_head_local_delta_count = 0usize;
+        let mut pcm_tail_local_peak_abs_delta = None;
+        let mut pcm_tail_local_sum_squares = None;
+        let mut pcm_tail_local_delta_count = 0usize;
         let mut pcm_channel_count = None;
-        let access_unit_index = truehd_access_units.len();
         match parser.parse_recovering(&frame) {
             Some(au) => match decoder.decode_presentation(&au, 0) {
                 Ok(decoded) => {
@@ -273,14 +294,14 @@ pub fn split_mixed_clip(data: &[u8], pes_segments: &[PesSegment]) -> Result<Mixe
                     presentation_sample_start = Some(sample_cursor);
                     pcm_channel_count = Some(decoded.channel_count);
                     const PCM_EDGE_SAMPLES: usize = 64;
-                    if access_unit_index < 2 {
-                        pcm_head = decoded.pcm_data.iter().take(PCM_EDGE_SAMPLES).copied().collect();
-                    }
-                    let mut tail: Vec<[i32; 16]> = decoded.pcm_data.iter()
-                        .rev().take(PCM_EDGE_SAMPLES).copied().collect();
-                    tail.reverse();
-                    last_pcm_tails.push_back((source_start, tail, decoded.channel_count));
-                    if last_pcm_tails.len() > 2 { last_pcm_tails.pop_front(); }
+                    pcm_first_sample = decoded.pcm_data.first().copied();
+                    pcm_last_sample = decoded.pcm_data.last().copied();
+                    let head_end = decoded.pcm_data.len().min(PCM_EDGE_SAMPLES);
+                    let tail_start = decoded.pcm_data.len().saturating_sub(PCM_EDGE_SAMPLES);
+                    (pcm_head_local_peak_abs_delta, pcm_head_local_sum_squares, pcm_head_local_delta_count) =
+                        pcm_local_stats(&decoded.pcm_data[..head_end], decoded.channel_count);
+                    (pcm_tail_local_peak_abs_delta, pcm_tail_local_sum_squares, pcm_tail_local_delta_count) =
+                        pcm_local_stats(&decoded.pcm_data[tail_start..], decoded.channel_count);
                     sample_cursor = sample_cursor.saturating_add(decoded.sample_length as u64);
                 }
                 Err(_) => truehd_decode_errors += 1,
@@ -311,19 +332,18 @@ pub fn split_mixed_clip(data: &[u8], pes_segments: &[PesSegment]) -> Result<Mixe
             pts_anchor_elementary_offset: None,
             pts_anchor_unwrapped_90khz: None,
             pts_anchor_frame_delta: None,
-            pcm_head,
-            pcm_tail: Vec::new(),
+            pcm_first_sample,
+            pcm_last_sample,
+            pcm_head_local_peak_abs_delta,
+            pcm_head_local_sum_squares,
+            pcm_head_local_delta_count,
+            pcm_tail_local_peak_abs_delta,
+            pcm_tail_local_sum_squares,
+            pcm_tail_local_delta_count,
             pcm_channel_count,
         });
         truehd_bytes.extend_from_slice(&frame.data);
         expected_filtered_offset = filtered_end;
-    }
-
-    for (offset, tail, channel_count) in last_pcm_tails {
-        if let Some(frame) = truehd_access_units.iter_mut().rev().find(|frame| frame.offset == offset) {
-            frame.pcm_tail = tail;
-            frame.pcm_channel_count = Some(channel_count);
-        }
     }
 
     ensure!(!truehd_access_units.is_empty(), "no TrueHD access units were extracted");
