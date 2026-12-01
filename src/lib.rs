@@ -21,6 +21,7 @@ pub mod branch_plan;
 pub mod assemble;
 pub mod playlist_build;
 pub mod audio_audit;
+pub mod mkv_timecodes;
 pub use playlist_build::{build_playlist_candidates, BuiltPlayItemReport, PlaylistBuildReport};
 pub use assemble::{
     assemble_interleaved_track, assemble_interleaved_track_to_writer, assemble_selected_track, assemble_selected_track_to_writer, AssembledInterleavedTrack,
