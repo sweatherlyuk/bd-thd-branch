@@ -242,6 +242,45 @@ mod tests {
     fn parity_includes_truehd_xor_constant() {
         assert_eq!(substream_parity(&[0x12, 0x34], BitRange { start: 0, len: 16 }).unwrap(), 0x8f);
     }
+
+    #[test]
+    fn verifies_all_integrity_fields_without_mutating_input() {
+        let mut valid = [0u8; 6];
+        let layout = RestartIntegrityLayout {
+            header: BitRange { start: 0, len: 16 },
+            lossless_check_bit: 0,
+            restart_crc_bit: 16,
+            substream_data: BitRange { start: 0, len: 32 },
+            substream_parity_bit: 32,
+            substream_crc_bit: 40,
+        };
+        patch_restart_integrity(&mut valid, layout, 0x1234_5678).unwrap();
+        let before = valid;
+        let report = verify_restart_integrity(&valid, layout, 0x1234_5678).unwrap();
+        assert!(report.is_valid());
+        assert_eq!(valid, before);
+
+        valid[0] ^= 0x80;
+        let report = verify_restart_integrity(&valid, layout, 0x1234_5678).unwrap();
+        assert!(!report.is_valid());
+        assert_ne!(report.lossless_check_expected, report.lossless_check_actual);
+    }
+
+    #[test]
+    fn failed_patch_is_transactional() {
+        let mut data = [0x5au8; 6];
+        let before = data;
+        let layout = RestartIntegrityLayout {
+            header: BitRange { start: 0, len: 16 },
+            lossless_check_bit: 0,
+            restart_crc_bit: 16,
+            substream_data: BitRange { start: 0, len: 32 },
+            substream_parity_bit: 40,
+            substream_crc_bit: 48,
+        };
+        assert!(patch_restart_integrity(&mut data, layout, 0).is_err());
+        assert_eq!(data, before);
+    }
 }
 
 /// Values observed in a restart/substream integrity envelope.
