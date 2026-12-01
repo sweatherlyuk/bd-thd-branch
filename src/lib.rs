@@ -425,7 +425,6 @@ pub fn repair_truehd_file(path: &Path) -> Result<TrueHdRepairSummary> {
             let au = match parser.parse_recovering(&frame) {
                 Some(au) => au,
                 None => {
-                    states = std::array::from_fn(|_| LosslessAuditState::default());
                     decoder.reset_for_next_major_sync();
                     bail!("cannot repair access unit {}: TrueHD syntax parser could not establish block boundaries", frame.index);
                 }
@@ -464,7 +463,7 @@ pub fn repair_truehd_file(path: &Path) -> Result<TrueHdRepairSummary> {
                 .with_context(|| format!("scanning restart headers in AU {}", frame.index))?;
             let associated = associate_restart_headers(&au, &frame.data, &locations)?;
             let envelopes = derive_substream_repair_envelopes(&au, &frame.data)?;
-            let mut patched = frame.data.clone();
+            let mut patched = frame.data.to_vec();
 
             for (presentation, block_index, accumulator) in pending {
                 let location = associated.iter()
