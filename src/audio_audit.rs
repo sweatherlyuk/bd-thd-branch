@@ -158,7 +158,7 @@ pub fn build_audio_audit(
         ac3_initial_offset_90khz_subticks: ac3_offset,
         interleaved_initial_offset_90khz_subticks: interleaved_offset,
         changes,
-        note: "Only source frames omitted by PlayItem boundary trimming or branch selection are listed. Selected compressed frame bytes are copied unchanged. Raw elementary streams do not carry per-frame PTS; initial offsets are reported separately. No per-frame timestamp rewrite is performed.".into(),
+        note: "Only source frames omitted by PlayItem boundary trimming or branch selection are listed. Selected compressed frame bytes are copied unchanged. Raw elementary streams do not carry per-frame PTS; initial offsets are reported separately. MKV v2 external timecode sidecars are generated from reconstructed playlist frame timestamps; compressed payload bytes are not rewritten.".into(),
     }
 }
 
