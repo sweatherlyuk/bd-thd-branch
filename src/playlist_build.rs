@@ -79,12 +79,18 @@ struct TrueHdPcmFrameEdge {
     source_offset: u64,
     sample_rate_hz: Option<u32>,
     channel_count: Option<usize>,
-    head: Vec<[i32; 16]>,
-    tail: Vec<[i32; 16]>,
+    first_sample: Option<[i32; 16]>,
+    last_sample: Option<[i32; 16]>,
+    head_local_peak_abs_delta: Option<i64>,
+    head_local_sum_squares: Option<u64>,
+    head_local_delta_count: usize,
+    tail_local_peak_abs_delta: Option<i64>,
+    tail_local_sum_squares: Option<u64>,
+    tail_local_delta_count: usize,
 }
 
 /// Waveform comparison at the exact pair of AUs selected by the branch plan.
-/// The seam jump is compared with local adjacent-sample changes on both sides.
+/// Per-AU summaries are compact; only the selected splice's per-channel deltas are emitted.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrueHdPcmBoundaryDiagnostic {
     pub outgoing_play_item: usize,
@@ -96,14 +102,12 @@ pub struct TrueHdPcmBoundaryDiagnostic {
     pub sample_rate_hz: Option<u32>,
     pub channel_count: Option<usize>,
     pub sample_window_per_side: usize,
+    pub per_channel_seam_delta: Vec<i64>,
     pub seam_peak_abs_delta: Option<i64>,
     pub seam_rms_delta: Option<f64>,
     pub local_peak_abs_delta: Option<i64>,
     pub local_rms_delta: Option<f64>,
     pub seam_to_local_rms_ratio: Option<f64>,
-    /// Decoded TrueHD matrix PCM samples at the selected splice (not speaker-remapped).
-    pub outgoing_tail_pcm_matrix: Vec<[i32; 16]>,
-    pub incoming_head_pcm_matrix: Vec<[i32; 16]>,
     pub status: String,
 }
 
@@ -249,6 +253,7 @@ fn build_truehd_pcm_boundary_diagnostics(
 
         let mut sample_rate_hz = None;
         let mut channel_count = None;
+        let mut per_channel_seam_delta = Vec::new();
         let mut seam_peak: Option<i64> = None;
         let mut seam_squares = 0.0f64;
         let mut seam_count = 0usize;
@@ -260,39 +265,38 @@ fn build_truehd_pcm_boundary_diagnostics(
         if let (Some(out), Some(input)) = (outgoing, incoming) {
             if out.sample_rate_hz.is_some() && out.sample_rate_hz == input.sample_rate_hz
                 && out.channel_count.is_some() && out.channel_count == input.channel_count
-                && !out.tail.is_empty() && !input.head.is_empty()
+                && out.last_sample.is_some() && input.first_sample.is_some()
             {
                 sample_rate_hz = out.sample_rate_hz;
                 channel_count = out.channel_count;
                 let channels = channel_count.unwrap_or(0).min(16);
-                if let (Some(last), Some(first)) = (out.tail.last(), input.head.first()) {
-                    for channel in 0..channels {
-                        let delta = i64::from(first[channel]) - i64::from(last[channel]);
-                        let magnitude = delta.saturating_abs();
-                        seam_peak = Some(seam_peak.unwrap_or(0).max(magnitude));
-                        seam_squares += (delta as f64) * (delta as f64);
-                        seam_count += 1;
-                    }
+                let last = out.last_sample.as_ref().expect("checked above");
+                let first = input.first_sample.as_ref().expect("checked above");
+                for channel in 0..channels {
+                    let delta = i64::from(first[channel]) - i64::from(last[channel]);
+                    let magnitude = delta.saturating_abs();
+                    per_channel_seam_delta.push(delta);
+                    seam_peak = Some(seam_peak.unwrap_or(0).max(magnitude));
+                    seam_squares += (delta as f64) * (delta as f64);
+                    seam_count += 1;
                 }
-                for window in out.tail.windows(2).chain(input.head.windows(2)) {
-                    for channel in 0..channels {
-                        let delta = i64::from(window[1][channel]) - i64::from(window[0][channel]);
-                        let magnitude = delta.saturating_abs();
-                        local_peak = Some(local_peak.unwrap_or(0).max(magnitude));
-                        local_squares += (delta as f64) * (delta as f64);
-                        local_count += 1;
-                    }
+                for (peak, squares, count) in [
+                    (out.tail_local_peak_abs_delta, out.tail_local_sum_squares, out.tail_local_delta_count),
+                    (input.head_local_peak_abs_delta, input.head_local_sum_squares, input.head_local_delta_count),
+                ] {
+                    if let Some(value) = peak { local_peak = Some(local_peak.unwrap_or(0).max(value)); }
+                    if let Some(value) = squares { local_squares += value as f64; }
+                    local_count += count;
                 }
                 status = "measured".to_string();
             } else {
-                status = "pcm_format_mismatch_or_empty_window".to_string();
+                status = "pcm_format_mismatch_or_empty_summary".to_string();
             }
         }
         let seam_rms = (seam_count > 0).then(|| (seam_squares / seam_count as f64).sqrt());
         let local_rms = (local_count > 0).then(|| (local_squares / local_count as f64).sqrt());
         let ratio = match (seam_rms, local_rms) {
             (Some(seam), Some(local)) if local > 0.0 => Some(seam / local),
-            (Some(_), Some(_)) => None,
             _ => None,
         };
         TrueHdPcmBoundaryDiagnostic {
@@ -305,13 +309,12 @@ fn build_truehd_pcm_boundary_diagnostics(
             sample_rate_hz,
             channel_count,
             sample_window_per_side: 64,
+            per_channel_seam_delta,
             seam_peak_abs_delta: seam_peak,
             seam_rms_delta: seam_rms,
             local_peak_abs_delta: local_peak,
             local_rms_delta: local_rms,
             seam_to_local_rms_ratio: ratio,
-            outgoing_tail_pcm_matrix: outgoing.map(|edge| edge.tail.clone()).unwrap_or_default(),
-            incoming_head_pcm_matrix: incoming.map(|edge| edge.head.clone()).unwrap_or_default(),
             status,
         }
     }).collect()
@@ -557,8 +560,14 @@ pub fn build_playlist_candidates(
             source_offset: f.offset as u64,
             sample_rate_hz: f.sample_rate_hz,
             channel_count: f.pcm_channel_count,
-            head: f.pcm_head.clone(),
-            tail: f.pcm_tail.clone(),
+            first_sample: f.pcm_first_sample,
+            last_sample: f.pcm_last_sample,
+            head_local_peak_abs_delta: f.pcm_head_local_peak_abs_delta,
+            head_local_sum_squares: f.pcm_head_local_sum_squares,
+            head_local_delta_count: f.pcm_head_local_delta_count,
+            tail_local_peak_abs_delta: f.pcm_tail_local_peak_abs_delta,
+            tail_local_sum_squares: f.pcm_tail_local_sum_squares,
+            tail_local_delta_count: f.pcm_tail_local_delta_count,
         }).collect());
         ac3_source_frames.push(split.report.ac3_frames.iter().map(|f| crate::audio_audit::AuditSourceFrame { offset: f.offset as u64, byte_len: f.header.frame_size_bytes, pts: f.pts_90khz_subticks, duration: f.duration_90khz_subticks }).collect());
         let truehd_clip_path = output_dir.join(format!("{stem}.thd"));
@@ -641,7 +650,7 @@ pub fn build_playlist_candidates(
     let truehd_pcm_boundary = build_truehd_pcm_boundary_diagnostics(&truehd_timelines, &truehd_plan, &truehd_pcm_edges);
     let truehd_pcm_boundary_json_path = output_dir.join("truehd-pcm-boundary.json");
     crate::write_json(&serde_json::json!({
-        "note": "PCM samples were decoded in source-clip AU order with the TrueHD decoder state carried through each clip. For every join, outgoing_tail_pcm_matrix and incoming_head_pcm_matrix contain the actual 64-sample edge windows from the selected AUs in decoder matrix-channel order (16 slots; not speaker-remapped). Metrics compare the last selected outgoing sample with the first selected incoming sample and contextual adjacent-sample variation on both sides. This is a waveform diagnostic, not a perceptual or player-level pass/fail oracle.",
+        "note": "PCM samples were decoded in source-clip AU order with the TrueHD decoder state carried through each clip. For every AU, compact first/last sample and 64-sample local-variation summaries are retained; the report then compares the last sample of the selected outgoing AU with the first sample of the selected incoming AU, including per-channel signed seam deltas. This is a waveform diagnostic, not a perceptual or player-level pass/fail oracle.",
         "connections": &truehd_pcm_boundary
     }), &truehd_pcm_boundary_json_path)?;
     let truehd_branch_timing_json_path = output_dir.join("truehd-branch-timing.json");
