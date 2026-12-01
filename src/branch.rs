@@ -52,7 +52,9 @@ pub struct ConnectionSelection {
 /// - keep outgoing frame m only when A_m = 2*OUT_TIME - PTS[m] > 0;
 /// - add duration[m] - A_m to accumulated excess when m is kept;
 /// - keep incoming frame n only when B_n = 2*IN_TIME - PTS[n] < A_m and
-///   the updated accumulated excess does not exceed duration[n].
+///   the updated accumulated excess fits within duration[n];
+/// - when incoming frame n is dropped, subtract its full duration from the
+///   candidate excess so the removal compensates the accumulated timeline excess.
 ///
 /// The caller must provide exact frame PTS values. A PTS copied from the PES
 /// containing a frame is not automatically an exact frame PTS.
@@ -81,7 +83,15 @@ pub fn select_connection_frames(
     let candidate_total = total_after_outgoing + b_n;
     let process_incoming_first =
         b_n < a_m && candidate_total < i128::from(incoming_first.duration_90khz_subticks);
-    let total_after = if process_incoming_first { candidate_total } else { total_after_outgoing };
+    // A dropped incoming AU is the compensation for excess carried into this
+    // splice. Subtracting its duration keeps the running value bounded; carrying
+    // the unadjusted candidate would make excess grow monotonically and cause
+    // subsequent boundaries to drop AUs indefinitely.
+    let total_after = if process_incoming_first {
+        candidate_total
+    } else {
+        candidate_total - i128::from(incoming_first.duration_90khz_subticks)
+    };
     let incoming_excess = if process_incoming_first { b_n } else { 0 };
 
     Ok(ConnectionSelection {
@@ -139,7 +149,7 @@ mod tests {
         assert!(!result.process_outgoing_last);
         assert!(!result.process_incoming_first);
         assert!(result.process_incoming_next);
-        assert_eq!(result.total_excess_after_90khz_subticks, 73 * PTS_SUBTICKS_PER_TICK);
+        assert_eq!(result.total_excess_after_90khz_subticks, 3 * PTS_SUBTICKS_PER_TICK);
     }
 
     #[test]
@@ -161,7 +171,35 @@ mod tests {
         ).unwrap();
         assert!(result.process_outgoing_last);
         assert!(!result.process_incoming_first);
-        assert_eq!(result.total_excess_after_90khz_subticks, 65 * scale);
+        assert_eq!(result.total_excess_after_90khz_subticks, -10 * scale);
+    }
+
+    #[test]
+    fn dropped_incoming_frames_compensate_excess_and_prevent_runaway() {
+        let scale = PTS_SUBTICKS_PER_TICK;
+        let d = 75 * scale;
+        let mut excess = 0;
+        let mut drop_count = 0;
+        for _ in 0..12 {
+            let result = select_connection_frames(
+                1_000,
+                AudioFrameTiming {
+                    pts_90khz_subticks: 1_990 * scale,
+                    duration_90khz_subticks: d,
+                },
+                1_000,
+                AudioFrameTiming {
+                    pts_90khz_subticks: 2_000 * scale,
+                    duration_90khz_subticks: d,
+                },
+                excess,
+            ).unwrap();
+            if !result.process_incoming_first { drop_count += 1; }
+            excess = result.total_excess_after_90khz_subticks;
+            assert!(excess.abs() < 2 * d, "excess should stay bounded: {excess}");
+        }
+        assert!(drop_count > 0);
+        assert!(drop_count < 12, "must not get stuck dropping every boundary");
     }
 
     #[test]
