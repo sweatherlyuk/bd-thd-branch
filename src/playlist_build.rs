@@ -1,15 +1,15 @@
 //! One-command candidate playlist track builder.
 //!
 //! Produces separate, interleaved, or both candidate elementary-stream layouts.
-//! It never patches TrueHD restart headers or claims reference/player correctness.
+//! It repairs PCM-derived restart-header checks in the unpublished candidate and validates the rewritten output; reference/player correctness remains separate.
 
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{fs, io::{BufWriter, Write}, path::Path, process::Command, time::{Duration, Instant}};
+use std::{fs, io::{BufWriter, Read, Write}, path::Path, process::Command, time::{Duration, Instant}};
 
 use crate::{
     ac3_timeline_from_frames, assemble_interleaved_track_to_writer, assemble_selected_track_to_writer, demux_pid, find_ac3_candidates,
-    plan_playlist_frames, scan_disc_folder, split_mixed_clip, TrueHdStreamValidator,
+    plan_playlist_frames, repair_truehd_file, scan_disc_folder, split_mixed_clip, TrueHdStreamValidator,
     trim_playitem_timeline, truehd_timeline_from_frames, AssembledTrackReport,
     DiscScanReport, InterleavedTrackReport, PlaylistFrameSelectionPlan, PTS_SUBTICKS_PER_TICK,
 };
@@ -116,6 +116,9 @@ pub struct PlaylistBuildReport {
     pub truehd_decode_errors: Option<usize>,
     pub truehd_lossless_check_count: Option<usize>,
     pub truehd_lossless_check_mismatch_count: Option<usize>,
+    pub truehd_lossless_check_mismatches_before_repair: Option<usize>,
+    pub truehd_restart_headers_repaired: Option<usize>,
+    pub truehd_substreams_reintegrity_updated: Option<usize>,
     pub ac3_crc_valid: Option<bool>,
     pub ac3_decode_check: Option<CodecDecodeCheck>,
     pub truehd_timeline_continuity: TimelineContinuityCheck,
@@ -361,7 +364,38 @@ pub fn build_playlist_candidates(
         truehd_temp.as_file().sync_all().context("syncing temporary TrueHD output")?;
         report
     };
-    let truehd_validation = validator.map(|validator| validator.finish());
+    let mut truehd_validation = validator.map(|validator| validator.finish());
+    let mut truehd_repair_summary = None;
+    let truehd_lossless_check_mismatches_before_repair =
+        truehd_validation.as_ref().map(|report| report.lossless_check_mismatch_count);
+
+    if truehd_validation.as_ref().is_some_and(|report| report.lossless_check_mismatch_count > 0) {
+        let repair_started = Instant::now();
+        let repair = repair_truehd_file(truehd_temp.path())
+            .context("repairing TrueHD restart-header lossless checks")?;
+        truehd_repair_summary = Some(repair);
+
+        let mut final_validator = TrueHdStreamValidator::new_all_presentations()?;
+        let mut repaired_file = fs::File::open(truehd_temp.path())
+            .context("opening repaired TrueHD candidate for final validation")?;
+        let mut validation_buffer = [0u8; 64 * 1024];
+        loop {
+            let count = repaired_file.read(&mut validation_buffer)
+                .context("reading repaired TrueHD candidate for final validation")?;
+            if count == 0 { break; }
+            final_validator.push_bytes(&validation_buffer[..count])?;
+        }
+        let final_report = final_validator.finish();
+        ensure!(final_report.parse_errors == 0 && final_report.decode_errors == 0,
+            "repaired TrueHD output did not pass parser/decoder validation ({} parse errors, {} decode/audit errors)",
+            final_report.parse_errors, final_report.decode_errors);
+        ensure!(final_report.lossless_check_mismatch_count == 0,
+            "repaired TrueHD output still has {} lossless-check mismatches",
+            final_report.lossless_check_mismatch_count);
+        truehd_validation = Some(final_report);
+        validation_elapsed += repair_started.elapsed();
+    }
+
     let truehd_validation_elapsed_ms = truehd_validation.as_ref().map(|_| {
         u64::try_from(validation_elapsed.as_millis()).unwrap_or(u64::MAX)
     });
@@ -553,6 +587,9 @@ pub fn build_playlist_candidates(
         truehd_decode_errors: truehd_validation.as_ref().map(|report| report.decode_errors),
         truehd_lossless_check_count: truehd_validation.as_ref().map(|report| report.lossless_check_count),
         truehd_lossless_check_mismatch_count: truehd_validation.as_ref().map(|report| report.lossless_check_mismatch_count),
+        truehd_lossless_check_mismatches_before_repair,
+        truehd_restart_headers_repaired: truehd_repair_summary.as_ref().map(|report| report.restart_headers_patched),
+        truehd_substreams_reintegrity_updated: truehd_repair_summary.as_ref().map(|report| report.substreams_reintegrity_updated),
         ac3_crc_valid,
         ac3_decode_check,
         truehd_timeline_continuity,
