@@ -10,6 +10,7 @@ pub struct SelectedTimestamp {
     pub play_item: usize,
     pub frame_index: usize,
     pub codec_order: u8,
+    pub source_offset: u64,
     pub pts_playlist_subticks: i64,
 }
 
@@ -33,6 +34,7 @@ pub fn selected_timestamps(timelines: &[PlayItemAudioTimeline], plan: &PlaylistF
         ensure!(timeline.clip_id == selection.clip_id, "timeline and plan PlayItem mismatch");
         for &frame_index in &selection.selected_frame_indices {
             result.push(SelectedTimestamp { play_item: item_index, frame_index, codec_order: 0,
+                source_offset: timelines[item_index].frames[frame_index].source_offset,
                 pts_playlist_subticks: playlist_pts(timelines, item_index, frame_index)? });
         }
     }
@@ -52,16 +54,18 @@ pub fn interleaved_timestamps(
     for (item, selection) in truehd_plan.play_items.iter().enumerate() {
         for &frame_index in &selection.selected_frame_indices {
             all.push(SelectedTimestamp { play_item: item, frame_index, codec_order: 0,
+                source_offset: truehd[item].frames[frame_index].source_offset,
                 pts_playlist_subticks: playlist_pts(truehd, item, frame_index)? });
         }
     }
     for (item, selection) in ac3_plan.play_items.iter().enumerate() {
         for &frame_index in &selection.selected_frame_indices {
             all.push(SelectedTimestamp { play_item: item, frame_index, codec_order: 1,
+                source_offset: ac3[item].frames[frame_index].source_offset,
                 pts_playlist_subticks: playlist_pts(ac3, item, frame_index)? });
         }
     }
-    all.sort_by_key(|t| (t.pts_playlist_subticks, t.play_item, t.codec_order, t.frame_index));
+    all.sort_by_key(|t| (t.pts_playlist_subticks, t.play_item, t.source_offset, t.codec_order));
     Ok(all)
 }
 
