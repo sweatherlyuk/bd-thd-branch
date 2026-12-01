@@ -284,6 +284,7 @@ pub struct TrueHdRepairSummary {
 
 fn associate_restart_headers(
     au: &AccessUnit,
+    data: &[u8],
     locations: &[crate::truehd_repair::RestartHeaderLocation],
 ) -> Result<Vec<(usize, usize, crate::truehd_repair::RestartHeaderLocation)>> {
     let mut expected = Vec::new();
@@ -302,7 +303,7 @@ fn associate_restart_headers(
     for ((presentation, block_index, header), location) in expected.into_iter().zip(locations.iter().copied()) {
         ensure!(u16::from(header.restart_sync_word) == location.sync_word,
             "restart-header sync word disagrees with parsed block at presentation {presentation}, block {block_index}");
-        ensure!(header.lossless_check == read_truehd_bits_for_repair_placeholder(location, locations)?,
+        ensure!(header.lossless_check == crate::truehd_repair::read_bits(data, location.lossless_check_bit, 8)? as u8,
             "restart-header lossless field disagrees with parsed block");
         ensure!(header.max_matrix_chan == location.max_matrix_channel,
             "restart-header matrix-channel count disagrees with parsed block");
@@ -313,15 +314,6 @@ fn associate_restart_headers(
         associated.push((presentation, block_index, location));
     }
     Ok(associated)
-}
-
-fn read_truehd_bits_for_repair_placeholder(
-    _location: crate::truehd_repair::RestartHeaderLocation,
-    _locations: &[crate::truehd_repair::RestartHeaderLocation],
-) -> Result<u8> {
-    // The parsed lossless-check byte is compared in the caller, where the AU bytes
-    // are available; this placeholder is replaced before this function is used.
-    Ok(0)
 }
 
 fn derive_substream_repair_envelopes(
@@ -470,7 +462,7 @@ pub fn repair_truehd_file(path: &Path) -> Result<TrueHdRepairSummary> {
 
             let locations = crate::truehd_repair::locate_restart_headers(&frame.data)
                 .with_context(|| format!("scanning restart headers in AU {}", frame.index))?;
-            let associated = associate_restart_headers(&au, &locations)?;
+            let associated = associate_restart_headers(&au, &frame.data, &locations)?;
             let envelopes = derive_substream_repair_envelopes(&au, &frame.data)?;
             let mut patched = frame.data.clone();
 
