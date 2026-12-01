@@ -94,7 +94,7 @@ mod cli_tests {
         assert!(help.contains("--debug"), "process help must list --debug");
         assert!(help.contains("--skip-output-file-validation"), "process help must list validation skip option");
         assert!(help.contains("Retain per-PlayItem"), "debug option should be described");
-        assert!(help.contains("Skip final assembled TrueHD"), "validation-skip option should be described");
+        assert!(help.contains("Skip final TrueHD parser/decoder validation"), "validation-skip option should be described: {help}");
     }
 
     #[test]
