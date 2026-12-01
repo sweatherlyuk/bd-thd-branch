@@ -49,57 +49,81 @@ fn pes_timing(segments: &[PesSegment], offset: usize) -> (Option<u64>, Option<i6
         .unwrap_or((None, None))
 }
 
+#[derive(Debug, Clone, Default)]
+struct FramePtsAssignment {
+    pts_90khz_subticks: Option<i64>,
+    provenance: Option<String>,
+    anchor_pes_index: Option<usize>,
+    anchor_elementary_offset: Option<u64>,
+    anchor_unwrapped_pts_90khz: Option<i64>,
+    anchor_frame_delta: Option<i64>,
+}
+
 fn assign_frame_pts(
     offsets: &[usize],
     durations: &[Option<i64>],
     segments: &[PesSegment],
     initial_prefix_bytes: usize,
-) -> Result<Vec<Option<i64>>> {
+) -> Result<Vec<FramePtsAssignment>> {
     ensure!(offsets.len() == durations.len(), "frame offset/duration arrays differ in length");
-    let mut result = Vec::with_capacity(offsets.len());
+    let mut result = vec![FramePtsAssignment::default(); offsets.len()];
     let mut next_pts: Option<i128> = None;
-    for (&offset, &duration) in offsets.iter().zip(durations) {
-        // PES segments are ordered by elementary-stream position. Use a
-        // binary search for exact PES-boundary anchors instead of rescanning
-        // every PES segment for every frame.
-        let prefix_anchor = (initial_prefix_bytes > 0
-            && initial_prefix_bytes as u64 == offset as u64)
-            .then(|| segments.first())
+    let mut active_anchor: Option<(usize, usize, i64, &'static str)> = None;
+
+    for (frame_index, (&offset, &duration)) in offsets.iter().zip(durations).enumerate() {
+        let prefix_anchor = (initial_prefix_bytes > 0 && initial_prefix_bytes == offset)
+            .then(|| segments.first().map(|segment| (0usize, segment)))
             .flatten()
-            .filter(|segment| {
-                segment.elementary_start == 0 && segment.unwrapped_pts_90khz.is_some()
-            });
-        let exact_index =
-            segments.partition_point(|segment| segment.elementary_start < offset as u64);
-        let exact_anchor = segments
-            .get(exact_index)
-            .filter(|segment| {
-                segment.elementary_start == offset as u64
-                    && segment.unwrapped_pts_90khz.is_some()
-            });
-        if let Some(anchor) = prefix_anchor.or(exact_anchor) {
-            next_pts = anchor.unwrapped_pts_90khz.map(|pts| {
-                i128::from(pts) * i128::from(crate::PTS_SUBTICKS_PER_TICK)
-            });
+            .filter(|(_, segment)| segment.elementary_start == 0 && segment.unwrapped_pts_90khz.is_some());
+        let exact_index = segments.partition_point(|segment| segment.elementary_start < offset as u64);
+        let exact_anchor = segments.get(exact_index)
+            .filter(|segment| segment.elementary_start == offset as u64 && segment.unwrapped_pts_90khz.is_some())
+            .map(|segment| (exact_index, segment));
+        if let Some((pes_index, anchor)) = prefix_anchor.or(exact_anchor) {
+            let anchor_pts = anchor.unwrapped_pts_90khz.expect("filtered above");
+            next_pts = Some(i128::from(anchor_pts) * i128::from(crate::PTS_SUBTICKS_PER_TICK));
+            active_anchor = Some((frame_index, pes_index, anchor_pts,
+                if prefix_anchor.is_some() { "initial_timestamp_prefix" } else { "pes_payload_start" }));
         }
-        let current = next_pts;
-        result.push(match current {
-            Some(value) => Some(i64::try_from(value)
-                .map_err(|_| anyhow::anyhow!("frame PTS exceeds signed 64-bit sub-tick range"))?),
-            None => None,
-        });
-        next_pts = match (current, duration) {
+
+        if let Some(value) = next_pts {
+            result[frame_index].pts_90khz_subticks = Some(i64::try_from(value)
+                .map_err(|_| anyhow::anyhow!("frame PTS exceeds signed 64-bit sub-tick range"))?);
+            if let Some((anchor_frame, pes_index, anchor_pts, kind)) = active_anchor {
+                result[frame_index].provenance = Some(if frame_index == anchor_frame {
+                    kind.to_string()
+                } else {
+                    "forward_propagated_from_anchor".to_string()
+                });
+                result[frame_index].anchor_pes_index = Some(pes_index);
+                result[frame_index].anchor_elementary_offset = Some(segments[pes_index].elementary_start);
+                result[frame_index].anchor_unwrapped_pts_90khz = Some(anchor_pts);
+                result[frame_index].anchor_frame_delta = Some(frame_index as i64 - anchor_frame as i64);
+            }
+        }
+        next_pts = match (next_pts, duration) {
             (Some(value), Some(duration)) => Some(value + i128::from(duration)),
             _ => None,
         };
+        if duration.is_none() { active_anchor = None; }
     }
-    if let Some(first_anchor) = result.iter().position(Option::is_some) {
+
+    // If the first usable anchor occurs after the first AU, back-propagate only
+    // across a contiguous run with known decoded durations and retain its provenance.
+    if let Some(first_anchor) = result.iter().position(|assignment| assignment.pts_90khz_subticks.is_some()) {
+        let anchor_meta = result[first_anchor].clone();
         for index in (0..first_anchor).rev() {
-            let Some(next_pts) = result[index + 1] else { break };
+            let Some(next_pts) = result[index + 1].pts_90khz_subticks else { break };
             let Some(duration) = durations[index] else { break };
             let previous = i128::from(next_pts) - i128::from(duration);
-            result[index] = Some(i64::try_from(previous)
+            result[index].pts_90khz_subticks = Some(i64::try_from(previous)
                 .map_err(|_| anyhow::anyhow!("back-propagated frame PTS exceeds signed 64-bit sub-tick range"))?);
+            result[index].provenance = Some("back_propagated_from_anchor".into());
+            result[index].anchor_pes_index = anchor_meta.anchor_pes_index;
+            result[index].anchor_elementary_offset = anchor_meta.anchor_elementary_offset;
+            result[index].anchor_unwrapped_pts_90khz = anchor_meta.anchor_unwrapped_pts_90khz;
+            result[index].anchor_frame_delta = Some(index as i64 - first_anchor as i64
+                + anchor_meta.anchor_frame_delta.unwrap_or(0));
         }
     }
     Ok(result)
@@ -237,12 +261,20 @@ pub fn split_mixed_clip(data: &[u8], pes_segments: &[PesSegment]) -> Result<Mixe
         let mut decoded_samples = None;
         let mut sample_rate_hz = None;
         let mut presentation_sample_start = None;
+        let mut pcm_head = Vec::new();
+        let mut pcm_tail = Vec::new();
+        let mut pcm_channel_count = None;
         match parser.parse_recovering(&frame) {
             Some(au) => match decoder.decode_presentation(&au, 0) {
                 Ok(decoded) => {
                     decoded_samples = Some(decoded.sample_length);
                     sample_rate_hz = Some(decoded.sampling_frequency);
                     presentation_sample_start = Some(sample_cursor);
+                    pcm_channel_count = Some(decoded.channel_count);
+                    const PCM_EDGE_SAMPLES: usize = 64;
+                    pcm_head = decoded.pcm_data.iter().take(PCM_EDGE_SAMPLES).copied().collect();
+                    pcm_tail = decoded.pcm_data.iter().rev().take(PCM_EDGE_SAMPLES).copied().collect();
+                    pcm_tail.reverse();
                     sample_cursor = sample_cursor.saturating_add(decoded.sample_length as u64);
                 }
                 Err(_) => truehd_decode_errors += 1,
@@ -268,6 +300,14 @@ pub fn split_mixed_clip(data: &[u8], pes_segments: &[PesSegment]) -> Result<Mixe
             presentation_sample_start,
             pts_90khz_subticks: None,
             duration_90khz_subticks: duration,
+            pts_provenance: None,
+            pts_anchor_pes_index: None,
+            pts_anchor_elementary_offset: None,
+            pts_anchor_unwrapped_90khz: None,
+            pts_anchor_frame_delta: None,
+            pcm_head,
+            pcm_tail,
+            pcm_channel_count,
         });
         truehd_bytes.extend_from_slice(&frame.data);
         expected_filtered_offset = filtered_end;
@@ -284,8 +324,13 @@ pub fn split_mixed_clip(data: &[u8], pes_segments: &[PesSegment]) -> Result<Mixe
     let truehd_durations: Vec<Option<i64>> = truehd_access_units.iter()
         .map(|frame| frame.duration_90khz_subticks).collect();
     let truehd_pts = assign_frame_pts(&truehd_offsets, &truehd_durations, pes_segments, timestamp_prefix_bytes)?;
-    for (frame, pts) in truehd_access_units.iter_mut().zip(truehd_pts) {
-        frame.pts_90khz_subticks = pts;
+    for (frame, assignment) in truehd_access_units.iter_mut().zip(truehd_pts) {
+        frame.pts_90khz_subticks = assignment.pts_90khz_subticks;
+        frame.pts_provenance = assignment.provenance;
+        frame.pts_anchor_pes_index = assignment.anchor_pes_index;
+        frame.pts_anchor_elementary_offset = assignment.anchor_elementary_offset;
+        frame.pts_anchor_unwrapped_90khz = assignment.anchor_unwrapped_pts_90khz;
+        frame.pts_anchor_frame_delta = assignment.anchor_frame_delta;
     }
 
     for frame in &mut ac3_frames {
