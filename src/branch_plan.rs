@@ -351,6 +351,14 @@ mod tests {
             presentation_sample_start: Some(0),
             pts_90khz_subticks: Some(90_000 * PTS_SUBTICKS_PER_TICK),
             duration_90khz_subticks: Some(75 * PTS_SUBTICKS_PER_TICK),
+            pts_provenance: Some("pes_payload_start".into()),
+            pts_anchor_pes_index: Some(0),
+            pts_anchor_elementary_offset: Some(0),
+            pts_anchor_unwrapped_90khz: Some(90_000),
+            pts_anchor_frame_delta: Some(0),
+            pcm_head: Vec::new(),
+            pcm_tail: Vec::new(),
+            pcm_channel_count: None,
         };
         let timeline = truehd_timeline_from_frames("00001", 100, 200, &[frame.clone()]).unwrap();
         assert_eq!(timeline.frames.len(), 1);
