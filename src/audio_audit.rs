@@ -82,7 +82,6 @@ fn collect_changes(
         }
     }
     // Selected frames are intentionally omitted: this is a change-only report.
-    let _ = output_indices;
     changes
 }
 
