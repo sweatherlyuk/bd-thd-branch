@@ -14,7 +14,7 @@ pub struct SelectedTimestamp {
     pub pts_playlist_subticks: i64,
 }
 
-fn playlist_pts(timelines: &[PlayItemAudioTimeline], item_index: usize, frame_index: usize) -> Result<i64> {
+pub(crate) fn playlist_pts(timelines: &[PlayItemAudioTimeline], item_index: usize, frame_index: usize) -> Result<i64> {
     let timeline = timelines.get(item_index).context("timeline PlayItem index out of range")?;
     let frame = timeline.frames.get(frame_index).context("selected frame index out of range")?;
     let in_pts = i128::from(timeline.in_time_45khz) * 2 * i128::from(PTS_SUBTICKS_PER_TICK);
