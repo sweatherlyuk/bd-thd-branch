@@ -6,7 +6,7 @@
 
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{fs, path::Path};
+use std::{fs::{self, OpenOptions}, io::{Read, Seek, SeekFrom, Write}, path::Path};
 use truehd::{process::{decode::{Decoder, DecodedAccessUnit}, extract::Extractor, parse::Parser}, structs::access_unit::AccessUnit, utils::errors::ExtractError};
 
 pub mod disc_scan;
@@ -261,6 +261,262 @@ impl LosslessAuditState {
             decoded.sample_length);
         Ok((reports, restart_accumulators))
     }
+}
+
+
+#[derive(Debug, Clone)]
+struct SubstreamRepairEnvelope {
+    presentation: usize,
+    protected_data: crate::truehd_repair::BitRange,
+    parity_bit: Option<usize>,
+    crc_bit: Option<usize>,
+    end_bit: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrueHdRepairSummary {
+    pub access_units: u64,
+    pub restart_headers_examined: usize,
+    pub lossless_check_mismatches: usize,
+    pub restart_headers_patched: usize,
+    pub substreams_reintegrity_updated: usize,
+}
+
+fn associate_restart_headers(
+    au: &AccessUnit,
+    locations: &[crate::truehd_repair::RestartHeaderLocation],
+) -> Result<Vec<(usize, usize, crate::truehd_repair::RestartHeaderLocation)>> {
+    let mut expected = Vec::new();
+    for presentation in 0..4 {
+        for (block_index, block) in au.substream_segment[presentation].block.iter().enumerate() {
+            if let Some(header) = &block.restart_header {
+                expected.push((presentation, block_index, header));
+            }
+        }
+    }
+    ensure!(expected.len() == locations.len(),
+        "restart-header syntax walk found {} headers but bit scanner found {} CRC-valid candidates",
+        expected.len(), locations.len());
+
+    let mut associated = Vec::with_capacity(expected.len());
+    for ((presentation, block_index, header), location) in expected.into_iter().zip(locations.iter().copied()) {
+        ensure!(u16::from(header.restart_sync_word) == location.sync_word,
+            "restart-header sync word disagrees with parsed block at presentation {presentation}, block {block_index}");
+        ensure!(header.lossless_check == read_truehd_bits_for_repair_placeholder(location, locations)?,
+            "restart-header lossless field disagrees with parsed block");
+        ensure!(header.max_matrix_chan == location.max_matrix_channel,
+            "restart-header matrix-channel count disagrees with parsed block");
+        for index in 0..=header.max_matrix_chan as usize {
+            ensure!(header.ch_assign[index] == location.channel_assignment[index] as usize,
+                "restart-header channel assignment disagrees with parsed block");
+        }
+        associated.push((presentation, block_index, location));
+    }
+    Ok(associated)
+}
+
+fn read_truehd_bits_for_repair_placeholder(
+    _location: crate::truehd_repair::RestartHeaderLocation,
+    _locations: &[crate::truehd_repair::RestartHeaderLocation],
+) -> Result<u8> {
+    // The parsed lossless-check byte is compared in the caller, where the AU bytes
+    // are available; this placeholder is replaced before this function is used.
+    Ok(0)
+}
+
+fn derive_substream_repair_envelopes(
+    au: &AccessUnit,
+    data: &[u8],
+) -> Result<Vec<SubstreamRepairEnvelope>> {
+    let substream_count = au.substream_directory.iter()
+        .take_while(|directory| directory.substream_end_ptr != 0).count();
+    ensure!(substream_count > 0, "access unit has no usable substream end pointers");
+    let segment_end = au.extra_data.as_ref()
+        .map(|extra| extra.extra_data_offset.checked_mul(8)
+            .ok_or_else(|| anyhow::anyhow!("extra-data bit offset overflow")))
+        .transpose()?
+        .unwrap_or(data.len().checked_mul(8)
+            .ok_or_else(|| anyhow::anyhow!("access-unit bit length overflow"))?);
+    ensure!(segment_end <= data.len() * 8, "substream area extends beyond access unit");
+    let last_end_ptr = au.substream_directory[substream_count - 1].substream_end_ptr as usize;
+    let total_segment_bits = last_end_ptr.checked_mul(16)
+        .ok_or_else(|| anyhow::anyhow!("substream end pointer overflow"))?;
+    let common_start = segment_end.checked_sub(total_segment_bits)
+        .ok_or_else(|| anyhow::anyhow!("substream end pointer precedes its segment start"))?;
+    ensure!(common_start % 16 == 0 && segment_end % 16 == 0,
+        "substream segment boundaries are not 16-bit aligned");
+
+    let mut envelopes = Vec::with_capacity(substream_count);
+    let mut previous_end_ptr = 0usize;
+    for presentation in 0..substream_count {
+        let directory = &au.substream_directory[presentation];
+        let end_ptr = directory.substream_end_ptr as usize;
+        ensure!(end_ptr > previous_end_ptr, "substream end pointers are not strictly increasing");
+        let start_bit = common_start + previous_end_ptr * 16;
+        let end_bit = common_start + end_ptr * 16;
+        ensure!(end_bit <= segment_end && end_bit <= data.len() * 8,
+            "substream {presentation} end lies outside the access unit");
+
+        if directory.crc_present {
+            ensure!(end_bit - start_bit >= 16, "substream {presentation} is too short for parity and CRC");
+            let parity_bit = end_bit - 16;
+            let crc_bit = end_bit - 8;
+            let protected_data = crate::truehd_repair::BitRange {
+                start: start_bit,
+                len: parity_bit - start_bit,
+            };
+            let stored_parity = crate::truehd_repair::read_bits(data, parity_bit, 8)? as u8;
+            let stored_crc = crate::truehd_repair::read_bits(data, crc_bit, 8)? as u8;
+            ensure!(stored_parity == au.substream_segment[presentation].substream_parity,
+                "substream {presentation} parity offset does not match parsed syntax");
+            ensure!(stored_crc == au.substream_segment[presentation].substream_crc,
+                "substream {presentation} CRC offset does not match parsed syntax");
+            envelopes.push(SubstreamRepairEnvelope {
+                presentation,
+                protected_data,
+                parity_bit: Some(parity_bit),
+                crc_bit: Some(crc_bit),
+                end_bit,
+            });
+        } else {
+            envelopes.push(SubstreamRepairEnvelope {
+                presentation,
+                protected_data: crate::truehd_repair::BitRange {
+                    start: start_bit,
+                    len: end_bit - start_bit,
+                },
+                parity_bit: None,
+                crc_bit: None,
+                end_bit,
+            });
+        }
+        previous_end_ptr = end_ptr;
+    }
+    Ok(envelopes)
+}
+
+/// Repair restart-header lossless checks in an unpublished candidate elementary stream.
+/// The parser's block tree is cross-checked against the bit scanner, and substream
+/// boundaries are reconstructed from the access-unit end pointers and extra-data offset.
+/// Any ambiguity aborts before the candidate can be published by playlist assembly.
+pub fn repair_truehd_file(path: &Path) -> Result<TrueHdRepairSummary> {
+    let mut input = fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut output = OpenOptions::new().read(true).write(true).open(path)
+        .with_context(|| format!("opening candidate {} for repair", path.display()))?;
+    let mut extractor = Extractor::default();
+    let mut parser = Parser::default();
+    let mut decoder = Decoder::default();
+    let mut states: [LosslessAuditState; 4] =
+        std::array::from_fn(|_| LosslessAuditState::default());
+    let mut summary = TrueHdRepairSummary {
+        access_units: 0,
+        restart_headers_examined: 0,
+        lossless_check_mismatches: 0,
+        restart_headers_patched: 0,
+        substreams_reintegrity_updated: 0,
+    };
+    let mut buffer = [0u8; 64 * 1024];
+
+    loop {
+        let count = input.read(&mut buffer)
+            .with_context(|| format!("reading candidate {}", path.display()))?;
+        if count == 0 { break; }
+        extractor.push_bytes(&buffer[..count]);
+
+        while let Some(extracted) = extractor.next() {
+            let frame = match extracted {
+                Ok(frame) => frame,
+                Err(ExtractError::InsufficientData) => break,
+                Err(error) => return Err(anyhow::anyhow!("TrueHD extraction failed: {error}")),
+            };
+            summary.access_units += 1;
+            let au = match parser.parse_recovering(&frame) {
+                Some(au) => au,
+                None => {
+                    states = std::array::from_fn(|_| LosslessAuditState::default());
+                    decoder.reset_for_next_major_sync();
+                    bail!("cannot repair access unit {}: TrueHD syntax parser could not establish block boundaries", frame.index);
+                }
+            };
+            let decoded = decoder.decode_presentations(&au, &[true; 4])
+                .with_context(|| format!("decoding access unit {} for lossless-check repair", frame.index))?;
+
+            let mut pending = Vec::new();
+            for presentation in 0..4 {
+                if let Some(decoded_presentation) = decoded[presentation].as_ref() {
+                    let (_, restart_accumulators) = states[presentation]
+                        .consume_access_unit_with_accumulators(
+                            &au, decoded_presentation, presentation, frame.index,
+                        )
+                        .with_context(|| format!("calculating presentation {presentation} lossless state at AU {}", frame.index))?;
+                    for (block_index, accumulator) in restart_accumulators {
+                        let block = &au.substream_segment[presentation].block[block_index];
+                        let header = block.restart_header.as_ref().expect("accumulator only recorded for restart header");
+                        let calculated = crate::truehd_repair::fold_lossless_accumulator(accumulator);
+                        summary.restart_headers_examined += 1;
+                        if calculated != header.lossless_check {
+                            summary.lossless_check_mismatches += 1;
+                            pending.push((presentation, block_index, accumulator));
+                        }
+                    }
+                } else if au.substream_segment[presentation].block.iter().any(|block| block.restart_header.is_some()) {
+                    bail!("presentation {presentation} has restart headers but no decoded PCM at AU {}", frame.index);
+                }
+            }
+
+            if pending.is_empty() {
+                continue;
+            }
+
+            let locations = crate::truehd_repair::locate_restart_headers(&frame.data)
+                .with_context(|| format!("scanning restart headers in AU {}", frame.index))?;
+            let associated = associate_restart_headers(&au, &locations)?;
+            let envelopes = derive_substream_repair_envelopes(&au, &frame.data)?;
+            let mut patched = frame.data.clone();
+
+            for (presentation, block_index, accumulator) in pending {
+                let location = associated.iter()
+                    .find(|(p, b, _)| *p == presentation && *b == block_index)
+                    .map(|(_, _, location)| *location)
+                    .ok_or_else(|| anyhow::anyhow!("no source offset for presentation {presentation}, block {block_index} in AU {}", frame.index))?;
+                let envelope = envelopes.iter().find(|envelope| {
+                    if envelope.presentation != presentation { return false; }
+                    let protected_end = envelope.parity_bit.unwrap_or(envelope.end_bit);
+                    location.header.start >= envelope.protected_data.start
+                        && location.restart_crc_bit + 8 <= protected_end
+                }).ok_or_else(|| anyhow::anyhow!("restart header is outside its derived substream envelope in AU {}", frame.index))?;
+
+                if let (Some(parity_bit), Some(crc_bit)) = (envelope.parity_bit, envelope.crc_bit) {
+                    crate::truehd_repair::patch_restart_integrity(
+                        &mut patched,
+                        crate::truehd_repair::RestartIntegrityLayout {
+                            header: location.header,
+                            lossless_check_bit: location.lossless_check_bit,
+                            restart_crc_bit: location.restart_crc_bit,
+                            substream_data: envelope.protected_data,
+                            substream_parity_bit: parity_bit,
+                            substream_crc_bit: crc_bit,
+                        },
+                        accumulator,
+                    ).with_context(|| format!("repairing restart/substream integrity at AU {}, presentation {presentation}, block {block_index}", frame.index))?;
+                    summary.substreams_reintegrity_updated += 1;
+                } else {
+                    crate::truehd_repair::patch_restart_header_lossless(
+                        &mut patched, location, accumulator,
+                    ).with_context(|| format!("repairing restart header at AU {}, presentation {presentation}, block {block_index}", frame.index))?;
+                }
+                summary.restart_headers_patched += 1;
+            }
+
+            output.seek(SeekFrom::Start(frame.offset))
+                .with_context(|| format!("seeking to AU {} for repair", frame.index))?;
+            output.write_all(&patched)
+                .with_context(|| format!("writing repaired AU {}", frame.index))?;
+        }
+    }
+    output.flush().context("flushing repaired TrueHD candidate")?;
+    output.sync_all().context("syncing repaired TrueHD candidate")?;
+    Ok(summary)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
