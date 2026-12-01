@@ -22,6 +22,7 @@ pub mod assemble;
 pub mod playlist_build;
 pub mod audio_audit;
 pub mod mkv_timecodes;
+pub mod truehd_repair;
 pub use playlist_build::{build_playlist_candidates, BuiltPlayItemReport, PlaylistBuildReport};
 pub use assemble::{
     assemble_interleaved_track, assemble_interleaved_track_to_writer, assemble_selected_track, assemble_selected_track_to_writer, AssembledInterleavedTrack,
@@ -36,6 +37,7 @@ pub use clpi::{discover_truehd_pids, parse_clpi, truehd_pids, ClpiInfo, ClpiProg
 pub use clpi_cpi::{parse_cpi, AccessPoint, CpiInfo, EpCoarseEntry, EpFineEntry, EpMap};
 pub use mpls_stn::PlaylistStream;
 pub use disc_scan::{scan_disc_folder, DiscScanReport, DiscPlayItemReport};
+pub use truehd_repair::{accumulate_lossless_samples, crc8_bits, fold_lossless_accumulator, patch_restart_integrity, read_bits as read_truehd_bits, substream_parity, write_bits as write_truehd_bits, BitRange as TrueHdBitRange, LosslessSample as TrueHdLosslessSample, RestartIntegrityLayout as TrueHdRestartIntegrityLayout};
 
 pub const MPLS_TIMEBASE: u64 = 45_000;
 
