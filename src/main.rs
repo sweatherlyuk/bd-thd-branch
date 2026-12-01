@@ -597,7 +597,7 @@ fn run() -> Result<()> {
                     report.truehd_lossless_check_count.unwrap_or(0),
                     report.truehd_lossless_check_mismatch_count.unwrap_or(0));
                 if let Some(repaired) = report.truehd_restart_headers_repaired {
-                    println!("TrueHD restart headers repaired: {repaired} ({} substream integrity envelopes recalculated; {} mismatches before repair)",
+                    println!("TrueHD restart headers repaired: {repaired} ({} substream integrity recalculations; {} mismatches before repair)",
                         report.truehd_substreams_reintegrity_updated.unwrap_or(0),
                         report.truehd_lossless_check_mismatches_before_repair.unwrap_or(0));
                 }
