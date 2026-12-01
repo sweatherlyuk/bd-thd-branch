@@ -40,6 +40,8 @@ pub struct BranchBoundaryFrameDiagnostic {
     pub pts_90khz_subticks: i64,
     pub duration_90khz_subticks: i64,
     pub selected_for_output: bool,
+    pub containing_pes_pts_90khz: Option<u64>,
+    pub containing_pes_unwrapped_pts_90khz: Option<i64>,
     pub pts_provenance: Option<String>,
     pub pts_anchor_pes_index: Option<usize>,
     pub pts_anchor_elementary_offset: Option<u64>,
@@ -326,6 +328,8 @@ fn build_truehd_branch_timing_diagnostics(
             pts_90khz_subticks: source.pts_90khz_subticks,
             duration_90khz_subticks: source.duration_90khz_subticks,
             selected_for_output: selection.selected_frame_indices.contains(&frame_index),
+            containing_pes_pts_90khz: source.containing_pes_pts_90khz,
+            containing_pes_unwrapped_pts_90khz: source.containing_pes_unwrapped_pts_90khz,
             pts_provenance: source.pts_provenance.clone(),
             pts_anchor_pes_index: source.pts_anchor_pes_index,
             pts_anchor_elementary_offset: source.pts_anchor_elementary_offset,
@@ -393,7 +397,7 @@ fn write_truehd_branch_timing_csv(
     path: &Path,
 ) -> Result<()> {
     let mut csv = String::from(
-        "outgoing_play_item,incoming_play_item,outgoing_clip_id,incoming_clip_id,connection_condition,out_time_45khz,in_time_45khz,frame_role,frame_index,source_offset,byte_len,pts_90khz_subticks,duration_90khz_subticks,selected_for_output,a_m_90khz_subticks,b_n_90khz_subticks,outgoing_excess_90khz_subticks,incoming_excess_90khz_subticks,total_excess_before_90khz_subticks,total_excess_after_90khz_subticks,decision\n"
+        "outgoing_play_item,incoming_play_item,outgoing_clip_id,incoming_clip_id,connection_condition,out_time_45khz,in_time_45khz,frame_role,frame_index,source_offset,byte_len,pts_90khz_subticks,duration_90khz_subticks,selected_for_output,containing_pes_pts_90khz,containing_pes_unwrapped_pts_90khz,pts_provenance,pts_anchor_pes_index,pts_anchor_elementary_offset,pts_anchor_unwrapped_90khz,pts_anchor_frame_delta,a_m_90khz_subticks,b_n_90khz_subticks,outgoing_excess_90khz_subticks,incoming_excess_90khz_subticks,total_excess_before_90khz_subticks,total_excess_after_90khz_subticks,decision\n"
     );
     for d in diagnostics {
         for (role, f) in [
@@ -403,11 +407,18 @@ fn write_truehd_branch_timing_csv(
             ("incoming_next", &d.incoming_next),
         ] {
             csv.push_str(&format!(
-                "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},\"{}\"\n",
+                "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},\"{}\"\n",
                 d.outgoing_play_item, d.incoming_play_item, d.outgoing_clip_id, d.incoming_clip_id,
                 d.connection_condition, d.outgoing_out_time_45khz, d.incoming_in_time_45khz,
                 role, f.frame_index, f.source_offset, f.byte_len, f.pts_90khz_subticks,
                 f.duration_90khz_subticks, f.selected_for_output,
+                f.containing_pes_pts_90khz.map(|v| v.to_string()).unwrap_or_default(),
+                f.containing_pes_unwrapped_pts_90khz.map(|v| v.to_string()).unwrap_or_default(),
+                f.pts_provenance.as_deref().unwrap_or(""),
+                f.pts_anchor_pes_index.map(|v| v.to_string()).unwrap_or_default(),
+                f.pts_anchor_elementary_offset.map(|v| v.to_string()).unwrap_or_default(),
+                f.pts_anchor_unwrapped_90khz.map(|v| v.to_string()).unwrap_or_default(),
+                f.pts_anchor_frame_delta.map(|v| v.to_string()).unwrap_or_default(),
                 d.a_m_90khz_subticks.map(|v| v.to_string()).unwrap_or_default(),
                 d.b_n_90khz_subticks.map(|v| v.to_string()).unwrap_or_default(),
                 d.outgoing_excess_90khz_subticks.map(|v| v.to_string()).unwrap_or_default(),
