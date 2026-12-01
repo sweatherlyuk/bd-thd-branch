@@ -286,13 +286,13 @@ pub struct TrueHdStreamValidator {
     extractor: Extractor,
     parser: Parser,
     decoder: Decoder,
-    presentation: usize,
+    presentation: Option<usize>,
     access_units: u64,
     total_decoded_samples: u64,
     sample_rate: Option<u32>,
     parse_errors: usize,
     decode_errors: usize,
-    lossless_state: LosslessAuditState,
+    lossless_states: [LosslessAuditState; 4],
     lossless_check_count: usize,
     lossless_check_mismatch_count: usize,
 }
@@ -300,6 +300,15 @@ pub struct TrueHdStreamValidator {
 impl TrueHdStreamValidator {
     pub fn new(presentation: usize) -> Result<Self> {
         ensure!(presentation < 4, "presentation must be 0..=3");
+        Self::with_presentations(Some(presentation))
+    }
+
+    /// Validate every presentation declared by the stream.
+    pub fn new_all_presentations() -> Result<Self> {
+        Self::with_presentations(None)
+    }
+
+    fn with_presentations(presentation: Option<usize>) -> Result<Self> {
         Ok(Self {
             extractor: Extractor::default(),
             parser: Parser::default(),
@@ -310,7 +319,7 @@ impl TrueHdStreamValidator {
             sample_rate: None,
             parse_errors: 0,
             decode_errors: 0,
-            lossless_state: LosslessAuditState::default(),
+            lossless_states: std::array::from_fn(|_| LosslessAuditState::default()),
             lossless_check_count: 0,
             lossless_check_mismatch_count: 0,
         })
@@ -333,33 +342,47 @@ impl TrueHdStreamValidator {
             };
             self.access_units += 1;
             match self.parser.parse_recovering(&frame) {
-                Some(au) => match self.decoder.decode_presentation(&au, self.presentation) {
-                    Ok(decoded) => {
-                        self.total_decoded_samples = self.total_decoded_samples
-                            .saturating_add(decoded.sample_length as u64);
-                        self.sample_rate = Some(decoded.sampling_frequency);
-                        match self.lossless_state.consume_access_unit(
-                            &au, &decoded, self.presentation, self.access_units - 1,
-                        ) {
-                            Ok(checks) => {
-                                self.lossless_check_count += checks.len();
-                                self.lossless_check_mismatch_count += checks.iter()
-                                    .filter(|check| check.status == "mismatch").count();
-                            }
-                            Err(_) => {
-                                self.decode_errors += 1;
-                                self.lossless_state = LosslessAuditState::default();
+                Some(au) => {
+                    let decoded = if let Some(presentation) = self.presentation {
+                        self.decoder.decode_presentation(&au, presentation)
+                            .map(|value| vec![(presentation, value)])
+                    } else {
+                        self.decoder.decode_presentations(&au, &[true; 4]).map(|all| {
+                            all.into_iter().enumerate()
+                                .filter_map(|(presentation, decoded)| decoded.map(|value| (presentation, value)))
+                                .collect::<Vec<_>>()
+                        })
+                    };
+                    match decoded {
+                        Ok(decoded_units) if !decoded_units.is_empty() => {
+                            for (presentation, decoded) in decoded_units {
+                                self.total_decoded_samples = self.total_decoded_samples
+                                    .saturating_add(decoded.sample_length as u64);
+                                self.sample_rate = Some(decoded.sampling_frequency);
+                                match self.lossless_states[presentation].consume_access_unit(
+                                    &au, &decoded, presentation, self.access_units - 1,
+                                ) {
+                                    Ok(checks) => {
+                                        self.lossless_check_count += checks.len();
+                                        self.lossless_check_mismatch_count += checks.iter()
+                                            .filter(|check| check.status == "mismatch").count();
+                                    }
+                                    Err(_) => {
+                                        self.decode_errors += 1;
+                                        self.lossless_states[presentation] = LosslessAuditState::default();
+                                    }
+                                }
                             }
                         }
+                        Ok(_) | Err(_) => {
+                            self.decode_errors += 1;
+                            self.lossless_states = std::array::from_fn(|_| LosslessAuditState::default());
+                        }
                     }
-                    Err(_) => {
-                        self.decode_errors += 1;
-                        self.lossless_state = LosslessAuditState::default();
-                    },
-                },
+                }
                 None => {
                     self.parse_errors += 1;
-                    self.lossless_state = LosslessAuditState::default();
+                    self.lossless_states = std::array::from_fn(|_| LosslessAuditState::default());
                     self.decoder.reset_for_next_major_sync();
                 }
             }
