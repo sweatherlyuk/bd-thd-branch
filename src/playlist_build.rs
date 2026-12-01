@@ -407,7 +407,7 @@ fn write_truehd_branch_timing_csv(
             ("incoming_next", &d.incoming_next),
         ] {
             csv.push_str(&format!(
-                "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},\"{}\"\n",
+                "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},\"{}\"\\n",
                 d.outgoing_play_item, d.incoming_play_item, d.outgoing_clip_id, d.incoming_clip_id,
                 d.connection_condition, d.outgoing_out_time_45khz, d.incoming_in_time_45khz,
                 role, f.frame_index, f.source_offset, f.byte_len, f.pts_90khz_subticks,
@@ -926,7 +926,7 @@ pub fn build_playlist_candidates(
         truehd_mkvmerge_sync_ms: truehd_sync,
         ac3_mkvmerge_sync_ms: ac3_sync,
         mkvmerge_command,
-        warning: "candidate streams only: automatic TrueHD restart-header/lossless-check repair and post-repair decoding are performed when mismatches are found; reference PCM comparison and player interoperability have not been validated; interleaved elementary-stream ordering is timestamp-derived and has not yet been validated against a real-disc reference stream".to_string(),
+        warning: "candidate streams only: TrueHD splice PCM edge metrics are now reported for each selected boundary, but they are not a perceptual/player-level pass/fail oracle; reference-disc and player interoperability have not been validated; interleaved elementary-stream ordering is timestamp-derived and has not yet been validated against a real-disc reference stream".to_string(),
         audio_audit_json: audio_audit_json_path.display().to_string(),
         audio_audit_csv: audio_audit_csv_path.display().to_string(),
         truehd_timecodes,
