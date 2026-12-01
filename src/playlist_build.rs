@@ -114,6 +114,8 @@ pub struct PlaylistBuildReport {
     pub truehd_parse_errors: Option<usize>,
     /// `None` means inspection was skipped (normal non-debug processing).
     pub truehd_decode_errors: Option<usize>,
+    pub truehd_lossless_check_count: Option<usize>,
+    pub truehd_lossless_check_mismatch_count: Option<usize>,
     pub ac3_crc_valid: Option<bool>,
     pub ac3_decode_check: Option<CodecDecodeCheck>,
     pub truehd_timeline_continuity: TimelineContinuityCheck,
@@ -549,6 +551,8 @@ pub fn build_playlist_candidates(
         truehd_validation_elapsed_ms,
         truehd_parse_errors: truehd_validation.as_ref().map(|report| report.parse_errors),
         truehd_decode_errors: truehd_validation.as_ref().map(|report| report.decode_errors),
+        truehd_lossless_check_count: truehd_validation.as_ref().map(|report| report.lossless_check_count),
+        truehd_lossless_check_mismatch_count: truehd_validation.as_ref().map(|report| report.lossless_check_mismatch_count),
         ac3_crc_valid,
         ac3_decode_check,
         truehd_timeline_continuity,
