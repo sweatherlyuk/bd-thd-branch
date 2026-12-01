@@ -239,6 +239,15 @@ mod tests {
     }
 
     #[test]
+    fn accumulates_pcm_using_matrix_to_output_channel_assignment() {
+        let pcm = [[0x123456, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]];
+        let assignment = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut accumulator = 0;
+        accumulate_decoded_pcm(&mut accumulator, &pcm, &assignment, 1).unwrap();
+        assert_eq!(accumulator, 0x00ff_ffff ^ (0x123456u32 << 1));
+    }
+
+    #[test]
     fn locates_and_repairs_crc_valid_restart_header() {
         let mut data = [0u8; 17];
         let mut p = 0usize;
@@ -482,5 +491,34 @@ pub fn patch_restart_header_lossless(
     let crc = crc8_bits(&staged, location.header, 0x00, 0x1d)?;
     write_bits(&mut staged, location.restart_crc_bit, 8, u64::from(crc))?;
     data.copy_from_slice(&staged);
+    Ok(())
+}
+
+
+/// Accumulate the TrueHD lossless check from decoded, output-shifted PCM.
+/// PCM is sample-major with output channels in their assigned positions;
+/// channel_assignment[matrix_channel] maps each matrix channel to that
+/// output channel. The caller supplies samples since the last restart header.
+pub fn accumulate_decoded_pcm(
+    accumulator: &mut u32,
+    pcm: &[[i32; 16]],
+    channel_assignment: &[u8; 16],
+    max_matrix_channel: u8,
+) -> Result<()> {
+    ensure!(max_matrix_channel < 16, "matrix channel index exceeds 15");
+    let mut seen = 0u16;
+    for &channel in &channel_assignment[..=max_matrix_channel as usize] {
+        ensure!(channel <= max_matrix_channel, "channel assignment exceeds matrix channel range");
+        let bit = 1u16 << channel;
+        ensure!(seen & bit == 0, "channel assignment is not a permutation");
+        seen |= bit;
+    }
+    for sample in pcm {
+        for matrix_channel in 0..=max_matrix_channel as usize {
+            let output_channel = channel_assignment[matrix_channel] as usize;
+            let value = (sample[output_channel] as u32) & 0x00ff_ffff;
+            *accumulator ^= value.wrapping_shl((matrix_channel & 7) as u32);
+        }
+    }
     Ok(())
 }
