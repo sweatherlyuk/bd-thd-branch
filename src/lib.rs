@@ -638,7 +638,7 @@ impl TrueHdStreamValidator {
                                     Ok(checks) => {
                                         self.lossless_check_count += checks.len();
                                         self.lossless_check_mismatch_count += checks.iter()
-                                            .filter(|check| check.status == "mismatch").count();
+                                            .filter(|check| check.expected != check.calculated).count();
                                     }
                                     Err(_) => {
                                         self.decode_errors += 1;
