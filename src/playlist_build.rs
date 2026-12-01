@@ -310,7 +310,7 @@ fn build_truehd_pcm_boundary_diagnostics(
             incoming_selected_frame_index: in_frame_idx,
             sample_rate_hz,
             channel_count,
-            sample_window_per_side: 64,
+            sample_window_per_side: 16,
             per_channel_seam_delta,
             seam_peak_abs_delta: seam_peak,
             seam_rms_delta: seam_rms,
@@ -652,7 +652,7 @@ pub fn build_playlist_candidates(
     let truehd_pcm_boundary = build_truehd_pcm_boundary_diagnostics(&truehd_timelines, &truehd_plan, &truehd_pcm_edges);
     let truehd_pcm_boundary_json_path = output_dir.join("truehd-pcm-boundary.json");
     crate::write_json(&serde_json::json!({
-        "note": "PCM samples were decoded in source-clip AU order with the TrueHD decoder state carried through each clip. For every AU, compact first/last sample and 64-sample local-variation summaries are retained; the report includes the actual outgoing-last and incoming-first 16-slot matrix sample vectors, their signed per-matrix-channel deltas, and local variation context. Matrix channels are not speaker-remapped. This is a waveform diagnostic, not a perceptual or player-level pass/fail oracle.",
+        "note": "PCM samples were decoded in source-clip AU order with the TrueHD decoder state carried through each clip. For every AU, compact first/last sample and 16-sample local-variation summaries are retained; the report includes the actual outgoing-last and incoming-first 16-slot matrix sample vectors, their signed per-matrix-channel deltas, and local variation context. Matrix channels are not speaker-remapped. This is a waveform diagnostic, not a perceptual or player-level pass/fail oracle.",
         "connections": &truehd_pcm_boundary
     }), &truehd_pcm_boundary_json_path)?;
     let truehd_branch_timing_json_path = output_dir.join("truehd-branch-timing.json");
