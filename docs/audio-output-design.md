@@ -17,7 +17,10 @@ Per-PlayItem intermediate files (`.es`, per-clip `.thd`/`.ac3`, and PES/PlayItem
 Use `bd-thd-branch process --help` for the command's generated help, including descriptions for `--debug`, `--skip-output-file-validation`, `--pes-prefix`, and `--json`.
 
 - Final playlist TrueHD parser/decoder inspection is enabled by default. `--skip-output-file-validation` skips that final pass only; it does not disable earlier demux, transport, framing, CRC, timing, or branch-selection checks.
-- AC-3 header/frame-size and CRC validation is performed while splitting and again on selected output frames. AC-3 is not yet independently decoded for decoded sample-count or PCM continuity validation.
+- AC-3 header/frame-size and CRC validation is performed while splitting and again on selected output frames. When FFmpeg is available on PATH, the assembled AC-3 output is also decoded to a null sink; JSON reports `passed`, `failed`, or `unavailable` with details.
+- Selected separate TrueHD and AC-3 timelines are audited for gaps and overlaps and their counts/largest values are reported. These checks are diagnostics and gap/overlap findings produce warnings rather than claiming a reference match.
+- Interleaved output reports its frame count and timestamp ordering as constructed by the timestamp-sorted assembler. This is not independent validation against a reference interleaved stream, nor a full decode of the mixed elementary stream.
+
 - Interleaved output is assembled from frame descriptors in reconstructed timestamp order. AC-3 CRC checks apply to selected AC-3 frames, but a full interleaved decoder/timeline audit is not implemented.
 - Timing and branch planning checks reject unresolved timing and known discontinuities as described above. They are conservative reconstruction checks, not reference-disc timing verification or PCM equivalence proof.
 
