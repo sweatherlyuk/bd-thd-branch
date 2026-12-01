@@ -1,9 +1,9 @@
 //! In-project TrueHD lossless-check and integrity-field primitives.
 //!
-//! This module separates PCM checksum calculation from bitstream rewriting.
-//! The module can locate CRC-valid restart headers and calculate the lossless
-//! accumulator from decoded PCM, but playlist-level AU/substream association is
-//! still required before these primitives can safely rewrite assembled streams.
+//! This module owns the TrueHD lossless accumulator, restart-header bit scanner,
+//! CRC/parity calculations, and transactional integrity-field patchers. The
+//! playlist layer cross-checks scanner results against parsed block order and
+//! derives substream envelopes before invoking these primitives.
 
 use anyhow::{ensure, Result};
 
