@@ -61,7 +61,7 @@ The required `--audio-layout` selects the final files:
 - `interleaved`: `playlist.interleaved.thd`, containing the selected TrueHD access units and AC-3 core frames ordered by reconstructed presentation timestamps. This mode requires an AC-3 core throughout the playlist.
 - `both`: all three files above (when an AC-3 core is present).
 
-Every `process` run also writes `audio-audit.json` and `audio-audit-changes.csv`. These are change-only reports: they list source TrueHD AUs and AC-3 frames omitted by PlayItem IN/OUT boundary trimming or by the seamless-branch selection plan, with PlayItem, clip, source frame index, source byte offset, PTS and reason. Frames retained unchanged are not listed, keeping the CSV small. In `interleaved` mode the changes identify the combined output; in `both` mode changes are reported against both the separate files and the interleaved file. The JSON summary includes source/output frame counts and each output's initial sync offset. Raw elementary streams do not embed per-frame PTS, and this audit does not claim that PTS values were rewritten.\n\nBy default, the output directory contains only the selected playlist-level audio file(s). Use `--json PATH` to explicitly write the build report; with `--debug` and no `--json`, it is written as `build-report.json`. Per-PlayItem `.es`, `.thd`, and optional `.ac3` files, plus `.pes.json`, `.item.json`, and `.split.json` diagnostic reports, are retained only when `--debug` is supplied:
+Every `process` run also writes `audio-audit.json` and `audio-audit-changes.csv`, plus MKVToolNix v2 timestamp sidecars for each audio output layout it creates (`playlist.truehd.timecodes.txt`, `playlist.ac3.timecodes.txt`, and/or `playlist.interleaved.timecodes.txt`). These are change-only reports: they list source TrueHD AUs and AC-3 frames omitted by PlayItem IN/OUT boundary trimming or by the seamless-branch selection plan, with PlayItem, clip, source frame index, source byte offset, PTS and reason. Frames retained unchanged are not listed, keeping the CSV small. In `interleaved` mode the changes identify the combined output; in `both` mode changes are reported against both the separate files and the interleaved file. The JSON summary includes source/output frame counts and each output's initial sync offset. Raw elementary streams do not embed per-frame PTS, and this audit does not claim that PTS values were rewritten.\n\nBy default, the output directory contains only the selected playlist-level audio file(s). Use `--json PATH` to explicitly write the build report; with `--debug` and no `--json`, it is written as `build-report.json`. Per-PlayItem `.es`, `.thd`, and optional `.ac3` files, plus `.pes.json`, `.item.json`, and `.split.json` diagnostic reports, are retained only when `--debug` is supplied:
 
 ```sh
 bd-thd-branch process /media/mydisc 00800 --output-dir process-output --audio-layout interleaved --debug
@@ -96,15 +96,15 @@ The build fails closed on ambiguous TrueHD PIDs, incomplete or unknown frame tim
 
 ### Mux with MKVToolNix
 
-For `separate` and `both`, read the `truehd_mkvmerge_sync_ms` and (if present) `ac3_mkvmerge_sync_ms` values from the report. For `interleaved`, use `interleaved_mkvmerge_sync_ms` and the single `playlist.interleaved.thd` input. The report includes a suggested command for the selected layout.
+For \`separate\` and \`both\`, use \`truehd_mkvmerge_sync_ms\`, \`ac3_mkvmerge_sync_ms\` (if present), and the generated \`playlist.truehd.timecodes.txt\` / \`playlist.ac3.timecodes.txt\`. For \`interleaved\`, use \`interleaved_mkvmerge_sync_ms\` with \`playlist.interleaved.timecodes.txt\`. The report includes a suggested command with these sidecars.
 
-```sh
+\`\`\`sh
 mkvmerge --timestamp-scale -1 -o output.mkv video.mkv \
-  --sync 0:<THD_SYNC_MS> playlist.thd \
-  --sync 0:<AC3_SYNC_MS> playlist.ac3
-```
+  --timestamps 0:playlist.truehd.timecodes.txt --sync 0:<THD_SYNC_MS> playlist.thd \
+  --timestamps 0:playlist.ac3.timecodes.txt --sync 0:<AC3_SYNC_MS> playlist.ac3
+\`\`\`
 
-Omit the AC-3 input if the report says no AC-3 core was present. For raw AC-3/TrueHD inputs the track ID is normally 0; confirm with `mkvmerge --identify` if needed. `--timestamp-scale -1` asks MKVToolNix to use audio sample precision even when a video track is present. MKVToolNix can derive audio packet timestamps from the codec bitstream; the reported `--sync` value preserves the first packet's offset relative to the first PlayItem IN point.
+Omit the AC-3 input and its timecode option if no AC-3 output was generated. For raw AC-3/TrueHD inputs the track ID is normally 0; confirm with \`mkvmerge --identify\` if needed. MKV v2 timecodes contain one millisecond timestamp per output audio packet, are normalized so the first packet is at 0 ms, and are derived by mapping each frame's reconstructed PTS relative to its PlayItem IN point onto cumulative MPLS PlayItem durations. The separate \`--sync\` value retains the first packet's offset relative to the first PlayItem IN point. The timestamp sidecar therefore overrides mkvmerge's inferred packet timing; it does not replace the \`--sync\` offset. Millisecond rounding can introduce up to 0.5 ms rounding error per timestamp. This mapping and mkvmerge packetization—especially the interleaved elementary stream—still need validation against real-disc samples.
 
 ### Lower-level workflow
 
