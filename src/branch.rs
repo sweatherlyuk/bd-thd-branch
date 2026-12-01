@@ -52,9 +52,11 @@ pub struct ConnectionSelection {
 /// - keep outgoing frame m only when A_m = 2*OUT_TIME - PTS[m] > 0;
 /// - add duration[m] - A_m to accumulated excess when m is kept;
 /// - keep incoming frame n only when B_n = 2*IN_TIME - PTS[n] < A_m and
-///   the updated accumulated excess fits within duration[n];
-/// - when incoming frame n is dropped, subtract its full duration from the
-///   candidate excess so the removal compensates the accumulated timeline excess.
+///   the further-updated accumulated excess is <= duration[n];
+/// - when incoming frame n is dropped, retain the updated excess from step (a).
+///
+/// This follows WO2017019674A1: a rejected incoming frame does not adjust the
+/// accumulated excess. Do not subtract the dropped frame duration here.
 ///
 /// The caller must provide exact frame PTS values. A PTS copied from the PES
 /// containing a frame is not automatically an exact frame PTS.
@@ -82,15 +84,14 @@ pub fn select_connection_frames(
     let total_after_outgoing = i128::from(total_excess_audio_90khz_subticks) + outgoing_excess;
     let candidate_total = total_after_outgoing + b_n;
     let process_incoming_first =
-        b_n < a_m && candidate_total < i128::from(incoming_first.duration_90khz_subticks);
-    // A dropped incoming AU is the compensation for excess carried into this
-    // splice. Subtracting its duration keeps the running value bounded; carrying
-    // the unadjusted candidate would make excess grow monotonically and cause
-    // subsequent boundaries to drop AUs indefinitely.
+        b_n < a_m && candidate_total <= i128::from(incoming_first.duration_90khz_subticks);
+    // Per WO2017019674A1, rejecting AF_n leaves the accumulated excess at the
+    // value established after the outgoing frame (step a). Only processing AF_n
+    // commits B_n to the accumulator; a dropped frame causes no adjustment.
     let total_after = if process_incoming_first {
         candidate_total
     } else {
-        candidate_total - i128::from(incoming_first.duration_90khz_subticks)
+        total_after_outgoing
     };
     let incoming_excess = if process_incoming_first { b_n } else { 0 };
 
@@ -153,7 +154,7 @@ mod tests {
     }
 
     #[test]
-    fn drops_incoming_first_when_candidate_excess_equals_frame_duration() {
+    fn keeps_incoming_first_when_candidate_excess_equals_frame_duration() {
         let scale = PTS_SUBTICKS_PER_TICK;
         let d = 75 * scale;
         let result = select_connection_frames(
@@ -170,36 +171,24 @@ mod tests {
             1 * scale,
         ).unwrap();
         assert!(result.process_outgoing_last);
-        assert!(!result.process_incoming_first);
-        assert_eq!(result.total_excess_after_90khz_subticks, 0);
+        assert!(result.process_incoming_first);
+        assert_eq!(result.total_excess_after_90khz_subticks, d);
     }
 
     #[test]
-    fn dropped_incoming_frames_compensate_excess_and_prevent_runaway() {
+    fn dropping_incoming_frame_does_not_adjust_post_outgoing_excess() {
         let scale = PTS_SUBTICKS_PER_TICK;
         let d = 75 * scale;
-        let mut excess = 0;
-        let mut drop_count = 0;
-        for _ in 0..12 {
-            let result = select_connection_frames(
-                1_000,
-                AudioFrameTiming {
-                    pts_90khz_subticks: 1_990 * scale,
-                    duration_90khz_subticks: d,
-                },
-                1_000,
-                AudioFrameTiming {
-                    pts_90khz_subticks: 2_000 * scale,
-                    duration_90khz_subticks: d,
-                },
-                excess,
-            ).unwrap();
-            if !result.process_incoming_first { drop_count += 1; }
-            excess = result.total_excess_after_90khz_subticks;
-            assert!(excess.abs() < 2 * d, "excess should stay bounded: {excess}");
-        }
-        assert!(drop_count > 0);
-        assert!(drop_count < 12, "must not get stuck dropping every boundary");
+        let result = select_connection_frames(
+            1_000,
+            AudioFrameTiming { pts_90khz_subticks: 2_005 * scale, duration_90khz_subticks: d },
+            1_000,
+            AudioFrameTiming { pts_90khz_subticks: 1_995 * scale, duration_90khz_subticks: d },
+            73 * scale,
+        ).unwrap();
+        assert!(!result.process_incoming_first);
+        // Outgoing frame m is not processed, so the post-step-(a) excess is 73.
+        assert_eq!(result.total_excess_after_90khz_subticks, 73 * scale);
     }
 
     #[test]
