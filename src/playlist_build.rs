@@ -311,6 +311,8 @@ fn build_truehd_pcm_boundary_diagnostics(
             sample_rate_hz,
             channel_count,
             sample_window_per_side: 16,
+            outgoing_last_sample_matrix: outgoing.and_then(|edge| edge.last_sample),
+            incoming_first_sample_matrix: incoming.and_then(|edge| edge.first_sample),
             per_matrix_channel_seam_delta,
             seam_peak_abs_delta: seam_peak,
             seam_rms_delta: seam_rms,
