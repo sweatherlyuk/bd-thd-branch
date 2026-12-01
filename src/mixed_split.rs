@@ -28,8 +28,8 @@ pub struct MixedClipSplitReport {
 pub struct MixedClipSplit {
     pub truehd_bytes: Vec<u8>,
     pub ac3_bytes: Vec<u8>,
-    /// Decoded PCM for each TrueHD AU, aligned with report.truehd_access_units.
-    /// This is transient in-memory data and is not part of the JSON split report.
+    /// PCM retained only for the four AUs surrounding the PlayItem IN/OUT splice.
+    /// Aligned with report.truehd_access_units; all other entries are None.
     pub truehd_pcm_samples: Vec<Option<Vec<[i32; 16]>>>,
     pub report: MixedClipSplitReport,
 }
@@ -187,6 +187,94 @@ fn original_offset(runs: &[KeptRun], filtered_offset: usize) -> Option<usize> {
         .map(|run| run.original_start + filtered_offset - run.filtered_start)
 }
 
+#[derive(Debug, Clone)]
+struct CapturedPcmAu {
+    frame_index: usize,
+    samples: Option<Vec<[i32; 16]>>,
+}
+
+#[derive(Debug)]
+struct PcmBoundaryCapture {
+    in_pts_subticks: i128,
+    out_pts_subticks: i128,
+    first_two: Vec<CapturedPcmAu>,
+    start: Option<CapturedPcmAu>,
+    start_next: Option<CapturedPcmAu>,
+    end_previous: Option<CapturedPcmAu>,
+    end_last: Option<CapturedPcmAu>,
+}
+
+impl PcmBoundaryCapture {
+    fn new(in_time_45khz: u64, out_time_45khz: u64) -> Self {
+        Self {
+            in_pts_subticks: i128::from(in_time_45khz) * 2 * i128::from(crate::PTS_SUBTICKS_PER_TICK),
+            out_pts_subticks: i128::from(out_time_45khz) * 2 * i128::from(crate::PTS_SUBTICKS_PER_TICK),
+            first_two: Vec::with_capacity(2),
+            start: None,
+            start_next: None,
+            end_previous: None,
+            end_last: None,
+        }
+    }
+
+    fn observe(&mut self, frame_index: usize, pts: i64, samples: Option<Vec<[i32; 16]>>) {
+        let entry = CapturedPcmAu { frame_index, samples };
+        if self.first_two.len() < 2 {
+            self.first_two.push(entry.clone());
+        }
+        let pts = i128::from(pts);
+        if pts <= self.in_pts_subticks {
+            self.start = Some(entry.clone());
+            self.start_next = None;
+        } else if self.start.as_ref().is_some_and(|start|
+            frame_index == start.frame_index + 1) && self.start_next.is_none()
+        {
+            self.start_next = Some(entry.clone());
+        }
+        if pts <= self.out_pts_subticks {
+            self.end_previous = self.end_last.take();
+            self.end_last = Some(entry);
+        }
+    }
+
+    fn finish(self, frame_count: usize) -> Vec<Option<Vec<[i32; 16]>>> {
+        let mut output = vec![None; frame_count];
+        let start = self.start.or_else(|| self.first_two.first().cloned());
+        let end = self.end_last.or_else(|| self.first_two.first().cloned());
+        let (Some(start), Some(end)) = (start, end) else { return output };
+        let start_index = start.frame_index;
+        let end_index = end.frame_index;
+        let mut selected = vec![start];
+        if start_index < end_index {
+            if let Some(next) = self.start_next.filter(|entry|
+                entry.frame_index == start_index + 1 && entry.frame_index <= end_index)
+            {
+                selected.push(next);
+            } else if let Some(next) = self.first_two.iter().find(|entry|
+                entry.frame_index == start_index + 1).cloned()
+            {
+                selected.push(next);
+            }
+        }
+        if end_index > start_index {
+            if let Some(previous) = self.end_previous.filter(|entry|
+                entry.frame_index + 1 == end_index && entry.frame_index >= start_index)
+            {
+                selected.push(previous);
+            }
+        }
+        selected.push(end);
+        selected.sort_by_key(|entry| entry.frame_index);
+        selected.dedup_by_key(|entry| entry.frame_index);
+        for entry in selected {
+            if entry.frame_index < output.len() {
+                output[entry.frame_index] = entry.samples;
+            }
+        }
+        output
+    }
+}
+
 /// Split one already-demultiplexed PID payload into per-clip TrueHD and AC-3 streams.
 ///
 /// Only complete AC-3 frames passing both CRC regions are removed. The remaining
@@ -198,6 +286,27 @@ fn original_offset(runs: &[KeptRun], filtered_offset: usize) -> Option<usize> {
 /// trim PlayItem IN/OUT points, apply seamless-branch selection, or repair restart
 /// headers/lossless checks. Callers must not concatenate its per-clip outputs.
 pub fn split_mixed_clip(data: &[u8], pes_segments: &[PesSegment]) -> Result<MixedClipSplit> {
+    split_mixed_clip_internal(data, pes_segments, None)
+}
+
+/// Split a PlayItem payload and retain full PCM only for the two AUs at each
+/// trimmed IN/OUT edge. The capture uses the same PTS anchoring and trimming
+/// rules as playlist timeline construction.
+pub fn split_mixed_clip_for_playitem(
+    data: &[u8],
+    pes_segments: &[PesSegment],
+    in_time_45khz: u64,
+    out_time_45khz: u64,
+) -> Result<MixedClipSplit> {
+    ensure!(out_time_45khz > in_time_45khz, "PlayItem OUT must be after IN");
+    split_mixed_clip_internal(data, pes_segments, Some((in_time_45khz, out_time_45khz)))
+}
+
+fn split_mixed_clip_internal(
+    data: &[u8],
+    pes_segments: &[PesSegment],
+    pcm_window: Option<(u64, u64)>,
+) -> Result<MixedClipSplit> {
     use truehd::process::extract::Extractor;
 
     // Keep the complete candidate list: the final validation below can reuse
@@ -254,7 +363,11 @@ pub fn split_mixed_clip(data: &[u8], pes_segments: &[PesSegment]) -> Result<Mixe
     extractor.push_bytes(&filtered);
     let mut truehd_bytes = Vec::new();
     let mut truehd_access_units = Vec::new();
-    let mut truehd_pcm_samples = Vec::new();
+    let mut pcm_capture = pcm_window.map(|(in_time, out_time)|
+        PcmBoundaryCapture::new(in_time, out_time));
+    let mut pending_pcm_aus: Vec<(usize, Option<i64>, Option<Vec<[i32; 16]>>)> = Vec::new();
+    let mut first_pts_anchor_seen = false;
+    let mut next_pts_subticks: Option<i128> = None;
     let mut extractor_errors = 0usize;
     let mut truehd_parse_errors = 0usize;
     let mut truehd_decode_errors = 0usize;
@@ -314,7 +427,9 @@ pub fn split_mixed_clip(data: &[u8], pes_segments: &[PesSegment]) -> Result<Mixe
                     // sample_length entries contain decoded audio; the remainder
                     // is padding and must not be used for edge diagnostics.
                     let valid_pcm = valid_pcm_samples(&decoded.pcm_data, decoded.sample_length)?;
-                    pcm_samples = Some(valid_pcm.to_vec());
+                    if pcm_capture.is_some() {
+                        pcm_samples = Some(valid_pcm.to_vec());
+                    }
                     pcm_first_sample = valid_pcm.first().copied();
                     pcm_last_sample = valid_pcm.last().copied();
                     let head_end = valid_pcm.len().min(PCM_EDGE_SAMPLES);
@@ -337,6 +452,48 @@ pub fn split_mixed_clip(data: &[u8], pes_segments: &[PesSegment]) -> Result<Mixe
                 Some(frame_duration_90khz_subticks(samples as u32, rate)?),
             _ => None,
         };
+        if let Some(capture) = pcm_capture.as_mut() {
+            let prefix_anchor = (timestamp_prefix_bytes > 0 && timestamp_prefix_bytes == source_start)
+                .then(|| pes_segments.first().map(|segment| (0usize, segment)))
+                .flatten()
+                .filter(|(_, segment)| segment.elementary_start == 0 && segment.unwrapped_pts_90khz.is_some());
+            let exact_index = pes_segments.partition_point(|segment| segment.elementary_start < source_start as u64);
+            let exact_anchor = pes_segments.get(exact_index)
+                .filter(|segment| segment.elementary_start == source_start as u64 && segment.unwrapped_pts_90khz.is_some())
+                .map(|segment| (exact_index, segment));
+            if let Some((_, anchor)) = prefix_anchor.or(exact_anchor) {
+                let anchor_pts = anchor.unwrapped_pts_90khz.expect("filtered above");
+                next_pts_subticks = Some(i128::from(anchor_pts) * i128::from(crate::PTS_SUBTICKS_PER_TICK));
+            }
+            let frame_pts = next_pts_subticks.map(|value| i64::try_from(value)
+                .map_err(|_| anyhow::anyhow!("PCM diagnostic frame PTS exceeds signed 64-bit range")))
+                .transpose()?;
+            let frame_index = truehd_access_units.len();
+            if let Some(pts) = frame_pts {
+                if !first_pts_anchor_seen {
+                    let mut back_pts = i128::from(pts);
+                    let mut backfilled = Vec::new();
+                    for (pending_index, pending_duration, pending_samples) in pending_pcm_aus.drain(..).rev() {
+                        let Some(pending_duration) = pending_duration else { break };
+                        back_pts -= i128::from(pending_duration);
+                        let pending_pts = i64::try_from(back_pts)
+                            .map_err(|_| anyhow::anyhow!("back-propagated PCM diagnostic PTS exceeds signed 64-bit range"))?;
+                        backfilled.push((pending_index, pending_pts, pending_samples));
+                    }
+                    for (pending_index, pending_pts, pending_samples) in backfilled.into_iter().rev() {
+                        capture.observe(pending_index, pending_pts, pending_samples);
+                    }
+                    first_pts_anchor_seen = true;
+                }
+                capture.observe(frame_index, pts, pcm_samples.take());
+            } else if !first_pts_anchor_seen {
+                pending_pcm_aus.push((frame_index, duration, pcm_samples.take()));
+            }
+            next_pts_subticks = match (next_pts_subticks, duration) {
+                (Some(value), Some(duration)) => Some(value + i128::from(duration)),
+                _ => None,
+            };
+        }
         truehd_access_units.push(TrueHdRange {
             offset: source_start,
             length: frame.data.len(),
@@ -363,7 +520,6 @@ pub fn split_mixed_clip(data: &[u8], pes_segments: &[PesSegment]) -> Result<Mixe
             pcm_tail_local_delta_count,
             pcm_channel_count,
         });
-        truehd_pcm_samples.push(pcm_samples);
         truehd_bytes.extend_from_slice(&frame.data);
         expected_filtered_offset = filtered_end;
     }
@@ -436,6 +592,9 @@ pub fn split_mixed_clip(data: &[u8], pes_segments: &[PesSegment]) -> Result<Mixe
         unresolved.len()
     );
 
+    let truehd_pcm_samples = pcm_capture
+        .map(|capture| capture.finish(truehd_access_units.len()))
+        .unwrap_or_default();
     Ok(MixedClipSplit {
         truehd_bytes,
         ac3_bytes,
