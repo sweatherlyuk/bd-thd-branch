@@ -15,7 +15,7 @@ The tool can produce **separate TrueHD and AC-3 tracks**, **one interleaved True
 - Per-frame timing. A PTS anchor is accepted only when a frame begins exactly at a PES elementary-payload boundary (or immediately after the recognized initial TrueHD timestamp prefix). Frame times are propagated forward/backward using exact sample-derived durations. A 1/1568th-of-a-90-kHz-tick timebase represents supported 32/44.1/48/88.2/96/176.4/192-kHz sample-rate families without rounding drift. Conflicting anchors or discontinuities greater than one 90-kHz tick are rejected.
 - MPLS IN/OUT trimming, per-codec accumulated-excess branch selection, and playlist-wide planning. TrueHD and AC-3 maintain independent excess counters.
 - Connection handling: condition 5 applies the audio splice selection; condition 6 preserves the already logically continuous audio frames; condition 1 (non-seamless) is refused rather than flattened into a continuous elementary stream.
-- Playlist candidate assembly copies selected original AU/frame bytes unchanged. AC-3 output is revalidated frame-by-frame; the final assembled-stream TrueHD parser/decoder validation runs by default and can be skipped with `--skip-output-file-validation`.
+- Playlist candidate assembly copies selected original AU/frame payloads. If lossless-check mismatches are found, only the affected TrueHD restart-header and enclosing integrity fields are rewritten; compressed audio payloads remain unchanged. AC-3 output is revalidated frame-by-frame. The final assembled-stream TrueHD audit, automatic repair, and post-repair validation run by default; `--skip-output-file-validation` skips all three.
 - One-command `process` pipeline with mandatory `--audio-layout separate|interleaved|both`; lower-level `collect`, `plan`, and `assemble` stages remain available for diagnostics.
 
 ## Quick start
@@ -84,7 +84,7 @@ bd-thd-branch process --help
 
 Current validation coverage:
 
-- **TrueHD:** final assembled output parser/decoder inspection runs by default (unless skipped).
+- **TrueHD:** final assembled output parser/decoder inspection and mismatch-triggered integrity repair run by default. `--skip-output-file-validation` disables the audit, repair, and post-repair validation.
 - **AC-3:** headers, frame sizes, and CRC regions are validated on selected frames. If FFmpeg is available on PATH, the output AC-3 track is also decoded using FFmpeg; report status is `passed`, `failed`, or `unavailable`.
 - **Timeline checks:** selected separate TrueHD and AC-3 frame timelines are audited for gaps and overlaps; counts and largest observed gaps/overlaps are included in the JSON report and printed summary. A warning indicates gap/overlap found, not an automatic fatal error.
 - **Interleaved:** the report counts selected codec frames and reports timestamp ordering derived by the assembler. This is not independent reference-stream verification or a full interleaved decoder validation.
