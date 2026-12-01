@@ -339,3 +339,118 @@ pub fn patch_restart_integrity(
     data.copy_from_slice(&staged);
     Ok(())
 }
+
+
+/// A restart header whose 14-bit sync word and format CRC both validate.
+/// All offsets are absolute bit positions in the containing byte slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestartHeaderLocation {
+    pub sync_word: u16,
+    pub header: BitRange,
+    pub lossless_check_bit: usize,
+    pub restart_crc_bit: usize,
+    pub max_matrix_channel: u8,
+    pub channel_assignment: [u8; 16],
+}
+
+/// Locate restart headers by their 14-bit sync word and validate the complete
+/// variable-length header (including its channel permutation and CRC).
+///
+/// This is a bounded syntax recognizer for restart headers, not a complete AU
+/// parser: callers must still establish which candidates are actual block
+/// restart headers before modifying a stream.
+pub fn locate_restart_headers(data: &[u8]) -> Result<Vec<RestartHeaderLocation>> {
+    let total_bits = data.len().checked_mul(8)
+        .ok_or_else(|| anyhow::anyhow!("input bit length overflow"))?;
+    let fixed_before_assignments = 113usize;
+    let mut found = Vec::new();
+    if total_bits < fixed_before_assignments + 8 {
+        return Ok(found);
+    }
+
+    for start in 0..=total_bits - fixed_before_assignments - 8 {
+        let sync = read_bits(data, start, 14)? as u16;
+        if !matches!(sync, 0x31ea | 0x31eb | 0x31ec) {
+            continue;
+        }
+
+        let min_chan = read_bits(data, start + 30, 4)? as u8;
+        let max_chan = read_bits(data, start + 34, 4)? as u8;
+        let max_matrix = read_bits(data, start + 38, 4)? as u8;
+        let max_bits = read_bits(data, start + 78, 5)? as u8;
+        let max_bits_repeat = read_bits(data, start + 83, 5)? as u8;
+        if min_chan > max_chan.saturating_add(1)
+            || max_bits != max_bits_repeat
+            || (sync == 0x31ea && max_matrix > 13)
+            || max_matrix > 15
+        {
+            continue;
+        }
+
+        let assignment_start = start + fixed_before_assignments;
+        let crc_bit = assignment_start + (max_matrix as usize + 1) * 6;
+        let header_end = crc_bit;
+        let Some(crc_end) = crc_bit.checked_add(8) else { continue };
+        if crc_end > total_bits {
+            continue;
+        }
+
+        let mut assignment = [0u8; 16];
+        let mut seen = 0u16;
+        let mut valid = true;
+        for index in 0..=max_matrix as usize {
+            let value = read_bits(data, assignment_start + index * 6, 6)? as u8;
+            if value > max_matrix || (seen & (1u16 << value)) != 0 {
+                valid = false;
+                break;
+            }
+            seen |= 1u16 << value;
+            assignment[index] = value;
+        }
+        if !valid {
+            continue;
+        }
+
+        let header = BitRange { start, len: header_end - start };
+        let expected_crc = crc8_bits(data, header, 0x00, 0x1d)?;
+        let actual_crc = read_bits(data, crc_bit, 8)? as u8;
+        if expected_crc != actual_crc {
+            continue;
+        }
+
+        found.push(RestartHeaderLocation {
+            sync_word: sync,
+            header,
+            lossless_check_bit: start + 89,
+            restart_crc_bit: crc_bit,
+            max_matrix_channel: max_matrix,
+            channel_assignment: assignment,
+        });
+    }
+
+    Ok(found)
+}
+
+/// Rewrite only the lossless-check byte and restart-header CRC for a located
+/// header. The caller must supply the PCM-derived accumulator. This function
+/// does not update enclosing substream parity/CRC fields.
+pub fn patch_restart_header_lossless(
+    data: &mut [u8],
+    location: RestartHeaderLocation,
+    lossless_accumulator: u32,
+) -> Result<()> {
+    let mut staged = data.to_vec();
+    let header_end = location.header.end()?;
+    ensure!(header_end == location.restart_crc_bit, "restart CRC offset does not follow header");
+    ensure!(location.lossless_check_bit >= location.header.start
+        && location.lossless_check_bit.checked_add(8).is_some_and(|end| end <= header_end),
+        "lossless-check byte is outside restart header");
+    ensure!(location.restart_crc_bit.checked_add(8).is_some_and(|end| end <= staged.len() * 8),
+        "restart CRC byte is outside input");
+    write_bits(&mut staged, location.lossless_check_bit, 8,
+        u64::from(fold_lossless_accumulator(lossless_accumulator)))?;
+    let crc = crc8_bits(&staged, location.header, 0x00, 0x1d)?;
+    write_bits(&mut staged, location.restart_crc_bit, 8, u64::from(crc))?;
+    data.copy_from_slice(&staged);
+    Ok(())
+}
