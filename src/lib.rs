@@ -354,6 +354,8 @@ impl TrueHdStreamValidator {
             decode_errors: self.decode_errors,
             branch_count: branches.len(),
             invalid_branch_count: branches.iter().filter(|branch| !branch.conditions.is_valid()).count(),
+            lossless_check_count: self.lossless_check_count,
+            lossless_check_mismatch_count: self.lossless_check_mismatch_count,
         }
     }
 }
@@ -372,6 +374,8 @@ pub fn inspect_truehd(bytes: &[u8], input_name: &str, presentation: usize) -> Re
     let mut sample_rate = None;
     let mut parse_errors = 0usize;
     let mut decode_errors = 0usize;
+    let mut lossless_state = LosslessAuditState::default();
+    let mut lossless_checks = Vec::new();
 
     for extracted in extractor {
         let frame = match extracted {
@@ -436,7 +440,7 @@ pub fn inspect_truehd(bytes: &[u8], input_name: &str, presentation: usize) -> Re
     Ok(StreamReport {
         input: input_name.to_owned(), access_units, branches,
         total_decoded_samples: total_samples, sample_rate,
-        decode_errors, parse_errors,
+        decode_errors, parse_errors, lossless_checks,
     })
 }
 
