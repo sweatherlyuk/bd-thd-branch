@@ -29,6 +29,18 @@ cargo build --release
 
 The binary supports Windows and Linux.
 
+### Scan playlist and indexed access points
+
+Use `scan` to audit an explicitly selected playlist and its referenced files before extraction. The report compares each PlayItem's audio STN PIDs with CLPI ProgramInfo, lists corroborated TrueHD PID candidates, and—when the CLPI CPI section is valid and the STC mapping is unambiguous—reports the nearest indexed EP_map access point at or before the PlayItem IN and OUT timestamps. These are indexed seek points, not exact frame cut positions. Unsupported or malformed CPI data and ambiguous mappings are reported instead of guessed.
+
+```sh
+# Linux
+bd-thd-branch scan /media/mydisc 00001 --json scan-report.json
+
+# Windows
+bd-thd-branch scan "D:/Rips/MyDisc" 00001 --json scan-report.json
+```
+
 ### Process playlist audio
 
 The user must supply the intended playlist explicitly. Use its numeric identifier (e.g. `00001`) or the filename (`00001.mpls`); a numeric identifier is resolved under `BDMV/PLAYLIST`:
