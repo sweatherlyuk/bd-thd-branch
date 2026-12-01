@@ -88,6 +88,16 @@ mod cli_tests {
     }
 
     #[test]
+    fn process_help_documents_debug_and_validation_skip_flags() {
+        let error = Cli::try_parse_from(["bd-thd-branch", "process", "--help"]).unwrap_err();
+        let help = error.to_string();
+        assert!(help.contains("--debug"), "process help must list --debug");
+        assert!(help.contains("--skip-output-file-validation"), "process help must list validation skip option");
+        assert!(help.contains("Retain per-PlayItem"), "debug option should be described");
+        assert!(help.contains("Skip final assembled TrueHD"), "validation-skip option should be described");
+    }
+
+    #[test]
     fn process_requires_audio_layout() {
         let error = Cli::try_parse_from(process_args()).unwrap_err();
         assert!(error.to_string().contains("--audio-layout"));
