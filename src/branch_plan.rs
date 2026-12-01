@@ -17,6 +17,16 @@ pub struct PlaylistAudioFrame {
     pub byte_len: usize,
     pub pts_90khz_subticks: i64,
     pub duration_90khz_subticks: i64,
+    #[serde(default)]
+    pub pts_provenance: Option<String>,
+    #[serde(default)]
+    pub pts_anchor_pes_index: Option<usize>,
+    #[serde(default)]
+    pub pts_anchor_elementary_offset: Option<u64>,
+    #[serde(default)]
+    pub pts_anchor_unwrapped_90khz: Option<i64>,
+    #[serde(default)]
+    pub pts_anchor_frame_delta: Option<i64>,
 }
 
 impl PlaylistAudioFrame {
@@ -100,6 +110,11 @@ pub fn truehd_timeline_from_frames(
                 .context("TrueHD AU has no exact/propagated PTS")?,
             duration_90khz_subticks: frame.duration_90khz_subticks
                 .context("TrueHD AU has no decoded duration")?,
+            pts_provenance: frame.pts_provenance.clone(),
+            pts_anchor_pes_index: frame.pts_anchor_pes_index,
+            pts_anchor_elementary_offset: frame.pts_anchor_elementary_offset,
+            pts_anchor_unwrapped_90khz: frame.pts_anchor_unwrapped_90khz,
+            pts_anchor_frame_delta: frame.pts_anchor_frame_delta,
         })
     }).collect::<Result<Vec<_>>>()?;
     validate_contiguous_timeline(&frames)?;
@@ -130,6 +145,11 @@ pub fn ac3_timeline_from_frames(
                 .context("AC-3 frame has no exact/propagated PTS")?,
             duration_90khz_subticks: frame.duration_90khz_subticks
                 .context("AC-3 frame has no header-derived duration")?,
+            pts_provenance: None,
+            pts_anchor_pes_index: None,
+            pts_anchor_elementary_offset: None,
+            pts_anchor_unwrapped_90khz: None,
+            pts_anchor_frame_delta: None,
         })
     }).collect::<Result<Vec<_>>>()?;
     validate_contiguous_timeline(&frames)?;
