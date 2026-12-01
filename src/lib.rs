@@ -346,13 +346,20 @@ impl TrueHdStreamValidator {
                                 self.lossless_check_mismatch_count += checks.iter()
                                     .filter(|check| check.status == "mismatch").count();
                             }
-                            Err(_) => self.decode_errors += 1,
+                            Err(_) => {
+                                self.decode_errors += 1;
+                                self.lossless_state = LosslessAuditState::default();
+                            }
                         }
                     }
-                    Err(_) => self.decode_errors += 1,
+                    Err(_) => {
+                        self.decode_errors += 1;
+                        self.lossless_state = LosslessAuditState::default();
+                    },
                 },
                 None => {
                     self.parse_errors += 1;
+                    self.lossless_state = LosslessAuditState::default();
                     self.decoder.reset_for_next_major_sync();
                 }
             }
@@ -417,6 +424,7 @@ pub fn inspect_truehd(bytes: &[u8], input_name: &str, presentation: usize) -> Re
             Some(au) => au,
             None => {
                 parse_errors += 1;
+                lossless_state = LosslessAuditState::default();
                 decoder.reset_for_next_major_sync();
                 report.parse_error = Some("parser resynchronised; access unit not parsed".into());
                 access_units.push(report);
@@ -441,6 +449,7 @@ pub fn inspect_truehd(bytes: &[u8], input_name: &str, presentation: usize) -> Re
             }
             Err(e) => {
                 decode_errors += 1;
+                lossless_state = LosslessAuditState::default();
                 report.decode_error = Some(e.to_string());
             }
         }
