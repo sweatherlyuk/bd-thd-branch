@@ -9,7 +9,7 @@ use std::{fs, io::{BufWriter, Read, Write}, path::Path, process::Command, time::
 
 use crate::{
     ac3_timeline_from_frames, assemble_interleaved_track_to_writer, assemble_selected_track_to_writer, demux_pid, find_ac3_candidates,
-    plan_playlist_frames, repair_truehd_file, scan_disc_folder, split_mixed_clip, TrueHdStreamValidator,
+    plan_playlist_frames, repair_truehd_file, scan_disc_folder, split_mixed_clip_for_playitem, TrueHdStreamValidator,
     trim_playitem_timeline, truehd_timeline_from_frames, AssembledTrackReport,
     DiscScanReport, InterleavedTrackReport, PlaylistFrameSelectionPlan, PTS_SUBTICKS_PER_TICK,
 };
@@ -643,8 +643,9 @@ pub fn build_playlist_candidates(
             }), &item_report_path)?;
         }
 
-        let split = split_mixed_clip(&es, &demux_report.pes_segments)
-            .with_context(|| format!("splitting mixed audio for PlayItem {}", item.index))?;
+        let split = split_mixed_clip_for_playitem(
+            &es, &demux_report.pes_segments, item.in_time_45khz, item.out_time_45khz,
+        ).with_context(|| format!("splitting mixed audio for PlayItem {}", item.index))?;
         truehd_source_frames.push(split.report.truehd_access_units.iter().map(|f| crate::audio_audit::AuditSourceFrame { offset: f.offset as u64, byte_len: f.length, pts: f.pts_90khz_subticks, duration: f.duration_90khz_subticks }).collect());
         ac3_source_frames.push(split.report.ac3_frames.iter().map(|f| crate::audio_audit::AuditSourceFrame { offset: f.offset as u64, byte_len: f.header.frame_size_bytes, pts: f.pts_90khz_subticks, duration: f.duration_90khz_subticks }).collect());
         let truehd_clip_path = output_dir.join(format!("{stem}.thd"));
