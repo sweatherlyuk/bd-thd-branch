@@ -206,6 +206,19 @@ pub struct AssembledInterleavedTrack {
     pub report: InterleavedTrackReport,
 }
 
+fn playlist_mapped_pts(timelines: &[PlayItemAudioTimeline], item_index: usize, frame_index: usize) -> Result<i64> {
+    let timeline = timelines.get(item_index).context("PlayItem index out of range")?;
+    let frame = timeline.frames.get(frame_index).context("selected frame index out of range")?;
+    let in_pts = i128::from(timeline.in_time_45khz) * 2 * i128::from(crate::PTS_SUBTICKS_PER_TICK);
+    let base = timelines.iter().take(item_index).try_fold(0i128, |sum, item| {
+        ensure!(item.out_time_45khz > item.in_time_45khz, "invalid PlayItem duration");
+        Ok::<i128, anyhow::Error>(sum + i128::from(item.out_time_45khz - item.in_time_45khz)
+            * 2 * i128::from(crate::PTS_SUBTICKS_PER_TICK))
+    })?;
+    i64::try_from(base + i128::from(frame.pts_90khz_subticks) - in_pts)
+        .context("mapped playlist PTS exceeds signed 64-bit range")
+}
+
 struct InterleavedFrame {
     pts: i64,
     play_item_index: usize,
@@ -245,7 +258,8 @@ where
         .context("first selected TrueHD frame index is out of range")?;
     let first_ac3 = ac3_timelines[0].frames.get(first_ac3_index)
         .context("first selected AC-3 frame index is out of range")?;
-    let first_pts = first_truehd.pts_90khz_subticks.min(first_ac3.pts_90khz_subticks);
+    let first_pts = playlist_mapped_pts(truehd_timelines, 0, first_truehd_index)?
+        .min(playlist_mapped_pts(ac3_timelines, 0, first_ac3_index)?);
     let first_in_pts = i128::from(truehd_timelines[0].in_time_45khz) * 2
         * i128::from(crate::PTS_SUBTICKS_PER_TICK);
     let initial_offset = i64::try_from(i128::from(first_pts) - first_in_pts)
@@ -299,7 +313,7 @@ where
                     "selected frame exceeds source file for PlayItem {}", item_index + 1);
                 ranges.push((start, end));
                 frames.push(InterleavedFrame {
-                    pts: frame.pts_90khz_subticks,
+                    pts: playlist_mapped_pts(if codec_order == 0 { truehd_timelines } else { ac3_timelines }, item_index, frame_index)?,
                     play_item_index: playlist_index,
                     source_index: item_index,
                     source_offset: start,
