@@ -593,9 +593,14 @@ fn run() -> Result<()> {
                 println!("TrueHD inspection: performed");
                 println!("TrueHD parser errors: {}; decoder/audit errors: {}",
                     report.truehd_parse_errors.unwrap_or(0), report.truehd_decode_errors.unwrap_or(0));
-                println!("TrueHD lossless checks: {}; mismatches: {}",
+                println!("TrueHD lossless checks: {}; remaining mismatches: {}",
                     report.truehd_lossless_check_count.unwrap_or(0),
                     report.truehd_lossless_check_mismatch_count.unwrap_or(0));
+                if let Some(repaired) = report.truehd_restart_headers_repaired {
+                    println!("TrueHD restart headers repaired: {repaired} ({} substream integrity envelopes recalculated; {} mismatches before repair)",
+                        report.truehd_substreams_reintegrity_updated.unwrap_or(0),
+                        report.truehd_lossless_check_mismatches_before_repair.unwrap_or(0));
+                }
                 if let Some(elapsed_ms) = report.truehd_validation_elapsed_ms {
                     println!("TrueHD incremental validation time: {elapsed_ms} ms");
                 }
