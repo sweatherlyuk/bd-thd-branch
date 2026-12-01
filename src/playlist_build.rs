@@ -338,7 +338,7 @@ pub fn build_playlist_candidates(
     let mut validator = if skip_output_file_validation {
         None
     } else {
-        Some(TrueHdStreamValidator::new(0)?)
+        Some(TrueHdStreamValidator::new_all_presentations()?)
     };
     let mut validation_elapsed = Duration::ZERO;
     let truehd_assembly_report = {
