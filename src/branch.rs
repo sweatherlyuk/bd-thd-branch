@@ -80,7 +80,7 @@ pub fn select_connection_frames(
     let total_after_outgoing = i128::from(total_excess_audio_90khz_subticks) + outgoing_excess;
     let candidate_total = total_after_outgoing + b_n;
     let process_incoming_first =
-        b_n < a_m && candidate_total <= i128::from(incoming_first.duration_90khz_subticks);
+        b_n < a_m && candidate_total < i128::from(incoming_first.duration_90khz_subticks);
     let total_after = if process_incoming_first { candidate_total } else { total_after_outgoing };
     let incoming_excess = if process_incoming_first { b_n } else { 0 };
 
@@ -140,6 +140,28 @@ mod tests {
         assert!(!result.process_incoming_first);
         assert!(result.process_incoming_next);
         assert_eq!(result.total_excess_after_90khz_subticks, 73 * PTS_SUBTICKS_PER_TICK);
+    }
+
+    #[test]
+    fn drops_incoming_first_when_candidate_excess_equals_frame_duration() {
+        let scale = PTS_SUBTICKS_PER_TICK;
+        let d = 75 * scale;
+        let result = select_connection_frames(
+            1_000,
+            AudioFrameTiming {
+                pts_90khz_subticks: 2_000 * scale - 11 * scale,
+                duration_90khz_subticks: d,
+            },
+            1_000,
+            AudioFrameTiming {
+                pts_90khz_subticks: 2_000 * scale - 10 * scale,
+                duration_90khz_subticks: d,
+            },
+            1 * scale,
+        ).unwrap();
+        assert!(result.process_outgoing_last);
+        assert!(!result.process_incoming_first);
+        assert_eq!(result.total_excess_after_90khz_subticks, 65 * scale);
     }
 
     #[test]
