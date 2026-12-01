@@ -591,8 +591,11 @@ fn run() -> Result<()> {
             }
             if report.truehd_inspection_performed {
                 println!("TrueHD inspection: performed");
-                println!("TrueHD parser errors: {}; decoder/lossless-check warnings: {}",
+                println!("TrueHD parser errors: {}; decoder/audit errors: {}",
                     report.truehd_parse_errors.unwrap_or(0), report.truehd_decode_errors.unwrap_or(0));
+                println!("TrueHD lossless checks: {}; mismatches: {}",
+                    report.truehd_lossless_check_count.unwrap_or(0),
+                    report.truehd_lossless_check_mismatch_count.unwrap_or(0));
                 if let Some(elapsed_ms) = report.truehd_validation_elapsed_ms {
                     println!("TrueHD incremental validation time: {elapsed_ms} ms");
                 }
