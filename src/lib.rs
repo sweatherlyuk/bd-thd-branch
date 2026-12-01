@@ -195,11 +195,25 @@ impl LosslessAuditState {
         presentation: usize,
         access_unit_index: u64,
     ) -> Result<Vec<LosslessCheckReport>> {
+        self.consume_access_unit_with_accumulators(au, decoded, presentation, access_unit_index)
+            .map(|(reports, _)| reports)
+    }
+
+    fn consume_access_unit_with_accumulators(
+        &mut self,
+        au: &AccessUnit,
+        decoded: &DecodedAccessUnit,
+        presentation: usize,
+        access_unit_index: u64,
+    ) -> Result<(Vec<LosslessCheckReport>, Vec<(usize, u32)>)> {
         let mut reports = Vec::new();
+        let mut restart_accumulators = Vec::new();
         let mut sample_offset = 0usize;
-        for block in &au.substream_segment[presentation].block {
+        for (block_index, block) in au.substream_segment[presentation].block.iter().enumerate() {
             if let Some(header) = &block.restart_header {
-                let calculated = crate::truehd_repair::fold_lossless_accumulator(self.accumulator);
+                let accumulator = self.accumulator;
+                restart_accumulators.push((block_index, accumulator));
+                let calculated = crate::truehd_repair::fold_lossless_accumulator(accumulator);
                 let branch_restart = au.has_valid_branch;
                 reports.push(LosslessCheckReport {
                     access_unit_index,
@@ -245,7 +259,7 @@ impl LosslessAuditState {
         ensure!(sample_offset == decoded.sample_length,
             "TrueHD parsed block sample count ({sample_offset}) does not match decoded PCM sample count ({})",
             decoded.sample_length);
-        Ok(reports)
+        Ok((reports, restart_accumulators))
     }
 }
 
