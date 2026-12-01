@@ -69,12 +69,33 @@ pub fn write_bits(data: &mut [u8], start: usize, len: usize, value: u64) -> Resu
 pub fn crc8_bits(data: &[u8], range: BitRange, initial: u8, polynomial: u8) -> Result<u8> {
     let end = range.end()?;
     ensure!(end <= data.len() * 8, "CRC range outside buffer");
+    fn advance(mut crc: u8, polynomial: u8, count: usize) -> u8 {
+        for _ in 0..count {
+            let top = crc >> 7;
+            crc <<= 1;
+            if top != 0 { crc ^= polynomial; }
+        }
+        crc
+    }
     let mut crc = initial;
-    for bit in range.start..end {
-        let incoming = (data[bit / 8] >> (7 - bit % 8)) & 1;
-        let feedback = ((crc >> 7) & 1) ^ incoming;
-        crc <<= 1;
-        if feedback != 0 { crc ^= polynomial; }
+    let mut position = range.start;
+    let mut remaining = range.len;
+    while remaining > 0 && position % 8 != 0 {
+        let count = remaining.min(8 - position % 8);
+        let value = read_bits(data, position, count)? as u8;
+        crc = advance(crc, polynomial, count) ^ value;
+        position += count;
+        remaining -= count;
+    }
+    while remaining >= 8 {
+        let value = data[position / 8];
+        crc = advance(crc, polynomial, 8) ^ value;
+        position += 8;
+        remaining -= 8;
+    }
+    if remaining > 0 {
+        let value = read_bits(data, position, remaining)? as u8;
+        crc = advance(crc, polynomial, remaining) ^ value;
     }
     Ok(crc)
 }
