@@ -519,8 +519,9 @@ pub fn build_playlist_candidates(
         format!("mkvmerge --timestamp-scale -1 -o output.mkv video.mkv --timestamps 0:{timecodes} --sync 0:{sync:.6} {path}")
     } else {
         let truehd_path = truehd_output.as_deref().context("missing separate TrueHD output path")?;
+        let thd_tc = truehd_timecodes.as_deref().context("missing TrueHD timecode sidecar")?;
         let mut command = format!(
-            "mkvmerge --timestamp-scale -1 -o output.mkv video.mkv --sync 0:{truehd_sync:.6} {truehd_path}"
+            "mkvmerge --timestamp-scale -1 -o output.mkv video.mkv --timestamps 0:{thd_tc} --sync 0:{truehd_sync:.6} {truehd_path}"
         );
         if let (Some(sync), Some(path)) = (ac3_sync, &ac3_output) {
             command.push_str(&format!(" --timestamps 0:{} --sync 0:{sync:.6} {path}",
