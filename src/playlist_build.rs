@@ -368,6 +368,11 @@ pub fn build_playlist_candidates(
     let mut truehd_repair_summary = None;
     let truehd_lossless_check_mismatches_before_repair =
         truehd_validation.as_ref().map(|report| report.lossless_check_mismatch_count);
+    if let Some(report) = &truehd_validation {
+        ensure!(report.parse_errors == 0 && report.decode_errors == 0,
+            "assembled TrueHD candidate did not pass parser/decoder audit ({} parse errors, {} decode/audit errors)",
+            report.parse_errors, report.decode_errors);
+    }
 
     if truehd_validation.as_ref().is_some_and(|report| report.lossless_check_mismatch_count > 0) {
         let repair_started = Instant::now();
