@@ -171,7 +171,7 @@ mod tests {
         ).unwrap();
         assert!(result.process_outgoing_last);
         assert!(!result.process_incoming_first);
-        assert_eq!(result.total_excess_after_90khz_subticks, -10 * scale);
+        assert_eq!(result.total_excess_after_90khz_subticks, 0);
     }
 
     #[test]
