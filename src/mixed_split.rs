@@ -397,6 +397,10 @@ pub fn split_mixed_clip(data: &[u8], pes_segments: &[PesSegment]) -> Result<Mixe
 }
 
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
     #[test]
     fn records_exact_pes_anchor_and_forward_propagation_provenance() {
         let scale = crate::PTS_SUBTICKS_PER_TICK;
@@ -428,9 +432,6 @@ pub fn split_mixed_clip(data: &[u8], pes_segments: &[PesSegment]) -> Result<Mixe
         assert_eq!(assigned[0].anchor_frame_delta, Some(-1));
         assert_eq!(assigned[1].provenance.as_deref(), Some("pes_payload_start"));
     }
-#[cfg(test)]
-mod tests {
-    use super::*;
 
     fn crc16(data: &[u8]) -> u16 {
         let mut crc = 0u16;
