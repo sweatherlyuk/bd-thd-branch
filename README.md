@@ -127,11 +127,13 @@ For debugging, the stages can be run separately:
 
 Never treat a passing parse or CRC check as proof of correct presentation. Validate both decoded tracks against a trusted reference PCM decode and test the resulting MKV in independent players.
 
+The library now also includes a restart-header locator that scans bit offsets for the 14-bit restart sync words, checks the variable-length header structure, validates the channel-assignment permutation and verifies the restart-header CRC before returning offsets. A separate PCM accumulator accepts sample-major, output-shifted decoded PCM plus the restart header's matrix-to-output channel assignment and computes the format's folded lossless-check input. The restart-header patcher updates the lossless-check byte and its CRC transactionally.
+
 ### TrueHD integrity-repair primitives
 
 The library exposes an in-house bit-level integrity layer (`verify_restart_integrity` and `patch_restart_integrity`). It checks the lossless-check byte, restart-header CRC, substream parity byte, and substream CRC using explicit absolute bit ranges. Verification is read-only and reports expected versus actual values. Patching stages changes in a temporary buffer and commits them only after all layout checks and calculations succeed, so invalid layouts cannot partially modify the source bytes.
 
-These functions are deliberately low-level: callers must already know the exact syntax-derived field offsets and supply the decoded-PCM lossless accumulator since the previous restart header. The project does **not** yet have its own complete TrueHD syntax walker or PCM decoder-state derivation, and these primitives are not invoked by playlist assembly. They therefore do not yet fix the FFmpeg “Lossless check failed” warnings on generated streams.
+These functions are deliberately low-level: callers must already know the exact syntax-derived field offsets and supply the decoded-PCM lossless accumulator since the previous restart header. The project does **not** yet have a complete access-unit/substream syntax walker that associates every located restart header with its substream envelope, and the PCM accumulator is not yet driven by the playlist decoder pass. The repair functions are not invoked by playlist assembly. They therefore do not yet fix the FFmpeg “Lossless check failed” warnings on generated streams.
 
 ## Safety
 
