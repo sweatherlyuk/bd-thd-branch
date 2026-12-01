@@ -18,6 +18,10 @@ pub struct PlaylistAudioFrame {
     pub pts_90khz_subticks: i64,
     pub duration_90khz_subticks: i64,
     #[serde(default)]
+    pub containing_pes_pts_90khz: Option<u64>,
+    #[serde(default)]
+    pub containing_pes_unwrapped_pts_90khz: Option<i64>,
+    #[serde(default)]
     pub pts_provenance: Option<String>,
     #[serde(default)]
     pub pts_anchor_pes_index: Option<usize>,
@@ -34,6 +38,8 @@ impl PlaylistAudioFrame {
         AudioFrameTiming {
             pts_90khz_subticks: self.pts_90khz_subticks,
             duration_90khz_subticks: self.duration_90khz_subticks,
+                containing_pes_pts_90khz: None,
+                containing_pes_unwrapped_pts_90khz: None,
                     pts_provenance: None,
                     pts_anchor_pes_index: None,
                     pts_anchor_elementary_offset: None,
@@ -115,6 +121,8 @@ pub fn truehd_timeline_from_frames(
                 .context("TrueHD AU has no exact/propagated PTS")?,
             duration_90khz_subticks: frame.duration_90khz_subticks
                 .context("TrueHD AU has no decoded duration")?,
+            containing_pes_pts_90khz: frame.containing_pes_pts_90khz,
+            containing_pes_unwrapped_pts_90khz: frame.containing_pes_unwrapped_pts_90khz,
             pts_provenance: frame.pts_provenance.clone(),
             pts_anchor_pes_index: frame.pts_anchor_pes_index,
             pts_anchor_elementary_offset: frame.pts_anchor_elementary_offset,
@@ -150,6 +158,8 @@ pub fn ac3_timeline_from_frames(
                 .context("AC-3 frame has no exact/propagated PTS")?,
             duration_90khz_subticks: frame.duration_90khz_subticks
                 .context("AC-3 frame has no header-derived duration")?,
+            containing_pes_pts_90khz: frame.containing_pes_pts_90khz,
+            containing_pes_unwrapped_pts_90khz: frame.containing_pes_unwrapped_pts_90khz,
             pts_provenance: None,
             pts_anchor_pes_index: None,
             pts_anchor_elementary_offset: None,
@@ -329,6 +339,8 @@ mod tests {
                 byte_len: 84,
                 pts_90khz_subticks: (first_pts + index as i64 * 75) * PTS_SUBTICKS_PER_TICK,
                 duration_90khz_subticks: d,
+                containing_pes_pts_90khz: None,
+                containing_pes_unwrapped_pts_90khz: None,
                     pts_provenance: None,
                     pts_anchor_pes_index: None,
                     pts_anchor_elementary_offset: None,
