@@ -193,8 +193,18 @@ mod tests {
             clip_id: "00001".into(), play_item_index: Some(1), connection_condition: Some(5),
             source_path: None, in_time_45khz: 0, out_time_45khz: 100,
             frames: vec![
-                PlaylistAudioFrame { source_offset: 10, byte_len: 4, pts_90khz_subticks: 100, duration_90khz_subticks: 10 },
-                PlaylistAudioFrame { source_offset: 20, byte_len: 4, pts_90khz_subticks: 110, duration_90khz_subticks: 10 },
+                PlaylistAudioFrame { source_offset: 10, byte_len: 4, pts_90khz_subticks: 100, duration_90khz_subticks: 10 
+                    pts_provenance: None,
+                    pts_anchor_pes_index: None,
+                    pts_anchor_elementary_offset: None,
+                    pts_anchor_unwrapped_90khz: None,
+                    pts_anchor_frame_delta: None,},
+                PlaylistAudioFrame { source_offset: 20, byte_len: 4, pts_90khz_subticks: 110, duration_90khz_subticks: 10 
+                    pts_provenance: None,
+                    pts_anchor_pes_index: None,
+                    pts_anchor_elementary_offset: None,
+                    pts_anchor_unwrapped_90khz: None,
+                    pts_anchor_frame_delta: None,},
             ],
         };
         let plan = PlaylistFrameSelectionPlan {
