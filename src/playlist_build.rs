@@ -15,8 +15,6 @@ use crate::{
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodecDecodeCheck {
     pub status: String,
     pub decoder: Option<String>,
@@ -74,6 +72,7 @@ fn decode_ac3_with_ffmpeg(path: &Path) -> CodecDecodeCheck {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuiltPlayItemReport {
     pub play_item_index: usize,
     pub clip_id: String,
