@@ -727,11 +727,9 @@ mod lossless_audit_tests {
         let mut au = AccessUnit::default();
         let mut first = Block::default();
         first.restart_header = Some(restart(0));
-        first.block_data = vec![[0; 16]; 8];
 
         let mut second = Block::default();
         second.restart_header = Some(restart(8));
-        second.block_data = vec![[0; 16]; 8];
         au.substream_segment[0] = SubstreamSegment {
             block: vec![first, second],
             ..Default::default()
