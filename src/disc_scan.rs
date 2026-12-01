@@ -70,8 +70,10 @@ fn resolve_playlist(root: &Path, bdmv: &Path, supplied: &Path) -> Result<PathBuf
     bail!("playlist '{}' was not found; supply its path or filename", supplied.display())
 }
 
-/// Audit the explicitly selected playlist and its referenced M2TS and CLPI files.
-/// Does not auto-select a playlist, parse CLPI, discover PIDs, or decrypt content.
+/// Audit the explicitly selected playlist and referenced M2TS/CLPI files.
+/// Corroborates audio PIDs from MPLS STN and CLPI ProgramInfo, then resolves
+/// CPI EP_map points against the selected ATC/STC sequence and PlayItem range.
+/// Never auto-selects a playlist or decrypts content.
 pub fn scan_disc_folder(disc_root: &Path, supplied_playlist: &Path) -> Result<DiscScanReport> {
     let root = disc_root.canonicalize()
         .with_context(|| format!("opening disc folder {}", disc_root.display()))?;
