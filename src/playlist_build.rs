@@ -477,7 +477,7 @@ pub fn build_playlist_candidates(
     let truehd_branch_timing_csv_path = output_dir.join("truehd-branch-timing.csv");
     crate::write_json(&serde_json::json!({
         "note": "PTS values are anchored at exact PES payload-start AU boundaries (or the recognized initial timestamp prefix) and propagated by decoded AU duration; containing-PES PTS alone is not treated as exact AU PTS. Values are integer 1/1568th-of-90kHz subticks.",
-        "connections": truehd_branch_timing
+        "connections": &truehd_branch_timing
     }), &truehd_branch_timing_json_path)?;
     write_truehd_branch_timing_csv(&truehd_branch_timing, &truehd_branch_timing_csv_path)?;
     let write_separate = matches!(audio_layout, "separate" | "both");
@@ -789,6 +789,66 @@ mod output_validation_tests {
                 selected_frame_indices: indices, dropped_frame_indices: vec![] }],
             connections: vec![], total_excess_before_90khz_subticks: 0, total_excess_after_90khz_subticks: 0,
         }
+    }
+
+    #[test]
+    fn branch_timing_diagnostic_records_four_boundary_access_units_and_patent_arithmetic() {
+        let scale = PTS_SUBTICKS_PER_TICK;
+        let make_item = |clip: &str, in_time: u64, out_time: u64, pts: [i64; 3], index: usize| {
+            crate::PlayItemAudioTimeline {
+                clip_id: clip.into(),
+                play_item_index: Some(index),
+                connection_condition: Some(5),
+                source_path: None,
+                in_time_45khz: in_time,
+                out_time_45khz: out_time,
+                frames: pts.into_iter().enumerate().map(|(i, p)| PlaylistAudioFrame {
+                    source_offset: (i * 100) as u64,
+                    byte_len: 100,
+                    pts_90khz_subticks: p * scale,
+                    duration_90khz_subticks: 75 * scale,
+                }).collect(),
+            }
+        };
+        let timelines = vec![
+            make_item("out", 900, 1_000, [1_830, 1_905, 1_980], 1),
+            make_item("in", 1_000, 1_100, [1_990, 2_065, 2_140], 2),
+        ];
+        let selection = crate::select_connection_frames(
+            1_000,
+            crate::AudioFrameTiming { pts_90khz_subticks: 1_980 * scale, duration_90khz_subticks: 75 * scale },
+            1_000,
+            crate::AudioFrameTiming { pts_90khz_subticks: 1_990 * scale, duration_90khz_subticks: 75 * scale },
+            0,
+        ).unwrap();
+        let plan = PlaylistFrameSelectionPlan {
+            play_items: vec![
+                PlayItemFrameSelection { clip_id: "out".into(), play_item_index: Some(1),
+                    selected_frame_indices: vec![0, 1, 2], dropped_frame_indices: vec![] },
+                PlayItemFrameSelection { clip_id: "in".into(), play_item_index: Some(2),
+                    selected_frame_indices: vec![0, 1, 2], dropped_frame_indices: vec![] },
+            ],
+            connections: vec![crate::ConnectionPlanEntry {
+                outgoing_play_item: 1, incoming_play_item: 2, connection_condition: 5,
+                selection: Some(selection),
+            }],
+            total_excess_before_90khz_subticks: 0,
+            total_excess_after_90khz_subticks: selection.total_excess_after_90khz_subticks,
+        };
+        let diagnostics = build_truehd_branch_timing_diagnostics(&timelines, &plan).unwrap();
+        assert_eq!(diagnostics.len(), 1);
+        let boundary = &diagnostics[0];
+        assert_eq!(boundary.outgoing_previous.pts_90khz_subticks, 1_905 * scale);
+        assert_eq!(boundary.outgoing_last.pts_90khz_subticks, 1_980 * scale);
+        assert_eq!(boundary.incoming_first.pts_90khz_subticks, 1_990 * scale);
+        assert_eq!(boundary.incoming_next.pts_90khz_subticks, 2_065 * scale);
+        assert_eq!(boundary.a_m_90khz_subticks, Some(20 * scale));
+        assert_eq!(boundary.b_n_90khz_subticks, Some(10 * scale));
+        assert_eq!(boundary.outgoing_excess_90khz_subticks, Some(55 * scale));
+        assert_eq!(boundary.incoming_excess_90khz_subticks, Some(10 * scale));
+        assert_eq!(boundary.total_excess_after_90khz_subticks, 65 * scale);
+        assert!(boundary.outgoing_last.selected_for_output);
+        assert!(boundary.incoming_first.selected_for_output);
     }
 
     #[test]
