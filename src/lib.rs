@@ -168,12 +168,23 @@ pub struct LosslessCheckReport {
     pub status: String,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct LosslessAuditState {
     accumulator: u32,
     channel_assignment: [u8; 16],
     max_matrix_channel: Option<u8>,
     block_size: usize,
+}
+
+impl Default for LosslessAuditState {
+    fn default() -> Self {
+        Self {
+            accumulator: 0,
+            channel_assignment: [0; 16],
+            max_matrix_channel: None,
+            block_size: 8,
+        }
+    }
 }
 
 impl LosslessAuditState {
