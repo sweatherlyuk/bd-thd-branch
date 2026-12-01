@@ -785,4 +785,31 @@ mod tests {
         assert_eq!(split.report.truehd_access_units[0].pts_90khz_subticks, Some(90_000 * crate::PTS_SUBTICKS_PER_TICK));
         assert_eq!(split.report.ac3_frames[0].containing_pes_pts_90khz, Some(90_000));
     }
+
+    #[test]
+    fn pcm_capture_retains_two_trimmed_aus_at_each_edge_independent_of_selection() {
+        let scale = 2 * crate::PTS_SUBTICKS_PER_TICK;
+        let mut capture = PcmBoundaryCapture::new(10, 30);
+        for (index, tick) in [0i64, 10, 20, 30, 40].into_iter().enumerate() {
+            capture.observe(index, tick * scale, Some(vec![[index as i32; 16]]));
+        }
+        let pcm = capture.finish(5);
+        assert_eq!(pcm.len(), 5);
+        assert!(pcm[0].is_none());
+        assert_eq!(pcm[1].as_ref().unwrap()[0][0], 1);
+        assert_eq!(pcm[2].as_ref().unwrap()[0][0], 2);
+        assert_eq!(pcm[3].as_ref().unwrap()[0][0], 3);
+        assert!(pcm[4].is_none());
+    }
+
+    #[test]
+    fn pcm_capture_falls_back_to_first_au_when_trim_points_precede_clip() {
+        let scale = 2 * crate::PTS_SUBTICKS_PER_TICK;
+        let mut capture = PcmBoundaryCapture::new(10, 20);
+        capture.observe(0, 30 * scale, Some(vec![[7; 16]]));
+        capture.observe(1, 40 * scale, Some(vec![[8; 16]]));
+        let pcm = capture.finish(2);
+        assert_eq!(pcm[0].as_ref().unwrap()[0][0], 7);
+        assert!(pcm[1].is_none());
+    }
 }
