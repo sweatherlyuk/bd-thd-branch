@@ -598,7 +598,7 @@ pub fn build_playlist_candidates(
         truehd_mkvmerge_sync_ms: truehd_sync,
         ac3_mkvmerge_sync_ms: ac3_sync,
         mkvmerge_command,
-        warning: "candidate streams only: TrueHD restart-header/lossless-check repair, reference PCM comparison and player interoperability have not been validated; interleaved elementary-stream ordering is timestamp-derived and has not yet been validated against a real-disc reference stream".to_string(),
+        warning: "candidate streams only: automatic TrueHD restart-header/lossless-check repair and post-repair decoding are performed when mismatches are found; reference PCM comparison and player interoperability have not been validated; interleaved elementary-stream ordering is timestamp-derived and has not yet been validated against a real-disc reference stream".to_string(),
         audio_audit_json: audio_audit_json_path.display().to_string(),
         audio_audit_csv: audio_audit_csv_path.display().to_string(),
         truehd_timecodes,
