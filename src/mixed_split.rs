@@ -293,7 +293,7 @@ pub fn split_mixed_clip(data: &[u8], pes_segments: &[PesSegment]) -> Result<Mixe
                     sample_rate_hz = Some(decoded.sampling_frequency);
                     presentation_sample_start = Some(sample_cursor);
                     pcm_channel_count = Some(decoded.channel_count);
-                    const PCM_EDGE_SAMPLES: usize = 64;
+                    const PCM_EDGE_SAMPLES: usize = 16;
                     pcm_first_sample = decoded.pcm_data.first().copied();
                     pcm_last_sample = decoded.pcm_data.last().copied();
                     let head_end = decoded.pcm_data.len().min(PCM_EDGE_SAMPLES);
