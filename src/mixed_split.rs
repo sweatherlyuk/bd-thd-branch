@@ -6,6 +6,7 @@
 
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 
 use crate::{
     audio_split::{find_ac3_candidates, Ac3Candidate, TrueHdRange},
@@ -262,8 +263,8 @@ pub fn split_mixed_clip(data: &[u8], pes_segments: &[PesSegment]) -> Result<Mixe
         let mut sample_rate_hz = None;
         let mut presentation_sample_start = None;
         let mut pcm_head = Vec::new();
-        let mut pcm_tail = Vec::new();
         let mut pcm_channel_count = None;
+        let access_unit_index = truehd_access_units.len();
         match parser.parse_recovering(&frame) {
             Some(au) => match decoder.decode_presentation(&au, 0) {
                 Ok(decoded) => {
@@ -272,9 +273,14 @@ pub fn split_mixed_clip(data: &[u8], pes_segments: &[PesSegment]) -> Result<Mixe
                     presentation_sample_start = Some(sample_cursor);
                     pcm_channel_count = Some(decoded.channel_count);
                     const PCM_EDGE_SAMPLES: usize = 64;
-                    pcm_head = decoded.pcm_data.iter().take(PCM_EDGE_SAMPLES).copied().collect();
-                    pcm_tail = decoded.pcm_data.iter().rev().take(PCM_EDGE_SAMPLES).copied().collect();
-                    pcm_tail.reverse();
+                    if access_unit_index < 2 {
+                        pcm_head = decoded.pcm_data.iter().take(PCM_EDGE_SAMPLES).copied().collect();
+                    }
+                    let mut tail: Vec<[i32; 16]> = decoded.pcm_data.iter()
+                        .rev().take(PCM_EDGE_SAMPLES).copied().collect();
+                    tail.reverse();
+                    last_pcm_tails.push_back((source_start, tail, decoded.channel_count));
+                    if last_pcm_tails.len() > 2 { last_pcm_tails.pop_front(); }
                     sample_cursor = sample_cursor.saturating_add(decoded.sample_length as u64);
                 }
                 Err(_) => truehd_decode_errors += 1,
@@ -306,11 +312,18 @@ pub fn split_mixed_clip(data: &[u8], pes_segments: &[PesSegment]) -> Result<Mixe
             pts_anchor_unwrapped_90khz: None,
             pts_anchor_frame_delta: None,
             pcm_head,
-            pcm_tail,
+            pcm_tail: Vec::new(),
             pcm_channel_count,
         });
         truehd_bytes.extend_from_slice(&frame.data);
         expected_filtered_offset = filtered_end;
+    }
+
+    for (offset, tail, channel_count) in last_pcm_tails {
+        if let Some(frame) = truehd_access_units.iter_mut().rev().find(|frame| frame.offset == offset) {
+            frame.pcm_tail = tail;
+            frame.pcm_channel_count = Some(channel_count);
+        }
     }
 
     ensure!(!truehd_access_units.is_empty(), "no TrueHD access units were extracted");
