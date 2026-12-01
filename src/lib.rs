@@ -463,7 +463,11 @@ pub fn repair_truehd_file(path: &Path) -> Result<TrueHdRepairSummary> {
             let locations = crate::truehd_repair::locate_restart_headers(&frame.data)
                 .with_context(|| format!("scanning restart headers in AU {}", frame.index))?;
             let associated = associate_restart_headers(&au, &frame.data, &locations)?;
-            let envelopes = derive_substream_repair_envelopes(&au, &frame.data)?;
+            let envelopes = if au.substream_directory.iter().any(|directory| directory.crc_present) {
+                derive_substream_repair_envelopes(&au, &frame.data)?
+            } else {
+                Vec::new()
+            };
             let mut patched = frame.data.to_vec();
 
             for (presentation, block_index, accumulator) in pending {
@@ -471,14 +475,15 @@ pub fn repair_truehd_file(path: &Path) -> Result<TrueHdRepairSummary> {
                     .find(|(p, b, _)| *p == presentation && *b == block_index)
                     .map(|(_, _, location)| *location)
                     .ok_or_else(|| anyhow::anyhow!("no source offset for presentation {presentation}, block {block_index} in AU {}", frame.index))?;
-                let envelope = envelopes.iter().find(|envelope| {
-                    if envelope.presentation != presentation { return false; }
-                    let protected_end = envelope.parity_bit.unwrap_or(envelope.end_bit);
-                    location.header.start >= envelope.protected_data.start
-                        && location.restart_crc_bit + 8 <= protected_end
-                }).ok_or_else(|| anyhow::anyhow!("restart header is outside its derived substream envelope in AU {}", frame.index))?;
-
-                if let (Some(parity_bit), Some(crc_bit)) = (envelope.parity_bit, envelope.crc_bit) {
+                if au.substream_directory[presentation].crc_present {
+                    let envelope = envelopes.iter().find(|envelope| {
+                        if envelope.presentation != presentation { return false; }
+                        let protected_end = envelope.parity_bit.unwrap_or(envelope.end_bit);
+                        location.header.start >= envelope.protected_data.start
+                            && location.restart_crc_bit + 8 <= protected_end
+                    }).ok_or_else(|| anyhow::anyhow!("restart header is outside its derived substream envelope in AU {}", frame.index))?;
+                    let parity_bit = envelope.parity_bit.context("CRC-present substream has no parity field")?;
+                    let crc_bit = envelope.crc_bit.context("CRC-present substream has no CRC field")?;
                     crate::truehd_repair::patch_restart_integrity(
                         &mut patched,
                         crate::truehd_repair::RestartIntegrityLayout {
