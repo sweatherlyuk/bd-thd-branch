@@ -781,8 +781,18 @@ mod output_validation_tests {
             clip_id: "clip".into(), play_item_index: Some(1), connection_condition: Some(5),
             source_path: None, in_time_45khz: 0, out_time_45khz: 100,
             frames: vec![
-                PlaylistAudioFrame { source_offset: 0, byte_len: 2, pts_90khz_subticks: 100, duration_90khz_subticks: 10 },
-                PlaylistAudioFrame { source_offset: 2, byte_len: 2, pts_90khz_subticks: 110, duration_90khz_subticks: 10 },
+                PlaylistAudioFrame { source_offset: 0, byte_len: 2, pts_90khz_subticks: 100, duration_90khz_subticks: 10 
+                    pts_provenance: None,
+                    pts_anchor_pes_index: None,
+                    pts_anchor_elementary_offset: None,
+                    pts_anchor_unwrapped_90khz: None,
+                    pts_anchor_frame_delta: None,},
+                PlaylistAudioFrame { source_offset: 2, byte_len: 2, pts_90khz_subticks: 110, duration_90khz_subticks: 10 
+                    pts_provenance: None,
+                    pts_anchor_pes_index: None,
+                    pts_anchor_elementary_offset: None,
+                    pts_anchor_unwrapped_90khz: None,
+                    pts_anchor_frame_delta: None,},
             ],
         }
     }
@@ -811,6 +821,11 @@ mod output_validation_tests {
                     byte_len: 100,
                     pts_90khz_subticks: p * scale,
                     duration_90khz_subticks: 75 * scale,
+                    pts_provenance: None,
+                    pts_anchor_pes_index: None,
+                    pts_anchor_elementary_offset: None,
+                    pts_anchor_unwrapped_90khz: None,
+                    pts_anchor_frame_delta: None,
                 }).collect(),
             }
         };
