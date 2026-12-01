@@ -197,6 +197,7 @@ fn build_truehd_branch_timing_diagnostics(
         })
     };
     let mut diagnostics = Vec::with_capacity(plan.connections.len());
+    let mut carried_excess = plan.total_excess_before_90khz_subticks;
     for connection in &plan.connections {
         let outgoing_index = connection.outgoing_play_item.checked_sub(1)
             .context("invalid outgoing PlayItem index in branch plan")?;
@@ -209,6 +210,13 @@ fn build_truehd_branch_timing_diagnostics(
         let previous_index = outgoing.frames.len() - 2;
         let last_index = outgoing.frames.len() - 1;
         let selection = connection.selection;
+        let excess_before = selection
+            .map(|value| value.total_excess_before_90khz_subticks)
+            .unwrap_or(carried_excess);
+        let excess_after = selection
+            .map(|value| value.total_excess_after_90khz_subticks)
+            .unwrap_or(carried_excess);
+        carried_excess = excess_after;
         diagnostics.push(TrueHdBranchTimingDiagnostic {
             outgoing_play_item: connection.outgoing_play_item,
             incoming_play_item: connection.incoming_play_item,
@@ -225,12 +233,8 @@ fn build_truehd_branch_timing_diagnostics(
             b_n_90khz_subticks: selection.map(|value| value.b_n_90khz_subticks),
             outgoing_excess_90khz_subticks: selection.map(|value| value.outgoing_excess_90khz_subticks),
             incoming_excess_90khz_subticks: selection.map(|value| value.incoming_excess_90khz_subticks),
-            total_excess_before_90khz_subticks: selection
-                .map(|value| value.total_excess_before_90khz_subticks)
-                .unwrap_or(0),
-            total_excess_after_90khz_subticks: selection
-                .map(|value| value.total_excess_after_90khz_subticks)
-                .unwrap_or(0),
+            total_excess_before_90khz_subticks: excess_before,
+            total_excess_after_90khz_subticks: excess_after,
             decision: if let Some(value) = selection {
                 format!(
                     "CC=5: outgoing_last={}, incoming_first={}, accumulated_excess_before={}, after={}",
