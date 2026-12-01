@@ -1087,8 +1087,11 @@ mod output_validation_tests {
         outgoing.clip_id = "outgoing".into();
         outgoing.in_time_45khz = 90;
         outgoing.out_time_45khz = 100;
-        outgoing.frames[0].pts_90khz_subticks = 180;
-        outgoing.frames[1].pts_90khz_subticks = 190;
+        outgoing.frames[0].pts_90khz_subticks = 180 * PTS_SUBTICKS_PER_TICK;
+        outgoing.frames[1].pts_90khz_subticks = 190 * PTS_SUBTICKS_PER_TICK;
+        for frame in &mut outgoing.frames {
+            frame.duration_90khz_subticks = 10 * PTS_SUBTICKS_PER_TICK;
+        }
 
         let mut incoming = timeline();
         incoming.clip_id = "incoming".into();
@@ -1096,7 +1099,10 @@ mod output_validation_tests {
         incoming.in_time_45khz = 0;
         incoming.out_time_45khz = 10;
         incoming.frames[0].pts_90khz_subticks = 0;
-        incoming.frames[1].pts_90khz_subticks = 10;
+        incoming.frames[1].pts_90khz_subticks = 10 * PTS_SUBTICKS_PER_TICK;
+        for frame in &mut incoming.frames {
+            frame.duration_90khz_subticks = 10 * PTS_SUBTICKS_PER_TICK;
+        }
 
         let plan = PlaylistFrameSelectionPlan {
             play_items: vec![
