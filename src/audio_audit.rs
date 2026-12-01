@@ -11,6 +11,7 @@ pub struct AudioAuditChange {
     pub clip_id: String,
     pub source_frame_index: usize,
     pub source_offset: u64,
+    pub source_byte_len: usize,
     pub source_pts_90khz_subticks: Option<i64>,
     pub duration_90khz_subticks: Option<i64>,
     pub disposition: String,
@@ -49,7 +50,7 @@ fn collect_changes(
     source: &[Vec<AuditSourceFrame>],
     timelines: &[PlayItemAudioTimeline],
     plan: &PlaylistFrameSelectionPlan,
-    output_indices: &HashMap<(usize, usize), usize>,
+    _output_indices: &HashMap<(usize, usize), usize>,
 ) -> Vec<AudioAuditChange> {
     let mut changes = Vec::new();
     for (item_idx, source_frames) in source.iter().enumerate() {
@@ -73,7 +74,7 @@ fn collect_changes(
             changes.push(AudioAuditChange {
                 codec: codec.to_string(), output_track: output_track.to_string(),
                 play_item: item_idx + 1, clip_id: timeline.clip_id.clone(),
-                source_frame_index: source_idx, source_offset: frame.offset,
+                source_frame_index: source_idx, source_offset: frame.offset, source_byte_len: frame.byte_len,
                 source_pts_90khz_subticks: frame.pts,
                 duration_90khz_subticks: frame.duration,
                 disposition, output_frame_index, reason,
@@ -165,11 +166,11 @@ pub fn build_audio_audit(
 pub fn write_changes_csv(report: &AudioAuditReport, path: &std::path::Path) -> anyhow::Result<()> {
     use std::io::Write;
     let mut file = std::fs::File::create(path)?;
-    writeln!(file, "codec,output_track,play_item,clip_id,source_frame_index,source_offset,source_pts_90khz_subticks,duration_90khz_subticks,disposition,output_frame_index,reason")?;
+    writeln!(file, "codec,output_track,play_item,clip_id,source_frame_index,source_offset,source_byte_len,source_pts_90khz_subticks,duration_90khz_subticks,disposition,output_frame_index,reason")?;
     for c in &report.changes {
         let fields = [
             c.codec.clone(), c.output_track.clone(), c.play_item.to_string(), c.clip_id.clone(),
-            c.source_frame_index.to_string(), c.source_offset.to_string(),
+            c.source_frame_index.to_string(), c.source_offset.to_string(), c.source_byte_len.to_string(),
             c.source_pts_90khz_subticks.map(|v| v.to_string()).unwrap_or_default(),
             c.duration_90khz_subticks.map(|v| v.to_string()).unwrap_or_default(),
             c.disposition.clone(), c.output_frame_index.map(|v| v.to_string()).unwrap_or_default(),
