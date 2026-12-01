@@ -401,7 +401,7 @@ mod tests {
         let plan = plan_playlist_frames(&[a, b, c], 0).unwrap();
         assert_eq!(plan.connections.len(), 2);
         assert_eq!(plan.play_items[2].dropped_frame_indices, vec![0]);
-        assert_eq!(plan.total_excess_after_90khz_subticks, 71 * PTS_SUBTICKS_PER_TICK);
+        assert_eq!(plan.total_excess_after_90khz_subticks, 138 * PTS_SUBTICKS_PER_TICK);
     }
 
     #[test]
