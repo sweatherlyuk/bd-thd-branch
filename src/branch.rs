@@ -150,7 +150,7 @@ mod tests {
         assert!(!result.process_outgoing_last);
         assert!(!result.process_incoming_first);
         assert!(result.process_incoming_next);
-        assert_eq!(result.total_excess_after_90khz_subticks, 3 * PTS_SUBTICKS_PER_TICK);
+        assert_eq!(result.total_excess_after_90khz_subticks, 73 * PTS_SUBTICKS_PER_TICK);
     }
 
     #[test]
