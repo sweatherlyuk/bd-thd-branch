@@ -570,6 +570,20 @@ fn run() -> Result<()> {
             if let Some(path) = report_path {
                 println!("Build report: {}", path.display());
             }
+            if let Some(check) = &report.ac3_decode_check {
+                println!("AC-3 decode validation: {}", check.status);
+                if let Some(detail) = &check.detail { println!("AC-3 decoder detail: {detail}"); }
+            }
+            println!("TrueHD timeline continuity: {} ({} frames, {} gaps, {} overlaps)",
+                report.truehd_timeline_continuity.status, report.truehd_timeline_continuity.frame_count,
+                report.truehd_timeline_continuity.gap_count, report.truehd_timeline_continuity.overlap_count);
+            if let Some(check) = &report.ac3_timeline_continuity {
+                println!("AC-3 timeline continuity: {} ({} frames, {} gaps, {} overlaps)",
+                    check.status, check.frame_count, check.gap_count, check.overlap_count);
+            }
+            if let Some(check) = &report.interleaved_timeline_continuity {
+                println!("Interleaved timestamp ordering: {} ({} frames)", check.status, check.frame_count);
+            }
             if report.truehd_inspection_performed {
                 println!("TrueHD inspection: performed");
                 println!("TrueHD parser errors: {}; decoder/lossless-check warnings: {}",
