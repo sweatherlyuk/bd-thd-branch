@@ -118,16 +118,28 @@ pub struct TrueHdPcmBoundaryDiagnostic {
 /// by decoded AU duration. A PES PTS that merely contains an AU is not treated as
 /// an exact AU PTS. See each PlayItem split report for the PES anchor provenance.
 
-fn check_timeline_continuity(timelines: &[crate::PlayItemAudioTimeline], plan: &PlaylistFrameSelectionPlan) -> TimelineContinuityCheck {
+/// Check the selected codec frames on the playlist presentation timeline.
+///
+/// PES PTS values are clip-local and may legitimately repeat at every PlayItem.
+/// Map each frame through its PlayItem IN point and cumulative MPLS duration before
+/// comparing intervals; comparing raw clip PTS across PlayItems creates false overlaps.
+fn check_timeline_continuity(
+    timelines: &[crate::PlayItemAudioTimeline],
+    plan: &PlaylistFrameSelectionPlan,
+) -> Result<TimelineContinuityCheck> {
+    ensure!(timelines.len() == plan.play_items.len(), "timeline/selection counts differ");
     let mut frames: Vec<(i64, i64)> = Vec::new();
-    for (timeline, selection) in timelines.iter().zip(&plan.play_items) {
+    for (item_index, (timeline, selection)) in timelines.iter().zip(&plan.play_items).enumerate() {
         for &index in &selection.selected_frame_indices {
             if let Some(frame) = timeline.frames.get(index) {
-                frames.push((frame.pts_90khz_subticks, frame.duration_90khz_subticks));
+                frames.push((
+                    crate::mkv_timecodes::playlist_pts(timelines, item_index, index)?,
+                    frame.duration_90khz_subticks,
+                ));
             }
         }
     }
-    frames.sort_by_key(|f| f.0);
+    frames.sort_by_key(|frame| frame.0);
     let (mut gaps, mut overlaps, mut largest_gap, mut largest_overlap) = (0usize, 0usize, 0i64, 0i64);
     for pair in frames.windows(2) {
         let end = pair[0].0.saturating_add(pair[0].1);
@@ -135,11 +147,11 @@ fn check_timeline_continuity(timelines: &[crate::PlayItemAudioTimeline], plan: &
         if delta > 0 { gaps += 1; largest_gap = largest_gap.max(delta); }
         if delta < 0 { overlaps += 1; largest_overlap = largest_overlap.max(delta.saturating_abs()); }
     }
-    TimelineContinuityCheck {
+    Ok(TimelineContinuityCheck {
         frame_count: frames.len(), gap_count: gaps, overlap_count: overlaps,
         largest_gap_subticks: largest_gap, largest_overlap_subticks: largest_overlap,
         status: if gaps == 0 && overlaps == 0 { "passed".into() } else { "warning".into() },
-    }
+    })
 }
 
 fn decode_ac3_with_ffmpeg(path: &Path) -> CodecDecodeCheck {
@@ -215,7 +227,7 @@ pub struct PlaylistBuildReport {
     pub ac3_decode_check: Option<CodecDecodeCheck>,
     pub truehd_timeline_continuity: TimelineContinuityCheck,
     pub ac3_timeline_continuity: Option<TimelineContinuityCheck>,
-    pub interleaved_timeline_continuity: Option<TimelineContinuityCheck>,
+    /// Not applicable: TrueHD and its AC-3 core are parallel representations, not one sequential timeline.\n    pub interleaved_timeline_continuity: Option<TimelineContinuityCheck>,
     pub truehd_mkvmerge_sync_ms: f64,
     pub ac3_mkvmerge_sync_ms: Option<f64>,
     pub mkvmerge_command: String,
@@ -851,21 +863,14 @@ pub fn build_playlist_candidates(
         Some(interleaved_timecodes_path.display().to_string())
     } else { None };
 
-    let truehd_timeline_continuity = check_timeline_continuity(&truehd_timelines, &truehd_plan);
-    let ac3_timeline_continuity = ac3_plan.as_ref().map(|plan| check_timeline_continuity(&ac3_timelines, plan));
-    let interleaved_timeline_continuity = interleaved_assembled.as_ref().map(|_| {
-        let mut pts = Vec::new();
-        for (timeline, selection) in truehd_timelines.iter().zip(&truehd_plan.play_items) {
-            for &idx in &selection.selected_frame_indices { if let Some(f) = timeline.frames.get(idx) { pts.push(f.pts_90khz_subticks); } }
-        }
-        for (timeline, selection) in ac3_timelines.iter().zip(ac3_plan.as_ref().expect("interleaved layout requires AC3").play_items.iter()) {
-            for &idx in &selection.selected_frame_indices { if let Some(f) = timeline.frames.get(idx) { pts.push(f.pts_90khz_subticks); } }
-        }
-        pts.sort();
-        TimelineContinuityCheck { frame_count: pts.len(), gap_count: 0, overlap_count: 0,
-            largest_gap_subticks: 0, largest_overlap_subticks: 0,
-            status: "passed".into() }
-    });
+    let truehd_timeline_continuity = check_timeline_continuity(&truehd_timelines, &truehd_plan)?;
+    let ac3_timeline_continuity = ac3_plan.as_ref()
+        .map(|plan| check_timeline_continuity(&ac3_timelines, plan))
+        .transpose()?;
+    // TrueHD and its AC-3 core are two representations carried in one stream,
+    // not consecutive audio segments. A single mixed-frame gap/overlap metric
+    // is therefore not meaningful; leave this diagnostic unavailable.
+    let interleaved_timeline_continuity = None;
     let ac3_decode_check = if write_separate { ac3_output_path.as_ref().map(|path| decode_ac3_with_ffmpeg(path)) } else { None };
 
     let truehd_sync = sync_ms(&truehd_assembly_report);
@@ -1060,7 +1065,7 @@ mod output_validation_tests {
 
     #[test]
     fn reports_contiguous_frame_timeline_as_passed() {
-        let report = check_timeline_continuity(&[timeline()], &plan(vec![0, 1]));
+        let report = check_timeline_continuity(&[timeline()], &plan(vec![0, 1])).unwrap();
         assert_eq!(report.status, "passed");
         assert_eq!(report.gap_count, 0);
         assert_eq!(report.overlap_count, 0);
@@ -1070,9 +1075,44 @@ mod output_validation_tests {
     fn detects_gap_in_selected_timeline() {
         let mut t = timeline();
         t.frames[1].pts_90khz_subticks = 115;
-        let report = check_timeline_continuity(&[t], &plan(vec![0, 1]));
+        let report = check_timeline_continuity(&[t], &plan(vec![0, 1])).unwrap();
         assert_eq!(report.status, "warning");
         assert_eq!(report.gap_count, 1);
         assert_eq!(report.largest_gap_subticks, 5);
+    }
+
+    #[test]
+    fn maps_clip_local_pts_before_checking_playlist_continuity() {
+        let mut outgoing = timeline();
+        outgoing.clip_id = "outgoing".into();
+        outgoing.in_time_45khz = 90;
+        outgoing.out_time_45khz = 100;
+        outgoing.frames[0].pts_90khz_subticks = 180;
+        outgoing.frames[1].pts_90khz_subticks = 190;
+
+        let mut incoming = timeline();
+        incoming.clip_id = "incoming".into();
+        incoming.play_item_index = Some(2);
+        incoming.in_time_45khz = 0;
+        incoming.out_time_45khz = 10;
+        incoming.frames[0].pts_90khz_subticks = 0;
+        incoming.frames[1].pts_90khz_subticks = 10;
+
+        let plan = PlaylistFrameSelectionPlan {
+            play_items: vec![
+                PlayItemFrameSelection { clip_id: "outgoing".into(), play_item_index: Some(1),
+                    selected_frame_indices: vec![0, 1], dropped_frame_indices: vec![] },
+                PlayItemFrameSelection { clip_id: "incoming".into(), play_item_index: Some(2),
+                    selected_frame_indices: vec![0, 1], dropped_frame_indices: vec![] },
+            ],
+            connections: vec![],
+            total_excess_before_90khz_subticks: 0,
+            total_excess_after_90khz_subticks: 0,
+        };
+        let report = check_timeline_continuity(&[outgoing, incoming], &plan).unwrap();
+        assert_eq!(report.frame_count, 4);
+        assert_eq!(report.gap_count, 0);
+        assert_eq!(report.overlap_count, 0);
+        assert_eq!(report.status, "passed");
     }
 }
