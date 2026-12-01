@@ -160,9 +160,24 @@ mod tests {
             in_time_45khz: 0,
             out_time_45khz: 1,
             frames: vec![
-                PlaylistAudioFrame { source_offset: 0, byte_len: 2, pts_90khz_subticks: 0, duration_90khz_subticks: 1 },
-                PlaylistAudioFrame { source_offset: 2, byte_len: 2, pts_90khz_subticks: 1, duration_90khz_subticks: 1 },
-                PlaylistAudioFrame { source_offset: 4, byte_len: 2, pts_90khz_subticks: 2, duration_90khz_subticks: 1 },
+                PlaylistAudioFrame { source_offset: 0, byte_len: 2, pts_90khz_subticks: 0, duration_90khz_subticks: 1 
+                    pts_provenance: None,
+                    pts_anchor_pes_index: None,
+                    pts_anchor_elementary_offset: None,
+                    pts_anchor_unwrapped_90khz: None,
+                    pts_anchor_frame_delta: None,},
+                PlaylistAudioFrame { source_offset: 2, byte_len: 2, pts_90khz_subticks: 1, duration_90khz_subticks: 1 
+                    pts_provenance: None,
+                    pts_anchor_pes_index: None,
+                    pts_anchor_elementary_offset: None,
+                    pts_anchor_unwrapped_90khz: None,
+                    pts_anchor_frame_delta: None,},
+                PlaylistAudioFrame { source_offset: 4, byte_len: 2, pts_90khz_subticks: 2, duration_90khz_subticks: 1 
+                    pts_provenance: None,
+                    pts_anchor_pes_index: None,
+                    pts_anchor_elementary_offset: None,
+                    pts_anchor_unwrapped_90khz: None,
+                    pts_anchor_frame_delta: None,},
             ],
         };
         let timelines = vec![timeline("a", &a_path), timeline("b", &b_path)];
@@ -413,11 +428,26 @@ mod interleaved_tests {
             frames,
         };
         let truehd = vec![timeline(vec![
-            PlaylistAudioFrame { source_offset: 0, byte_len: 2, pts_90khz_subticks: 0, duration_90khz_subticks: 2 },
-            PlaylistAudioFrame { source_offset: 4, byte_len: 2, pts_90khz_subticks: 2, duration_90khz_subticks: 2 },
+            PlaylistAudioFrame { source_offset: 0, byte_len: 2, pts_90khz_subticks: 0, duration_90khz_subticks: 2 
+                    pts_provenance: None,
+                    pts_anchor_pes_index: None,
+                    pts_anchor_elementary_offset: None,
+                    pts_anchor_unwrapped_90khz: None,
+                    pts_anchor_frame_delta: None,},
+            PlaylistAudioFrame { source_offset: 4, byte_len: 2, pts_90khz_subticks: 2, duration_90khz_subticks: 2 
+                    pts_provenance: None,
+                    pts_anchor_pes_index: None,
+                    pts_anchor_elementary_offset: None,
+                    pts_anchor_unwrapped_90khz: None,
+                    pts_anchor_frame_delta: None,},
         ])];
         let ac3 = vec![timeline(vec![
-            PlaylistAudioFrame { source_offset: 2, byte_len: 2, pts_90khz_subticks: 0, duration_90khz_subticks: 4 },
+            PlaylistAudioFrame { source_offset: 2, byte_len: 2, pts_90khz_subticks: 0, duration_90khz_subticks: 4 
+                    pts_provenance: None,
+                    pts_anchor_pes_index: None,
+                    pts_anchor_elementary_offset: None,
+                    pts_anchor_unwrapped_90khz: None,
+                    pts_anchor_frame_delta: None,},
         ])];
         let plan = |indices: Vec<usize>| PlaylistFrameSelectionPlan {
             play_items: vec![PlayItemFrameSelection {
