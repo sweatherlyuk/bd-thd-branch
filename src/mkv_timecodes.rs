@@ -117,6 +117,21 @@ mod tests {
     }
 
     #[test]
+    fn interleaved_timecodes_follow_timestamp_and_source_byte_order() {
+        let thd = timeline(1, 0, 100, [0, 1000]);
+        let mut ac3 = timeline(1, 0, 100, [0, 500]);
+        ac3.frames[0].source_offset = 2;
+        ac3.frames[1].source_offset = 8;
+        let thd_plan = plan_items(vec![PlayItemFrameSelection { clip_id: "clip1".into(), play_item_index: Some(1),
+            selected_frame_indices: vec![0, 1], dropped_frame_indices: vec![] }]);
+        let ac3_plan = plan_items(vec![PlayItemFrameSelection { clip_id: "clip1".into(), play_item_index: Some(1),
+            selected_frame_indices: vec![0, 1], dropped_frame_indices: vec![] }]);
+        let combined = interleaved_timestamps(&[thd], &thd_plan, &[ac3], &ac3_plan).unwrap();
+        assert_eq!(combined.iter().map(|t| (t.pts_playlist_subticks, t.source_offset, t.codec_order)).collect::<Vec<_>>(),
+            vec![(0, 0, 0), (0, 2, 1), (500, 8, 1), (1000, 4, 0)]);
+    }
+
+    #[test]
     fn playlist_mapping_offsets_later_playitems_by_playlist_duration() {
         let first = timeline(1, 100, 200, [100 * 2 * 1568, 100 * 2 * 1568 + 1000]);
         let second = timeline(2, 50, 100, [50 * 2 * 1568, 50 * 2 * 1568 + 1000]);
