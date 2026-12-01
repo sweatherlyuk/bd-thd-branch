@@ -1016,6 +1016,29 @@ mod lossless_audit_tests {
     }
 
     #[test]
+    fn derives_substream_crc_envelope_from_end_pointer() {
+        let mut data = [0u8; 6];
+        let protected = crate::truehd_repair::BitRange { start: 0, len: 32 };
+        let parity = crate::truehd_repair::substream_parity(&data, protected).unwrap();
+        crate::truehd_repair::write_bits(&mut data, 32, 8, u64::from(parity)).unwrap();
+        let crc = crate::truehd_repair::crc8_bits(&data, protected, 0xa2, 0x63).unwrap();
+        crate::truehd_repair::write_bits(&mut data, 40, 8, u64::from(crc)).unwrap();
+
+        let mut au = AccessUnit::default();
+        au.substream_directory[0].substream_end_ptr = 3;
+        au.substream_directory[0].crc_present = true;
+        au.substream_segment[0].substream_parity = parity;
+        au.substream_segment[0].substream_crc = crc;
+
+        let envelopes = derive_substream_repair_envelopes(&au, &data).unwrap();
+        assert_eq!(envelopes.len(), 1);
+        assert_eq!(envelopes[0].protected_data, protected);
+        assert_eq!(envelopes[0].parity_bit, Some(32));
+        assert_eq!(envelopes[0].crc_bit, Some(40));
+        assert_eq!(envelopes[0].end_bit, 48);
+    }
+
+    #[test]
     fn audits_pcm_accumulator_across_blocks_and_resets_at_restart() {
         let mut au = AccessUnit::default();
         let mut first = Block::default();
