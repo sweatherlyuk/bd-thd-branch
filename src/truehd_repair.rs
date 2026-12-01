@@ -279,6 +279,36 @@ mod tests {
     }
 
     #[test]
+    fn refuses_stale_or_forged_restart_header_locations() {
+        let mut data = [0u8; 17];
+        let mut p = 0usize;
+        for (width, value) in [
+            (14, 0x31ea), (16, 0), (4, 0), (4, 1), (4, 1), (4, 0),
+            (23, 0), (4, 0), (5, 0), (5, 1), (5, 1), (1, 0),
+            (8, 0x55), (1, 0), (2, 0), (1, 0), (12, 0),
+            (6, 0), (6, 1),
+        ] {
+            write_bits(&mut data, p, width, value).unwrap();
+            p += width;
+        }
+        let crc = crc8_bits(&data, BitRange { start: 0, len: p }, 0, 0x1d).unwrap();
+        write_bits(&mut data, p, 8, u64::from(crc)).unwrap();
+        let location = locate_restart_headers(&data).unwrap()[0];
+
+        let mut stale = data;
+        stale[0] ^= 0x80;
+        let before = stale;
+        assert!(patch_restart_header_lossless(&mut stale, location, 0).is_err());
+        assert_eq!(stale, before);
+
+        let mut forged = location;
+        forged.lossless_check_bit += 1;
+        let mut candidate = data;
+        assert!(patch_restart_header_lossless(&mut candidate, forged, 0).is_err());
+        assert_eq!(candidate, data);
+    }
+
+    #[test]
     fn parity_includes_truehd_xor_constant() {
         assert_eq!(substream_parity(&[0x12, 0x34], BitRange { start: 0, len: 16 }).unwrap(), 0x8f);
     }
@@ -480,13 +510,36 @@ pub fn patch_restart_header_lossless(
     lossless_accumulator: u32,
 ) -> Result<()> {
     let mut staged = data.to_vec();
+    let total_bits = staged.len().checked_mul(8)
+        .ok_or_else(|| anyhow::anyhow!("input bit length overflow"))?;
     let header_end = location.header.end()?;
+    ensure!(location.header.len >= 113, "restart header is shorter than its fixed syntax");
     ensure!(header_end == location.restart_crc_bit, "restart CRC offset does not follow header");
-    ensure!(location.lossless_check_bit >= location.header.start
-        && location.lossless_check_bit.checked_add(8).is_some_and(|end| end <= header_end),
-        "lossless-check byte is outside restart header");
-    ensure!(location.restart_crc_bit.checked_add(8).is_some_and(|end| end <= staged.len() * 8),
+    ensure!(location.restart_crc_bit.checked_add(8).is_some_and(|end| end <= total_bits),
         "restart CRC byte is outside input");
+    ensure!(location.lossless_check_bit == location.header.start + 89,
+        "lossless-check offset does not match restart-header syntax");
+    ensure!(read_bits(&staged, location.header.start, 14)? as u16 == location.sync_word
+        && matches!(location.sync_word, 0x31ea | 0x31eb | 0x31ec),
+        "restart-header location does not point to its declared sync word");
+
+    let max_matrix = read_bits(&staged, location.header.start + 38, 4)? as u8;
+    ensure!(max_matrix == location.max_matrix_channel,
+        "restart-header channel count does not match supplied location");
+    let expected_len = 113usize.checked_add((max_matrix as usize + 1) * 6)
+        .ok_or_else(|| anyhow::anyhow!("restart-header length overflow"))?;
+    ensure!(location.header.len == expected_len,
+        "restart-header length does not match its channel-assignment syntax");
+    for matrix_channel in 0..=max_matrix as usize {
+        let actual = read_bits(&staged, location.header.start + 113 + matrix_channel * 6, 6)? as u8;
+        ensure!(actual == location.channel_assignment[matrix_channel],
+            "restart-header channel assignment does not match supplied location");
+    }
+
+    let original_crc = crc8_bits(&staged, location.header, 0x00, 0x1d)?;
+    let stored_crc = read_bits(&staged, location.restart_crc_bit, 8)? as u8;
+    ensure!(original_crc == stored_crc, "restart-header CRC is invalid before patching");
+
     write_bits(&mut staged, location.lossless_check_bit, 8,
         u64::from(fold_lossless_accumulator(lossless_accumulator)))?;
     let crc = crc8_bits(&staged, location.header, 0x00, 0x1d)?;
