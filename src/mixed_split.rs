@@ -28,6 +28,9 @@ pub struct MixedClipSplitReport {
 pub struct MixedClipSplit {
     pub truehd_bytes: Vec<u8>,
     pub ac3_bytes: Vec<u8>,
+    /// Decoded PCM for each TrueHD AU, aligned with report.truehd_access_units.
+    /// This is transient in-memory data and is not part of the JSON split report.
+    pub truehd_pcm_samples: Vec<Option<Vec<[i32; 16]>>>,
     pub report: MixedClipSplitReport,
 }
 
@@ -251,6 +254,7 @@ pub fn split_mixed_clip(data: &[u8], pes_segments: &[PesSegment]) -> Result<Mixe
     extractor.push_bytes(&filtered);
     let mut truehd_bytes = Vec::new();
     let mut truehd_access_units = Vec::new();
+    let mut truehd_pcm_samples = Vec::new();
     let mut extractor_errors = 0usize;
     let mut truehd_parse_errors = 0usize;
     let mut truehd_decode_errors = 0usize;
@@ -297,6 +301,7 @@ pub fn split_mixed_clip(data: &[u8], pes_segments: &[PesSegment]) -> Result<Mixe
         let mut pcm_tail_local_sum_squares = None;
         let mut pcm_tail_local_delta_count = 0usize;
         let mut pcm_channel_count = None;
+        let mut pcm_samples = None;
         match parser.parse_recovering(&frame) {
             Some(au) => match decoder.decode_presentation(&au, 0) {
                 Ok(decoded) => {
@@ -309,6 +314,7 @@ pub fn split_mixed_clip(data: &[u8], pes_segments: &[PesSegment]) -> Result<Mixe
                     // sample_length entries contain decoded audio; the remainder
                     // is padding and must not be used for edge diagnostics.
                     let valid_pcm = valid_pcm_samples(&decoded.pcm_data, decoded.sample_length)?;
+                    pcm_samples = Some(valid_pcm.to_vec());
                     pcm_first_sample = valid_pcm.first().copied();
                     pcm_last_sample = valid_pcm.last().copied();
                     let head_end = valid_pcm.len().min(PCM_EDGE_SAMPLES);
@@ -357,6 +363,7 @@ pub fn split_mixed_clip(data: &[u8], pes_segments: &[PesSegment]) -> Result<Mixe
             pcm_tail_local_delta_count,
             pcm_channel_count,
         });
+        truehd_pcm_samples.push(pcm_samples);
         truehd_bytes.extend_from_slice(&frame.data);
         expected_filtered_offset = filtered_end;
     }
@@ -432,6 +439,7 @@ pub fn split_mixed_clip(data: &[u8], pes_segments: &[PesSegment]) -> Result<Mixe
     Ok(MixedClipSplit {
         truehd_bytes,
         ac3_bytes,
+        truehd_pcm_samples,
         report: MixedClipSplitReport {
             truehd_access_units,
             ac3_frames,
