@@ -123,7 +123,7 @@ mod tests {
 
     #[test]
     fn folds_lossless_accumulator_to_eight_bits() {
-        assert_eq!(fold_lossless_accumulator(0x1234_5678), 0x5c);
+        assert_eq!(fold_lossless_accumulator(0x1234_5678), 0x08);
         assert_eq!(fold_lossless_accumulator(0), 0);
     }
 
@@ -149,6 +149,27 @@ mod tests {
     #[test]
     fn crc8_known_empty_ranges_return_initial_value() {
         assert_eq!(crc8_bits(&[0], BitRange { start: 0, len: 0 }, 0xa2, 0x63).unwrap(), 0xa2);
+    }
+
+    #[test]
+    fn patches_lossless_check_and_all_enclosing_integrity_fields() {
+        let mut data = [0u8; 6];
+        let layout = RestartIntegrityLayout {
+            header: BitRange { start: 0, len: 16 },
+            lossless_check_bit: 0,
+            restart_crc_bit: 16,
+            substream_data: BitRange { start: 0, len: 32 },
+            substream_parity_bit: 32,
+            substream_crc_bit: 40,
+        };
+        patch_restart_integrity(&mut data, layout, 0x1234_5678).unwrap();
+        assert_eq!(read_bits(&data, 0, 8).unwrap(), 0x08);
+        assert_eq!(read_bits(&data, 16, 8).unwrap(),
+            u64::from(crc8_bits(&data, layout.header, 0, 0x1d).unwrap()));
+        assert_eq!(read_bits(&data, 32, 8).unwrap(),
+            u64::from(substream_parity(&data, layout.substream_data).unwrap()));
+        assert_eq!(read_bits(&data, 40, 8).unwrap(),
+            u64::from(crc8_bits(&data, layout.substream_data, 0xa2, 0x63).unwrap()));
     }
 
     #[test]
