@@ -1036,7 +1036,7 @@ pub fn build_playlist_candidates(
         truehd_mkvmerge_sync_ms: truehd_sync,
         ac3_mkvmerge_sync_ms: ac3_sync,
         mkvmerge_command,
-        warning: "candidate streams only: TrueHD splice PCM edge metrics are now reported for each selected boundary, but they are not a perceptual/player-level pass/fail oracle; reference-disc and player interoperability have not been validated; interleaved elementary-stream ordering is timestamp-derived and has not yet been validated against a real-disc reference stream".to_string(),
+        warning: "candidate streams only: full decoded PCM for the two AUs on each side of every trimmed PlayItem boundary is exported regardless of selection, alongside seam metrics; this is a waveform diagnostic, not a perceptual/player-level pass/fail oracle; reference-disc and player interoperability have not been validated; interleaved elementary-stream ordering is timestamp-derived and has not yet been validated against a real-disc reference stream".to_string(),
         audio_audit_json: audio_audit_json_path.display().to_string(),
         audio_audit_csv: audio_audit_csv_path.display().to_string(),
         truehd_timecodes,
