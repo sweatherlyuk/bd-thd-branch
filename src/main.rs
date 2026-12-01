@@ -553,6 +553,8 @@ fn run() -> Result<()> {
                 write_json(&report, path)?;
             }
             println!("Audio layout: {}", report.audio_layout);
+            println!("Audio change audit (JSON): {}", report.audio_audit_json);
+            println!("Audio change audit (CSV): {}", report.audio_audit_csv);
             if let Some(path) = &report.truehd_output {
                 println!("Wrote candidate TrueHD track: {path}");
             }
