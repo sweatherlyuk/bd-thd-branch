@@ -97,7 +97,11 @@ mod tests {
         PlayItemAudioTimeline { clip_id: format!("clip{item}"), play_item_index: Some(item), connection_condition: Some(5),
             source_path: None, in_time_45khz: in_45k, out_time_45khz: out_45k,
             frames: pts.into_iter().enumerate().map(|(idx, p)| PlaylistAudioFrame { source_offset: idx as u64 * 4, byte_len: 4,
-                pts_90khz_subticks: p, duration_90khz_subticks: 100 }).collect() }
+                pts_90khz_subticks: p, duration_90khz_subticks: 100,
+                containing_pes_pts_90khz: None, containing_pes_unwrapped_pts_90khz: None,
+                pts_provenance: None, pts_anchor_pes_index: None,
+                pts_anchor_elementary_offset: None, pts_anchor_unwrapped_90khz: None,
+                pts_anchor_frame_delta: None }).collect() }
     }
     fn plan_items(items: Vec<PlayItemFrameSelection>) -> PlaylistFrameSelectionPlan {
         PlaylistFrameSelectionPlan { play_items: items, connections: vec![], total_excess_before_90khz_subticks: 0, total_excess_after_90khz_subticks: 0 }
