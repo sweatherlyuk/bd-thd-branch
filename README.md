@@ -88,7 +88,7 @@ Current validation coverage:
 - **AC-3:** headers, frame sizes, and CRC regions are validated on selected frames. If FFmpeg is available on PATH, the output AC-3 track is also decoded using FFmpeg; report status is `passed`, `failed`, or `unavailable`.
 - **Timeline checks:** selected separate TrueHD and AC-3 frame timelines are audited for gaps and overlaps; counts and largest observed gaps/overlaps are included in the JSON report and printed summary. A warning indicates gap/overlap found, not an automatic fatal error.
 - **Interleaved:** the report counts selected codec frames and reports timestamp ordering derived by the assembler. This is not independent reference-stream verification or a full interleaved decoder validation.
-- Reference-disc comparison, decoded PCM equivalence, TrueHD restart-header/lossless-check repair, and player interoperability remain unverified.
+- Reference-disc comparison, decoded PCM equivalence, automatic TrueHD restart-header/lossless-check repair, and player interoperability remain unverified. The in-project truehd_repair primitives can verify or transactionally rewrite an integrity envelope only when the caller supplies validated bit offsets and the independently calculated PCM lossless accumulator; no automatic syntax walk or PCM-state derivation is wired into playlist assembly yet.
 
  AC-3 frame headers, frame sizes, and CRC regions are checked, including selected output frames; AC-3 is not currently independently decoded for PCM/sample-count validation. The interleaved stream is frame-assembled in timestamp order and AC-3 frames are CRC-validated, but no full mixed-stream decoder or independent continuity audit is performed. Timing checks are based on reconstructed frame timelines and conservative PES PTS anchors; they are not reference-disc/PCM verification.
 
@@ -126,6 +126,12 @@ For debugging, the stages can be run separately:
 - The `truehd` dependency is the experimental parser/decoder from [truehdd/truehdd](https://github.com/truehdd/truehdd/tree/main/truehd).
 
 Never treat a passing parse or CRC check as proof of correct presentation. Validate both decoded tracks against a trusted reference PCM decode and test the resulting MKV in independent players.
+
+### TrueHD integrity-repair primitives
+
+The library exposes an in-house bit-level integrity layer (`verify_restart_integrity` and `patch_restart_integrity`). It checks the lossless-check byte, restart-header CRC, substream parity byte, and substream CRC using explicit absolute bit ranges. Verification is read-only and reports expected versus actual values. Patching stages changes in a temporary buffer and commits them only after all layout checks and calculations succeed, so invalid layouts cannot partially modify the source bytes.
+
+These functions are deliberately low-level: callers must already know the exact syntax-derived field offsets and supply the decoded-PCM lossless accumulator since the previous restart header. The project does **not** yet have its own complete TrueHD syntax walker or PCM decoder-state derivation, and these primitives are not invoked by playlist assembly. They therefore do not yet fix the FFmpeg “Lossless check failed” warnings on generated streams.
 
 ## Safety
 
