@@ -343,8 +343,8 @@ pub fn split_mixed_clip(data: &[u8], pes_segments: &[PesSegment]) -> Result<Mixe
     let ac3_durations: Vec<Option<i64>> = ac3_frames.iter()
         .map(|frame| frame.duration_90khz_subticks).collect();
     let ac3_pts = assign_frame_pts(&ac3_offsets, &ac3_durations, pes_segments, 0)?;
-    for (frame, pts) in ac3_frames.iter_mut().zip(ac3_pts) {
-        frame.pts_90khz_subticks = pts;
+    for (frame, assignment) in ac3_frames.iter_mut().zip(ac3_pts) {
+        frame.pts_90khz_subticks = assignment.pts_90khz_subticks;
     }
 
     let truehd_ranges: Vec<(usize, usize)> = truehd_access_units
@@ -478,7 +478,8 @@ mod tests {
             ],
             &segments,
             0,
-        ).unwrap();
+        ).unwrap().into_iter()
+            .map(|assignment| assignment.pts_90khz_subticks).collect::<Vec<_>>();
         assert_eq!(pts, vec![
             Some(90_000 * crate::PTS_SUBTICKS_PER_TICK),
             Some(90_075 * crate::PTS_SUBTICKS_PER_TICK),
@@ -500,7 +501,8 @@ mod tests {
             &[Some(duration), Some(duration), Some(duration)],
             &segments,
             0,
-        ).unwrap();
+        ).unwrap().into_iter()
+            .map(|assignment| assignment.pts_90khz_subticks).collect::<Vec<_>>();
         assert_eq!(pts, vec![
             Some(90_000 * crate::PTS_SUBTICKS_PER_TICK),
             Some(90_075 * crate::PTS_SUBTICKS_PER_TICK),
@@ -510,7 +512,8 @@ mod tests {
 
     #[test]
     fn leaves_unanchored_frames_without_guessed_timestamps() {
-        let pts = assign_frame_pts(&[10, 20], &[Some(100), Some(100)], &[], 0).unwrap();
+        let pts = assign_frame_pts(&[10, 20], &[Some(100), Some(100)], &[], 0).unwrap().into_iter()
+            .map(|assignment| assignment.pts_90khz_subticks).collect::<Vec<_>>();
         assert_eq!(pts, vec![None, None]);
     }
 
