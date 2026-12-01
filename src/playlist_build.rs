@@ -294,7 +294,7 @@ fn pcm_au_diagnostics_for_indices(
             frame_index,
             source_offset: frame.source_offset,
             byte_len: frame.byte_len as u64,
-            pts_90khz_subticks: frame.pts_90khz_subticks,
+            pts_90khz_subticks: Some(frame.pts_90khz_subticks),
             duration_90khz_subticks: frame.duration_90khz_subticks,
             sample_rate_hz: edge.and_then(|value| value.sample_rate_hz),
             channel_count: edge.and_then(|value| value.channel_count),
