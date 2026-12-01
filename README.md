@@ -86,7 +86,7 @@ Every `process` run writes:
 
 - `audio-audit.json` and `audio-audit-changes.csv`: source frames omitted by PlayItem IN/OUT trimming or branch selection. Retained frames are not listed.
 - `truehd-branch-timing.json` and `truehd-branch-timing.csv`: branch-boundary AUs, their source/PES PTS provenance, selection decisions, and accumulated-excess arithmetic.
-- `truehd-pcm-boundary.json`: compact decoded PCM edge summaries for the selected outgoing/incoming TrueHD AUs. This is a waveform diagnostic, not a perceptual or player-level pass/fail test.
+- `truehd-pcm-boundary.json`: complete decoded PCM sample matrices for the final two timeline AUs of every outgoing PlayItem and first two timeline AUs of every incoming PlayItem, including AUs dropped by branch selection, plus compact seam summaries. Each AU includes source/timing identity and its selection status. This is a waveform diagnostic, not a perceptual or player-level pass/fail test.
 - The MKVToolNix v2 timestamp sidecars described above.
 
 Use `--debug` to retain per-PlayItem `.es`, `.thd`, optional `.ac3`, and PES/PlayItem/split JSON intermediates. Without `--debug`, these intermediates are held in a temporary directory and removed after processing. With `--debug` and no explicit `--json` path, the build report is written to `build-report.json`.
