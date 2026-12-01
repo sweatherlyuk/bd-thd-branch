@@ -242,6 +242,8 @@ pub struct StreamReport {
     pub sample_rate: Option<u32>,
     pub decode_errors: usize,
     pub parse_errors: usize,
+    #[serde(default)]
+    pub lossless_checks: Vec<LosslessCheckReport>,
 }
 
 /// Aggregate result from a streaming TrueHD parser/decoder pass.
@@ -254,6 +256,8 @@ pub struct TrueHdValidationSummary {
     pub decode_errors: usize,
     pub branch_count: usize,
     pub invalid_branch_count: usize,
+    pub lossless_check_count: usize,
+    pub lossless_check_mismatch_count: usize,
 }
 
 /// Incremental playlist validator. Keep one instance for the complete assembled
@@ -272,6 +276,9 @@ pub struct TrueHdStreamValidator {
     sample_rate: Option<u32>,
     parse_errors: usize,
     decode_errors: usize,
+    lossless_state: LosslessAuditState,
+    lossless_check_count: usize,
+    lossless_check_mismatch_count: usize,
 }
 
 impl TrueHdStreamValidator {
@@ -287,6 +294,9 @@ impl TrueHdStreamValidator {
             sample_rate: None,
             parse_errors: 0,
             decode_errors: 0,
+            lossless_state: LosslessAuditState::default(),
+            lossless_check_count: 0,
+            lossless_check_mismatch_count: 0,
         })
     }
 
