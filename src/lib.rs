@@ -624,6 +624,8 @@ impl TrueHdStreamValidator {
                                 .collect::<Vec<_>>()
                         })
                     };
+                    let branch_restart = self.parser.branches().iter().any(|branch|
+                        branch.au_index as u64 == frame.index && !branch.conditions.is_valid());
                     match decoded {
                         Ok(decoded_units) if !decoded_units.is_empty() => {
                             for (presentation, decoded) in decoded_units {
@@ -631,7 +633,7 @@ impl TrueHdStreamValidator {
                                     .saturating_add(decoded.sample_length as u64);
                                 self.sample_rate = Some(decoded.sampling_frequency);
                                 match self.lossless_states[presentation].consume_access_unit(
-                                    &au, &decoded, presentation, self.access_units - 1,
+                                    &au, &decoded, presentation, self.access_units - 1, branch_restart,
                                 ) {
                                     Ok(checks) => {
                                         self.lossless_check_count += checks.len();
@@ -1079,7 +1081,7 @@ mod lossless_audit_tests {
         };
 
         let mut state = LosslessAuditState::default();
-        let checks = state.consume_access_unit(&au, &decoded, 0, 7).unwrap();
+        let checks = state.consume_access_unit(&au, &decoded, 0, 7, false).unwrap();
         assert_eq!(checks.len(), 2);
         assert_eq!(checks[0].status, "passed");
         assert_eq!(checks[1].calculated, 8);
