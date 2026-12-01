@@ -594,7 +594,7 @@ fn split_mixed_clip_internal(
 
     let truehd_pcm_samples = pcm_capture
         .map(|capture| capture.finish(truehd_access_units.len()))
-        .unwrap_or_default();
+        .unwrap_or_else(|| vec![None; truehd_access_units.len()]);
     Ok(MixedClipSplit {
         truehd_bytes,
         ac3_bytes,
