@@ -181,3 +181,38 @@ pub fn write_changes_csv(report: &AudioAuditReport, path: &std::path::Path) -> a
     }
     Ok(())
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{PlayItemFrameSelection, PlaylistAudioFrame};
+
+    #[test]
+    fn reports_only_trimmed_and_branch_dropped_source_frames() {
+        let timeline = PlayItemAudioTimeline {
+            clip_id: "00001".into(), play_item_index: Some(1), connection_condition: Some(5),
+            source_path: None, in_time_45khz: 0, out_time_45khz: 100,
+            frames: vec![
+                PlaylistAudioFrame { source_offset: 10, byte_len: 4, pts_90khz_subticks: 100, duration_90khz_subticks: 10 },
+                PlaylistAudioFrame { source_offset: 20, byte_len: 4, pts_90khz_subticks: 110, duration_90khz_subticks: 10 },
+            ],
+        };
+        let plan = PlaylistFrameSelectionPlan {
+            play_items: vec![PlayItemFrameSelection { clip_id: "00001".into(), play_item_index: Some(1),
+                selected_frame_indices: vec![0], dropped_frame_indices: vec![1] }],
+            connections: vec![], total_excess_before_90khz_subticks: 0, total_excess_after_90khz_subticks: 0,
+        };
+        let source = vec![vec![
+            AuditSourceFrame { offset: 10, byte_len: 4, pts: Some(100), duration: Some(10) },
+            AuditSourceFrame { offset: 20, byte_len: 4, pts: Some(110), duration: Some(10) },
+            AuditSourceFrame { offset: 30, byte_len: 4, pts: Some(120), duration: Some(10) },
+        ]];
+        let report = build_audio_audit("separate", &source, &[], &[timeline], &plan, None, None, 0, None, None);
+        assert_eq!(report.changes.len(), 2);
+        assert_eq!(report.changes[0].disposition, "dropped");
+        assert_eq!(report.changes[0].source_frame_index, 1);
+        assert_eq!(report.changes[1].disposition, "trimmed");
+        assert_eq!(report.changes[1].source_frame_index, 2);
+    }
+}
