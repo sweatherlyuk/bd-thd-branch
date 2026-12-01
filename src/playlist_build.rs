@@ -31,6 +31,45 @@ pub struct TimelineContinuityCheck {
     pub status: String,
 }
 
+/// Per-access-unit timing details used to make a single seamless-branch decision auditable.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BranchBoundaryFrameDiagnostic {
+    pub frame_index: usize,
+    pub source_offset: u64,
+    pub byte_len: usize,
+    pub pts_90khz_subticks: i64,
+    pub duration_90khz_subticks: i64,
+    pub selected_for_output: bool,
+}
+
+/// Exact inputs and arithmetic for one TrueHD PlayItem connection.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrueHdBranchTimingDiagnostic {
+    pub outgoing_play_item: usize,
+    pub incoming_play_item: usize,
+    pub outgoing_clip_id: String,
+    pub incoming_clip_id: String,
+    pub connection_condition: u8,
+    pub outgoing_out_time_45khz: u64,
+    pub incoming_in_time_45khz: u64,
+    pub outgoing_previous: BranchBoundaryFrameDiagnostic,
+    pub outgoing_last: BranchBoundaryFrameDiagnostic,
+    pub incoming_first: BranchBoundaryFrameDiagnostic,
+    pub incoming_next: BranchBoundaryFrameDiagnostic,
+    pub a_m_90khz_subticks: Option<i64>,
+    pub b_n_90khz_subticks: Option<i64>,
+    pub outgoing_excess_90khz_subticks: Option<i64>,
+    pub incoming_excess_90khz_subticks: Option<i64>,
+    pub total_excess_before_90khz_subticks: i64,
+    pub total_excess_after_90khz_subticks: i64,
+    pub decision: String,
+}
+
+/// These PTS values are anchored only where a TrueHD AU starts exactly at a PES
+/// payload boundary (or the recognized initial timestamp prefix), then propagated
+/// by decoded AU duration. A PES PTS that merely contains an AU is not treated as
+/// an exact AU PTS. See each PlayItem split report for the PES anchor provenance.
+
 fn check_timeline_continuity(timelines: &[crate::PlayItemAudioTimeline], plan: &PlaylistFrameSelectionPlan) -> TimelineContinuityCheck {
     let mut frames: Vec<(i64, i64)> = Vec::new();
     for (timeline, selection) in timelines.iter().zip(&plan.play_items) {
@@ -102,6 +141,9 @@ pub struct PlaylistBuildReport {
     pub interleaved_assembly: Option<InterleavedTrackReport>,
     pub interleaved_mkvmerge_sync_ms: Option<f64>,
     pub truehd_plan: PlaylistFrameSelectionPlan,
+    pub truehd_branch_timing: Vec<TrueHdBranchTimingDiagnostic>,
+    pub truehd_branch_timing_json: String,
+    pub truehd_branch_timing_csv: String,
     pub ac3_plan: Option<PlaylistFrameSelectionPlan>,
     pub truehd_assembly: AssembledTrackReport,
     pub ac3_assembly: Option<AssembledTrackReport>,
@@ -133,6 +175,108 @@ pub struct PlaylistBuildReport {
     pub truehd_timecodes: Option<String>,
     pub ac3_timecodes: Option<String>,
     pub interleaved_timecodes: Option<String>,
+}
+
+
+fn build_truehd_branch_timing_diagnostics(
+    timelines: &[crate::PlayItemAudioTimeline],
+    plan: &PlaylistFrameSelectionPlan,
+) -> Result<Vec<TrueHdBranchTimingDiagnostic>> {
+    ensure!(timelines.len() == plan.play_items.len(), "TrueHD timeline/plan counts differ");
+    let frame = |item_index: usize, frame_index: usize| -> Result<BranchBoundaryFrameDiagnostic> {
+        let timeline = timelines.get(item_index).context("branch diagnostic PlayItem out of range")?;
+        let selection = plan.play_items.get(item_index).context("branch diagnostic selection out of range")?;
+        let source = timeline.frames.get(frame_index).context("branch diagnostic frame out of range")?;
+        Ok(BranchBoundaryFrameDiagnostic {
+            frame_index,
+            source_offset: source.source_offset,
+            byte_len: source.byte_len,
+            pts_90khz_subticks: source.pts_90khz_subticks,
+            duration_90khz_subticks: source.duration_90khz_subticks,
+            selected_for_output: selection.selected_frame_indices.contains(&frame_index),
+        })
+    };
+    let mut diagnostics = Vec::with_capacity(plan.connections.len());
+    for connection in &plan.connections {
+        let outgoing_index = connection.outgoing_play_item.checked_sub(1)
+            .context("invalid outgoing PlayItem index in branch plan")?;
+        let incoming_index = connection.incoming_play_item.checked_sub(1)
+            .context("invalid incoming PlayItem index in branch plan")?;
+        let outgoing = timelines.get(outgoing_index).context("outgoing PlayItem missing")?;
+        let incoming = timelines.get(incoming_index).context("incoming PlayItem missing")?;
+        ensure!(outgoing.frames.len() >= 2 && incoming.frames.len() >= 2,
+            "branch diagnostic needs two boundary AUs on each side");
+        let previous_index = outgoing.frames.len() - 2;
+        let last_index = outgoing.frames.len() - 1;
+        let selection = connection.selection;
+        diagnostics.push(TrueHdBranchTimingDiagnostic {
+            outgoing_play_item: connection.outgoing_play_item,
+            incoming_play_item: connection.incoming_play_item,
+            outgoing_clip_id: outgoing.clip_id.clone(),
+            incoming_clip_id: incoming.clip_id.clone(),
+            connection_condition: connection.connection_condition,
+            outgoing_out_time_45khz: outgoing.out_time_45khz,
+            incoming_in_time_45khz: incoming.in_time_45khz,
+            outgoing_previous: frame(outgoing_index, previous_index)?,
+            outgoing_last: frame(outgoing_index, last_index)?,
+            incoming_first: frame(incoming_index, 0)?,
+            incoming_next: frame(incoming_index, 1)?,
+            a_m_90khz_subticks: selection.map(|value| value.a_m_90khz_subticks),
+            b_n_90khz_subticks: selection.map(|value| value.b_n_90khz_subticks),
+            outgoing_excess_90khz_subticks: selection.map(|value| value.outgoing_excess_90khz_subticks),
+            incoming_excess_90khz_subticks: selection.map(|value| value.incoming_excess_90khz_subticks),
+            total_excess_before_90khz_subticks: selection
+                .map(|value| value.total_excess_before_90khz_subticks)
+                .unwrap_or(0),
+            total_excess_after_90khz_subticks: selection
+                .map(|value| value.total_excess_after_90khz_subticks)
+                .unwrap_or(0),
+            decision: if let Some(value) = selection {
+                format!(
+                    "CC=5: outgoing_last={}, incoming_first={}, accumulated_excess_before={}, after={}",
+                    if value.process_outgoing_last { "keep" } else { "drop" },
+                    if value.process_incoming_first { "keep" } else { "drop" },
+                    value.total_excess_before_90khz_subticks,
+                    value.total_excess_after_90khz_subticks
+                )
+            } else {
+                format!("CC={}: preserve boundary AUs (no splice arithmetic)", connection.connection_condition)
+            },
+        });
+    }
+    Ok(diagnostics)
+}
+
+fn write_truehd_branch_timing_csv(
+    diagnostics: &[TrueHdBranchTimingDiagnostic],
+    path: &Path,
+) -> Result<()> {
+    let mut csv = String::from(
+        "outgoing_play_item,incoming_play_item,outgoing_clip_id,incoming_clip_id,connection_condition,out_time_45khz,in_time_45khz,frame_role,frame_index,source_offset,byte_len,pts_90khz_subticks,duration_90khz_subticks,selected_for_output,a_m_90khz_subticks,b_n_90khz_subticks,outgoing_excess_90khz_subticks,incoming_excess_90khz_subticks,total_excess_before_90khz_subticks,total_excess_after_90khz_subticks,decision\n"
+    );
+    for d in diagnostics {
+        for (role, f) in [
+            ("outgoing_previous", &d.outgoing_previous),
+            ("outgoing_last", &d.outgoing_last),
+            ("incoming_first", &d.incoming_first),
+            ("incoming_next", &d.incoming_next),
+        ] {
+            csv.push_str(&format!(
+                "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},\"{}\"\n",
+                d.outgoing_play_item, d.incoming_play_item, d.outgoing_clip_id, d.incoming_clip_id,
+                d.connection_condition, d.outgoing_out_time_45khz, d.incoming_in_time_45khz,
+                role, f.frame_index, f.source_offset, f.byte_len, f.pts_90khz_subticks,
+                f.duration_90khz_subticks, f.selected_for_output,
+                d.a_m_90khz_subticks.map(|v| v.to_string()).unwrap_or_default(),
+                d.b_n_90khz_subticks.map(|v| v.to_string()).unwrap_or_default(),
+                d.outgoing_excess_90khz_subticks.map(|v| v.to_string()).unwrap_or_default(),
+                d.incoming_excess_90khz_subticks.map(|v| v.to_string()).unwrap_or_default(),
+                d.total_excess_before_90khz_subticks, d.total_excess_after_90khz_subticks,
+                d.decision.replace('"', "\"\"")
+            ));
+        }
+    }
+    fs::write(path, csv).with_context(|| format!("writing {}", path.display()))
 }
 
 fn sync_ms(report: &AssembledTrackReport) -> f64 {
@@ -328,6 +472,14 @@ pub fn build_playlist_candidates(
     }
 
     let truehd_plan = plan_playlist_frames(&truehd_timelines, 0)?;
+    let truehd_branch_timing = build_truehd_branch_timing_diagnostics(&truehd_timelines, &truehd_plan)?;
+    let truehd_branch_timing_json_path = output_dir.join("truehd-branch-timing.json");
+    let truehd_branch_timing_csv_path = output_dir.join("truehd-branch-timing.csv");
+    crate::write_json(&serde_json::json!({
+        "note": "PTS values are anchored at exact PES payload-start AU boundaries (or the recognized initial timestamp prefix) and propagated by decoded AU duration; containing-PES PTS alone is not treated as exact AU PTS. Values are integer 1/1568th-of-90kHz subticks.",
+        "connections": truehd_branch_timing
+    }), &truehd_branch_timing_json_path)?;
+    write_truehd_branch_timing_csv(&truehd_branch_timing, &truehd_branch_timing_csv_path)?;
     let write_separate = matches!(audio_layout, "separate" | "both");
     let write_interleaved = matches!(audio_layout, "interleaved" | "both");
     let truehd_output_path = output_dir.join("playlist.thd");
@@ -583,6 +735,9 @@ pub fn build_playlist_candidates(
         interleaved_assembly: interleaved_assembled,
         interleaved_mkvmerge_sync_ms: interleaved_sync,
         truehd_plan,
+        truehd_branch_timing,
+        truehd_branch_timing_json: truehd_branch_timing_json_path.display().to_string(),
+        truehd_branch_timing_csv: truehd_branch_timing_csv_path.display().to_string(),
         ac3_plan,
         truehd_assembly: truehd_assembly_report,
         ac3_assembly: ac3_assembly_report,
