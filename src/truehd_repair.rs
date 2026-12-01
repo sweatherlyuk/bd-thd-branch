@@ -239,6 +239,36 @@ mod tests {
     }
 
     #[test]
+    fn locates_and_repairs_crc_valid_restart_header() {
+        let mut data = [0u8; 17];
+        let mut p = 0usize;
+        for (width, value) in [
+            (14, 0x31ea), (16, 0), (4, 0), (4, 1), (4, 1), (4, 0),
+            (23, 0), (4, 0), (5, 0), (5, 1), (5, 1), (1, 0),
+            (8, 0x55), (1, 0), (2, 0), (1, 0), (12, 0),
+            (6, 0), (6, 1),
+        ] {
+            write_bits(&mut data, p, width, value).unwrap();
+            p += width;
+        }
+        let header = BitRange { start: 0, len: p };
+        let crc = crc8_bits(&data, header, 0, 0x1d).unwrap();
+        write_bits(&mut data, p, 8, u64::from(crc)).unwrap();
+
+        let found = locate_restart_headers(&data).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].sync_word, 0x31ea);
+        assert_eq!(found[0].lossless_check_bit, 89);
+        assert_eq!(found[0].max_matrix_channel, 1);
+        assert_eq!(found[0].channel_assignment[..2], [0, 1]);
+
+        patch_restart_header_lossless(&mut data, found[0], 0x1234_5678).unwrap();
+        let repaired = locate_restart_headers(&data).unwrap();
+        assert_eq!(repaired.len(), 1);
+        assert_eq!(read_bits(&data, repaired[0].lossless_check_bit, 8).unwrap(), 0x08);
+    }
+
+    #[test]
     fn parity_includes_truehd_xor_constant() {
         assert_eq!(substream_parity(&[0x12, 0x34], BitRange { start: 0, len: 16 }).unwrap(), 0x8f);
     }
