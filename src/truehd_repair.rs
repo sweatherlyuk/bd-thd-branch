@@ -110,7 +110,7 @@ pub fn substream_parity(data: &[u8], range: BitRange) -> Result<u8> {
 
 /// Offsets are absolute bit positions. The CRC and parity fields are excluded
 /// from substream_data; the restart CRC follows the restart header immediately.
-pub fn patch_restart_integrity(
+fn patch_restart_integrity_inner(
     data: &mut [u8],
     layout: RestartIntegrityLayout,
     lossless_accumulator: u32,
@@ -242,4 +242,61 @@ mod tests {
     fn parity_includes_truehd_xor_constant() {
         assert_eq!(substream_parity(&[0x12, 0x34], BitRange { start: 0, len: 16 }).unwrap(), 0x8f);
     }
+}
+
+/// Values observed in a restart/substream integrity envelope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestartIntegrityReport {
+    pub lossless_check_expected: u8,
+    pub lossless_check_actual: u8,
+    pub restart_crc_expected: u8,
+    pub restart_crc_actual: u8,
+    pub substream_parity_expected: u8,
+    pub substream_parity_actual: u8,
+    pub substream_crc_expected: u8,
+    pub substream_crc_actual: u8,
+}
+
+impl RestartIntegrityReport {
+    pub fn is_valid(self) -> bool {
+        self.lossless_check_expected == self.lossless_check_actual
+            && self.restart_crc_expected == self.restart_crc_actual
+            && self.substream_parity_expected == self.substream_parity_actual
+            && self.substream_crc_expected == self.substream_crc_actual
+    }
+}
+
+/// Verify all four integrity values without modifying the supplied bytes.
+/// The lossless accumulator must have been calculated from decoded PCM since
+/// the preceding restart header; this function deliberately does not guess it.
+pub fn verify_restart_integrity(
+    data: &[u8],
+    layout: RestartIntegrityLayout,
+    lossless_accumulator: u32,
+) -> Result<RestartIntegrityReport> {
+    let mut expected = data.to_vec();
+    patch_restart_integrity_inner(&mut expected, layout, lossless_accumulator)?;
+    Ok(RestartIntegrityReport {
+        lossless_check_expected: read_bits(&expected, layout.lossless_check_bit, 8)? as u8,
+        lossless_check_actual: read_bits(data, layout.lossless_check_bit, 8)? as u8,
+        restart_crc_expected: read_bits(&expected, layout.restart_crc_bit, 8)? as u8,
+        restart_crc_actual: read_bits(data, layout.restart_crc_bit, 8)? as u8,
+        substream_parity_expected: read_bits(&expected, layout.substream_parity_bit, 8)? as u8,
+        substream_parity_actual: read_bits(data, layout.substream_parity_bit, 8)? as u8,
+        substream_crc_expected: read_bits(&expected, layout.substream_crc_bit, 8)? as u8,
+        substream_crc_actual: read_bits(data, layout.substream_crc_bit, 8)? as u8,
+    })
+}
+
+/// Patch transactionally: malformed layouts or calculation errors leave the
+/// caller's original buffer untouched.
+pub fn patch_restart_integrity(
+    data: &mut [u8],
+    layout: RestartIntegrityLayout,
+    lossless_accumulator: u32,
+) -> Result<()> {
+    let mut staged = data.to_vec();
+    patch_restart_integrity_inner(&mut staged, layout, lossless_accumulator)?;
+    data.copy_from_slice(&staged);
+    Ok(())
 }
