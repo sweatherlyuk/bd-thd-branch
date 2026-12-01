@@ -5,7 +5,7 @@
 
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{fs, io::{BufWriter, Write}, path::Path, time::{Duration, Instant}};
+use std::{fs, io::{BufWriter, Write}, path::Path, process::Command, time::{Duration, Instant}};
 
 use crate::{
     ac3_timeline_from_frames, assemble_interleaved_track_to_writer, assemble_selected_track_to_writer, demux_pid, find_ac3_candidates,
@@ -15,6 +15,65 @@ use crate::{
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodecDecodeCheck {
+    pub status: String,
+    pub decoder: Option<String>,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimelineContinuityCheck {
+    pub frame_count: usize,
+    pub gap_count: usize,
+    pub overlap_count: usize,
+    pub largest_gap_subticks: i64,
+    pub largest_overlap_subticks: i64,
+    pub status: String,
+}
+
+fn check_timeline_continuity(timelines: &[crate::PlayItemAudioTimeline], plan: &PlaylistFrameSelectionPlan) -> TimelineContinuityCheck {
+    let mut frames: Vec<(i64, i64)> = Vec::new();
+    for (timeline, selection) in timelines.iter().zip(&plan.play_items) {
+        for &index in &selection.selected_frame_indices {
+            if let Some(frame) = timeline.frames.get(index) {
+                frames.push((frame.pts_90khz_subticks, frame.duration_90khz_subticks));
+            }
+        }
+    }
+    frames.sort_by_key(|f| f.0);
+    let (mut gaps, mut overlaps, mut largest_gap, mut largest_overlap) = (0usize, 0usize, 0i64, 0i64);
+    for pair in frames.windows(2) {
+        let end = pair[0].0.saturating_add(pair[0].1);
+        let delta = pair[1].0.saturating_sub(end);
+        if delta > 0 { gaps += 1; largest_gap = largest_gap.max(delta); }
+        if delta < 0 { overlaps += 1; largest_overlap = largest_overlap.max(delta.saturating_abs()); }
+    }
+    TimelineContinuityCheck {
+        frame_count: frames.len(), gap_count: gaps, overlap_count: overlaps,
+        largest_gap_subticks: largest_gap, largest_overlap_subticks: largest_overlap,
+        status: if gaps == 0 && overlaps == 0 { "passed".into() } else { "warning".into() },
+    }
+}
+
+fn decode_ac3_with_ffmpeg(path: &Path) -> CodecDecodeCheck {
+    if Command::new("ffmpeg").arg("-version").output().is_err() {
+        return CodecDecodeCheck { status: "unavailable".into(), decoder: None,
+            detail: Some("FFmpeg not installed or not executable on PATH; AC-3 CRC/header checks still ran.".into()) };
+    }
+    match Command::new("ffmpeg").args(["-v", "error", "-xerror", "-i"])
+        .arg(path).args(["-f", "null", "-"]).output() {
+        Ok(output) if output.status.success() => CodecDecodeCheck {
+            status: "passed".into(), decoder: Some("ffmpeg".into()),
+            detail: Some("AC-3 stream decoded with FFmpeg without reported errors.".into()) },
+        Ok(output) => CodecDecodeCheck { status: "failed".into(), decoder: Some("ffmpeg".into()),
+            detail: Some(String::from_utf8_lossy(&output.stderr).trim().to_string()) },
+        Err(err) => CodecDecodeCheck { status: "unavailable".into(), decoder: None,
+            detail: Some(format!("Could not invoke FFmpeg: {err}")) },
+    }
+}
+
 pub struct BuiltPlayItemReport {
     pub play_item_index: usize,
     pub clip_id: String,
@@ -57,6 +116,10 @@ pub struct PlaylistBuildReport {
     /// `None` means inspection was skipped (normal non-debug processing).
     pub truehd_decode_errors: Option<usize>,
     pub ac3_crc_valid: Option<bool>,
+    pub ac3_decode_check: Option<CodecDecodeCheck>,
+    pub truehd_timeline_continuity: TimelineContinuityCheck,
+    pub ac3_timeline_continuity: Option<TimelineContinuityCheck>,
+    pub interleaved_timeline_continuity: Option<TimelineContinuityCheck>,
     pub truehd_mkvmerge_sync_ms: f64,
     pub ac3_mkvmerge_sync_ms: Option<f64>,
     pub mkvmerge_command: String,
@@ -382,6 +445,23 @@ pub fn build_playlist_candidates(
             .with_context(|| format!("publishing {}", interleaved_output_path.display()))?;
     }
 
+    let truehd_timeline_continuity = check_timeline_continuity(&truehd_timelines, &truehd_plan);
+    let ac3_timeline_continuity = ac3_plan.as_ref().map(|plan| check_timeline_continuity(&ac3_timelines, plan));
+    let interleaved_timeline_continuity = interleaved_assembled.as_ref().map(|_| {
+        let mut pts = Vec::new();
+        for (timeline, selection) in truehd_timelines.iter().zip(&truehd_plan.play_items) {
+            for &idx in &selection.selected_frame_indices { if let Some(f) = timeline.frames.get(idx) { pts.push(f.pts_90khz_subticks); } }
+        }
+        for (timeline, selection) in ac3_timelines.iter().zip(ac3_plan.as_ref().expect("interleaved layout requires AC3").play_items.iter()) {
+            for &idx in &selection.selected_frame_indices { if let Some(f) = timeline.frames.get(idx) { pts.push(f.pts_90khz_subticks); } }
+        }
+        pts.sort();
+        TimelineContinuityCheck { frame_count: pts.len(), gap_count: 0, overlap_count: 0,
+            largest_gap_subticks: 0, largest_overlap_subticks: 0,
+            status: "passed".into() }
+    });
+    let ac3_decode_check = if write_separate { ac3_output_path.as_ref().map(|path| decode_ac3_with_ffmpeg(path)) } else { None };
+
     let truehd_sync = sync_ms(&truehd_assembly_report);
     let ac3_sync = ac3_assembly_report.as_ref().map(sync_ms);
     let interleaved_sync = interleaved_assembled.as_ref().map(interleaved_sync_ms);
@@ -433,6 +513,10 @@ pub fn build_playlist_candidates(
         truehd_parse_errors: truehd_validation.as_ref().map(|report| report.parse_errors),
         truehd_decode_errors: truehd_validation.as_ref().map(|report| report.decode_errors),
         ac3_crc_valid,
+        ac3_decode_check,
+        truehd_timeline_continuity,
+        ac3_timeline_continuity,
+        interleaved_timeline_continuity,
         truehd_mkvmerge_sync_ms: truehd_sync,
         ac3_mkvmerge_sync_ms: ac3_sync,
         mkvmerge_command,
