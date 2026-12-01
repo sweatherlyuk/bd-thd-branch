@@ -87,6 +87,22 @@ struct TrueHdPcmFrameEdge {
     tail_local_peak_abs_delta: Option<i64>,
     tail_local_sum_squares: Option<u64>,
     tail_local_delta_count: usize,
+    pcm_samples: Option<Vec<[i32; 16]>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrueHdPcmAuDiagnostic {
+    pub frame_index: usize,
+    pub source_offset: u64,
+    pub byte_len: u64,
+    pub pts_90khz_subticks: Option<i64>,
+    pub duration_90khz_subticks: i64,
+    pub sample_rate_hz: Option<u32>,
+    pub channel_count: Option<usize>,
+    pub decoded_sample_count: Option<usize>,
+    pub selected_for_output: bool,
+    /// Sample-major decoded matrix data in decoder channel order; not speaker-remapped.
+    pub pcm_samples: Option<Vec<[i32; 16]>>,
 }
 
 /// Waveform comparison at the exact pair of AUs selected by the branch plan.
@@ -110,6 +126,10 @@ pub struct TrueHdPcmBoundaryDiagnostic {
     pub local_peak_abs_delta: Option<i64>,
     pub local_rms_delta: Option<f64>,
     pub seam_to_local_rms_ratio: Option<f64>,
+    /// Last two timeline AUs of the outgoing PlayItem, whether selected or dropped.
+    pub outgoing_last_two_aus: Vec<TrueHdPcmAuDiagnostic>,
+    /// First two timeline AUs of the incoming PlayItem, whether selected or dropped.
+    pub incoming_first_two_aus: Vec<TrueHdPcmAuDiagnostic>,
     pub status: String,
 }
 
@@ -251,6 +271,41 @@ fn pcm_edge_for_frame<'a>(
     edges.get(item_index)?.iter().find(|edge| edge.source_offset == source_offset)
 }
 
+fn pcm_edge_frame_indices(frame_count: usize) -> Vec<usize> {
+    let mut indices: Vec<usize> = (0..frame_count.min(2)).collect();
+    for index in frame_count.saturating_sub(2)..frame_count {
+        if !indices.contains(&index) {
+            indices.push(index);
+        }
+    }
+    indices
+}
+
+fn pcm_au_diagnostics_for_indices(
+    timeline: &crate::PlayItemAudioTimeline,
+    selection: Option<&crate::PlaylistItemFrameSelection>,
+    edges: &[TrueHdPcmFrameEdge],
+    indices: impl IntoIterator<Item = usize>,
+) -> Vec<TrueHdPcmAuDiagnostic> {
+    indices.into_iter().filter_map(|frame_index| {
+        let frame = timeline.frames.get(frame_index)?;
+        let edge = edges.iter().find(|edge| edge.source_offset == frame.source_offset);
+        Some(TrueHdPcmAuDiagnostic {
+            frame_index,
+            source_offset: frame.source_offset,
+            byte_len: frame.byte_len as u64,
+            pts_90khz_subticks: Some(frame.pts_90khz_subticks),
+            duration_90khz_subticks: frame.duration_90khz_subticks,
+            sample_rate_hz: edge.and_then(|value| value.sample_rate_hz),
+            channel_count: edge.and_then(|value| value.channel_count),
+            decoded_sample_count: edge.and_then(|value| value.pcm_samples.as_ref().map(Vec::len)),
+            selected_for_output: selection.is_some_and(|value|
+                value.selected_frame_indices.contains(&frame_index)),
+            pcm_samples: edge.and_then(|value| value.pcm_samples.clone()),
+        })
+    }).collect()
+}
+
 fn build_truehd_pcm_boundary_diagnostics(
     timelines: &[crate::PlayItemAudioTimeline],
     plan: &PlaylistFrameSelectionPlan,
@@ -265,6 +320,22 @@ fn build_truehd_pcm_boundary_diagnostics(
         let in_frame_idx = in_selection.and_then(|selection| selection.selected_frame_indices.first()).copied();
         let outgoing = out_frame_idx.and_then(|index| pcm_edge_for_frame(timelines, edges, out_idx, index));
         let incoming = in_frame_idx.and_then(|index| pcm_edge_for_frame(timelines, edges, in_idx, index));
+        let outgoing_last_two_aus = timelines.get(out_idx).map(|timeline| {
+            pcm_au_diagnostics_for_indices(
+                timeline,
+                out_selection,
+                edges.get(out_idx).map(Vec::as_slice).unwrap_or(&[]),
+                timeline.frames.len().saturating_sub(2)..timeline.frames.len(),
+            )
+        }).unwrap_or_default();
+        let incoming_first_two_aus = timelines.get(in_idx).map(|timeline| {
+            pcm_au_diagnostics_for_indices(
+                timeline,
+                in_selection,
+                edges.get(in_idx).map(Vec::as_slice).unwrap_or(&[]),
+                0..timeline.frames.len().min(2),
+            )
+        }).unwrap_or_default();
 
         let mut sample_rate_hz = None;
         let mut channel_count = None;
@@ -332,6 +403,8 @@ fn build_truehd_pcm_boundary_diagnostics(
             local_peak_abs_delta: local_peak,
             local_rms_delta: local_rms,
             seam_to_local_rms_ratio: ratio,
+            outgoing_last_two_aus,
+            incoming_first_two_aus,
             status,
         }
     }).collect()
@@ -573,19 +646,6 @@ pub fn build_playlist_candidates(
         let split = split_mixed_clip(&es, &demux_report.pes_segments)
             .with_context(|| format!("splitting mixed audio for PlayItem {}", item.index))?;
         truehd_source_frames.push(split.report.truehd_access_units.iter().map(|f| crate::audio_audit::AuditSourceFrame { offset: f.offset as u64, byte_len: f.length, pts: f.pts_90khz_subticks, duration: f.duration_90khz_subticks }).collect());
-        truehd_pcm_edges.push(split.report.truehd_access_units.iter().map(|f| TrueHdPcmFrameEdge {
-            source_offset: f.offset as u64,
-            sample_rate_hz: f.sample_rate_hz,
-            channel_count: f.pcm_channel_count,
-            first_sample: f.pcm_first_sample,
-            last_sample: f.pcm_last_sample,
-            head_local_peak_abs_delta: f.pcm_head_local_peak_abs_delta,
-            head_local_sum_squares: f.pcm_head_local_sum_squares,
-            head_local_delta_count: f.pcm_head_local_delta_count,
-            tail_local_peak_abs_delta: f.pcm_tail_local_peak_abs_delta,
-            tail_local_sum_squares: f.pcm_tail_local_sum_squares,
-            tail_local_delta_count: f.pcm_tail_local_delta_count,
-        }).collect());
         ac3_source_frames.push(split.report.ac3_frames.iter().map(|f| crate::audio_audit::AuditSourceFrame { offset: f.offset as u64, byte_len: f.header.frame_size_bytes, pts: f.pts_90khz_subticks, duration: f.duration_90khz_subticks }).collect());
         let truehd_clip_path = output_dir.join(format!("{stem}.thd"));
         if debug {
@@ -626,6 +686,31 @@ pub fn build_playlist_candidates(
         truehd_timeline.play_item_index = Some(item.index);
         truehd_timeline.connection_condition = Some(item.connection_condition);
         let truehd_timeline_frames = truehd_timeline.frames.len();
+        let edge_indices = pcm_edge_frame_indices(truehd_timeline.frames.len());
+        let mut item_pcm_edges = Vec::with_capacity(edge_indices.len());
+        for frame_index in edge_indices {
+            let timeline_frame = &truehd_timeline.frames[frame_index];
+            if let Some(au_index) = split.report.truehd_access_units.iter()
+                .position(|au| au.offset as u64 == timeline_frame.source_offset)
+            {
+                let au = &split.report.truehd_access_units[au_index];
+                item_pcm_edges.push(TrueHdPcmFrameEdge {
+                    source_offset: au.offset as u64,
+                    sample_rate_hz: au.sample_rate_hz,
+                    channel_count: au.pcm_channel_count,
+                    first_sample: au.pcm_first_sample,
+                    last_sample: au.pcm_last_sample,
+                    head_local_peak_abs_delta: au.pcm_head_local_peak_abs_delta,
+                    head_local_sum_squares: au.pcm_head_local_sum_squares,
+                    head_local_delta_count: au.pcm_head_local_delta_count,
+                    tail_local_peak_abs_delta: au.pcm_tail_local_peak_abs_delta,
+                    tail_local_sum_squares: au.pcm_tail_local_sum_squares,
+                    tail_local_delta_count: au.pcm_tail_local_delta_count,
+                    pcm_samples: split.truehd_pcm_samples.get(au_index).cloned().flatten(),
+                });
+            }
+        }
+        truehd_pcm_edges.push(item_pcm_edges);
         truehd_timelines.push(truehd_timeline);
 
         let ac3_timeline_frames = if has_ac3 {
@@ -667,7 +752,7 @@ pub fn build_playlist_candidates(
     let truehd_pcm_boundary = build_truehd_pcm_boundary_diagnostics(&truehd_timelines, &truehd_plan, &truehd_pcm_edges);
     let truehd_pcm_boundary_json_path = output_dir.join("truehd-pcm-boundary.json");
     crate::write_json(&serde_json::json!({
-        "note": "PCM samples were decoded in source-clip AU order with the TrueHD decoder state carried through each clip. For every AU, compact first/last sample and 16-sample local-variation summaries are retained; the report includes the actual outgoing-last and incoming-first 16-slot matrix sample vectors, their signed per-matrix-channel deltas, and local variation context. Matrix channels are not speaker-remapped. This is a waveform diagnostic, not a perceptual or player-level pass/fail oracle.",
+        "note": "PCM was decoded in source-clip AU order with TrueHD decoder state carried through each clip. For every playlist join, this report includes the complete decoded PCM sample matrices for the final two timeline AUs of the outgoing PlayItem and initial two timeline AUs of the incoming PlayItem, regardless of whether branch selection retained or dropped them. Each AU includes source/timing identity and selected_for_output. The 16-slot matrices are sample-major in decoder channel order and are not speaker-remapped. AUs are intentionally repeated when they participate in adjacent joins. This is a waveform diagnostic, not a perceptual or player-level pass/fail oracle.",
         "connections": &truehd_pcm_boundary
     }), &truehd_pcm_boundary_json_path)?;
     let truehd_branch_timing_json_path = output_dir.join("truehd-branch-timing.json");
@@ -1121,5 +1206,20 @@ mod output_validation_tests {
         assert_eq!(report.gap_count, 0);
         assert_eq!(report.overlap_count, 0);
         assert_eq!(report.status, "passed");
+    }
+}
+
+
+#[cfg(test)]
+mod pcm_edge_diagnostic_tests {
+    use super::pcm_edge_frame_indices;
+
+    #[test]
+    fn retains_first_and_last_two_unique_frame_indices() {
+        assert_eq!(pcm_edge_frame_indices(0), Vec::<usize>::new());
+        assert_eq!(pcm_edge_frame_indices(1), vec![0]);
+        assert_eq!(pcm_edge_frame_indices(2), vec![0, 1]);
+        assert_eq!(pcm_edge_frame_indices(3), vec![0, 1, 2]);
+        assert_eq!(pcm_edge_frame_indices(8), vec![0, 1, 6, 7]);
     }
 }
