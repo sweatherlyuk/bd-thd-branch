@@ -523,3 +523,46 @@ pub fn build_playlist_candidates(
         warning: "candidate streams only: TrueHD restart-header/lossless-check repair, reference PCM comparison and player interoperability have not been validated; interleaved elementary-stream ordering is timestamp-derived and has not yet been validated against a real-disc reference stream".to_string(),
     })
 }
+
+#[cfg(test)]
+mod output_validation_tests {
+    use super::*;
+    use crate::{PlaylistAudioFrame, PlayItemFrameSelection};
+
+    fn timeline() -> crate::PlayItemAudioTimeline {
+        crate::PlayItemAudioTimeline {
+            clip_id: "clip".into(), play_item_index: Some(1), connection_condition: Some(5),
+            source_path: None, in_time_45khz: 0, out_time_45khz: 100,
+            frames: vec![
+                PlaylistAudioFrame { source_offset: 0, byte_len: 2, pts_90khz_subticks: 100, duration_90khz_subticks: 10 },
+                PlaylistAudioFrame { source_offset: 2, byte_len: 2, pts_90khz_subticks: 110, duration_90khz_subticks: 10 },
+            ],
+        }
+    }
+
+    fn plan(indices: Vec<usize>) -> PlaylistFrameSelectionPlan {
+        PlaylistFrameSelectionPlan {
+            play_items: vec![PlayItemFrameSelection { clip_id: "clip".into(), play_item_index: Some(1),
+                selected_frame_indices: indices, dropped_frame_indices: vec![] }],
+            connections: vec![], total_excess_before_90khz_subticks: 0, total_excess_after_90khz_subticks: 0,
+        }
+    }
+
+    #[test]
+    fn reports_contiguous_frame_timeline_as_passed() {
+        let report = check_timeline_continuity(&[timeline()], &plan(vec![0, 1]));
+        assert_eq!(report.status, "passed");
+        assert_eq!(report.gap_count, 0);
+        assert_eq!(report.overlap_count, 0);
+    }
+
+    #[test]
+    fn detects_gap_in_selected_timeline() {
+        let mut t = timeline();
+        t.frames[1].pts_90khz_subticks = 115;
+        let report = check_timeline_continuity(&[t], &plan(vec![0, 1]));
+        assert_eq!(report.status, "warning");
+        assert_eq!(report.gap_count, 1);
+        assert_eq!(report.largest_gap_subticks, 5);
+    }
+}
