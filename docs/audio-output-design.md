@@ -12,6 +12,15 @@ Interleaved output is currently a candidate stream: ordering is derived from rec
 
 Per-PlayItem intermediate files (`.es`, per-clip `.thd`/`.ac3`, and PES/PlayItem/split JSON sidecars) are retained only when `process --debug` is supplied. Otherwise they are created in a temporary working directory and removed after assembly. The final assembled-playlist TrueHD inspection/decoder pass runs by default, whether or not `--debug` is supplied. Supply `--skip-output-file-validation` to skip it for a faster run. This is independent of intermediate-file retention. The second pass can be expensive on long playlists. The report exposes `truehd_inspection_performed` and `output_file_validation_skipped`; parse/decode error counts are `null` when validation was skipped and numeric when it ran.
 
+## Current validation coverage and CLI flags
+
+Use `bd-thd-branch process --help` for the command's generated help, including descriptions for `--debug`, `--skip-output-file-validation`, `--pes-prefix`, and `--json`.
+
+- Final playlist TrueHD parser/decoder inspection is enabled by default. `--skip-output-file-validation` skips that final pass only; it does not disable earlier demux, transport, framing, CRC, timing, or branch-selection checks.
+- AC-3 header/frame-size and CRC validation is performed while splitting and again on selected output frames. AC-3 is not yet independently decoded for decoded sample-count or PCM continuity validation.
+- Interleaved output is assembled from frame descriptors in reconstructed timestamp order. AC-3 CRC checks apply to selected AC-3 frames, but a full interleaved decoder/timeline audit is not implemented.
+- Timing and branch planning checks reject unresolved timing and known discontinuities as described above. They are conservative reconstruction checks, not reference-disc timing verification or PCM equivalence proof.
+
 Playlist assembly writes selected byte ranges directly to temporary files in bounded chunks. The complete playlist TrueHD stream is fed through one persistent extractor/parser/decoder as those bytes are written, preserving state across PlayItem boundaries without retaining a playlist-sized output buffer or per-AU report vector. Interleaved output retains only sorted frame descriptors and streams payload ranges from source files. AC-3 output is CRC-checked one selected frame at a time. The build report records the time spent feeding the TrueHD validator in `truehd_validation_elapsed_ms`.
 
 ## Elementary-stream model
