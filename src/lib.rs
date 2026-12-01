@@ -173,6 +173,7 @@ struct LosslessAuditState {
     accumulator: u32,
     channel_assignment: [u8; 16],
     max_matrix_channel: Option<u8>,
+    block_size: usize,
 }
 
 impl LosslessAuditState {
@@ -210,8 +211,11 @@ impl LosslessAuditState {
                 }
             }
 
-            let block_samples = block.block_data.len();
-            ensure!(block_samples > 0, "parsed TrueHD block has no decoded sample rows");
+            if let Some(block_size) = block.block_header.as_ref().and_then(|header| header.block_size) {
+                self.block_size = block_size;
+            }
+            let block_samples = self.block_size;
+            ensure!((8..=160).contains(&block_samples), "parsed TrueHD block size is outside 8..=160");
             let end = sample_offset.checked_add(block_samples)
                 .context("TrueHD block sample offset overflow")?;
             ensure!(end <= decoded.sample_length && end <= decoded.pcm_data.len(),
@@ -721,7 +725,7 @@ mod lossless_audit_tests {
             ..Default::default()
         };
 
-        let mut pcm = vec![[0; 16]; 16];
+        let mut pcm = [[0; 16]; 160];
         for (index, sample) in pcm.iter_mut().take(8).enumerate() {
             sample[0] = (index + 1) as i32;
         }
