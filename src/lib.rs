@@ -687,3 +687,62 @@ mod tests {
         assert!(!parsed.items[0].is_multi_angle);
     }
 }
+
+#[cfg(test)]
+mod lossless_audit_tests {
+    use super::*;
+    use truehd::structs::{
+        block::Block,
+        restart_header::{RestartHeader, RestartSyncWord},
+        substream::SubstreamSegment,
+    };
+
+    fn restart(lossless_check: u8) -> RestartHeader {
+        let mut header = RestartHeader::default();
+        header.restart_sync_word = RestartSyncWord::A;
+        header.lossless_check = lossless_check;
+        header.max_matrix_chan = 0;
+        header.ch_assign[0] = 0;
+        header
+    }
+
+    #[test]
+    fn audits_pcm_accumulator_across_blocks_and_resets_at_restart() {
+        let mut au = AccessUnit::default();
+        let mut first = Block::default();
+        first.restart_header = Some(restart(0));
+        first.block_data = vec![[0; 16]; 8];
+
+        let mut second = Block::default();
+        second.restart_header = Some(restart(8));
+        second.block_data = vec![[0; 16]; 8];
+        au.substream_segment[0] = SubstreamSegment {
+            block: vec![first, second],
+            ..Default::default()
+        };
+
+        let mut pcm = vec![[0; 16]; 16];
+        for (index, sample) in pcm.iter_mut().take(8).enumerate() {
+            sample[0] = (index + 1) as i32;
+        }
+        let decoded = DecodedAccessUnit {
+            sampling_frequency: 48000,
+            sample_length: 16,
+            channel_count: 1,
+            pcm_data: pcm,
+            channel_labels: Vec::new(),
+            oamd: Vec::new(),
+            is_duplicate: false,
+            substream_info_changed: false,
+        };
+
+        let mut state = LosslessAuditState::default();
+        let checks = state.consume_access_unit(&au, &decoded, 0, 7).unwrap();
+        assert_eq!(checks.len(), 2);
+        assert_eq!(checks[0].status, "passed");
+        assert_eq!(checks[1].calculated, 8);
+        assert_eq!(checks[1].status, "passed");
+        assert_eq!(state.accumulator, 0);
+    }
+}
+
