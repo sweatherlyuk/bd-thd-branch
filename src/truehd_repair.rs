@@ -211,6 +211,34 @@ mod tests {
     }
 
     #[test]
+    fn rejects_integrity_fields_that_do_not_follow_protected_data() {
+        let mut data = [0u8; 6];
+        let layout = RestartIntegrityLayout {
+            header: BitRange { start: 0, len: 16 },
+            lossless_check_bit: 0,
+            restart_crc_bit: 16,
+            substream_data: BitRange { start: 0, len: 32 },
+            substream_parity_bit: 40,
+            substream_crc_bit: 48,
+        };
+        assert!(patch_restart_integrity(&mut data, layout, 0).is_err());
+    }
+
+    #[test]
+    fn rejects_restart_crc_outside_protected_substream() {
+        let mut data = [0u8; 6];
+        let layout = RestartIntegrityLayout {
+            header: BitRange { start: 0, len: 16 },
+            lossless_check_bit: 0,
+            restart_crc_bit: 16,
+            substream_data: BitRange { start: 24, len: 8 },
+            substream_parity_bit: 32,
+            substream_crc_bit: 40,
+        };
+        assert!(patch_restart_integrity(&mut data, layout, 0).is_err());
+    }
+
+    #[test]
     fn parity_includes_truehd_xor_constant() {
         assert_eq!(substream_parity(&[0x12, 0x34], BitRange { start: 0, len: 16 }).unwrap(), 0x8f);
     }
