@@ -262,10 +262,6 @@ where
         .context("TrueHD plan selected no first frame for the first PlayItem")?;
     let first_ac3_index = *ac3_plan.play_items[0].selected_frame_indices.first()
         .context("AC-3 plan selected no first frame for the first PlayItem")?;
-    let first_truehd = truehd_timelines[0].frames.get(first_truehd_index)
-        .context("first selected TrueHD frame index is out of range")?;
-    let first_ac3 = ac3_timelines[0].frames.get(first_ac3_index)
-        .context("first selected AC-3 frame index is out of range")?;
     let first_pts = crate::mkv_timecodes::playlist_pts(truehd_timelines, 0, first_truehd_index)?
         .min(crate::mkv_timecodes::playlist_pts(ac3_timelines, 0, first_ac3_index)?);
     // playlist_pts() is already relative to the first PlayItem IN point.
@@ -461,5 +457,49 @@ mod interleaved_tests {
         assert_eq!(merged.bytes, vec![1, 2, 3, 4, 5, 6]);
         assert_eq!(merged.report.selected_truehd_frame_count, 2);
         assert_eq!(merged.report.selected_ac3_frame_count, 1);
+    }
+
+    #[test]
+    fn interleaved_sync_offset_is_relative_to_first_playitem_in_time() {
+        let dir = tempdir().unwrap();
+        let source_path = dir.path().join("mixed.es");
+        fs::write(&source_path, [1, 2, 3, 4]).unwrap();
+        let in_pts = 200 * crate::PTS_SUBTICKS_PER_TICK;
+        let timeline = |frame: PlaylistAudioFrame| PlayItemAudioTimeline {
+            clip_id: "clip".into(),
+            play_item_index: Some(1),
+            connection_condition: Some(5),
+            source_path: Some(source_path.clone()),
+            in_time_45khz: 100,
+            out_time_45khz: 101,
+            frames: vec![frame],
+        };
+        let truehd = vec![timeline(PlaylistAudioFrame {
+            source_offset: 0, byte_len: 2,
+            pts_90khz_subticks: in_pts + 3, duration_90khz_subticks: 2,
+            containing_pes_pts_90khz: None, containing_pes_unwrapped_pts_90khz: None,
+            pts_provenance: None, pts_anchor_pes_index: None,
+            pts_anchor_elementary_offset: None, pts_anchor_unwrapped_90khz: None,
+            pts_anchor_frame_delta: None,
+        })];
+        let ac3 = vec![timeline(PlaylistAudioFrame {
+            source_offset: 2, byte_len: 2,
+            pts_90khz_subticks: in_pts + 5, duration_90khz_subticks: 2,
+            containing_pes_pts_90khz: None, containing_pes_unwrapped_pts_90khz: None,
+            pts_provenance: None, pts_anchor_pes_index: None,
+            pts_anchor_elementary_offset: None, pts_anchor_unwrapped_90khz: None,
+            pts_anchor_frame_delta: None,
+        })];
+        let plan = |indices: Vec<usize>| PlaylistFrameSelectionPlan {
+            play_items: vec![PlayItemFrameSelection {
+                clip_id: "clip".into(), play_item_index: Some(1),
+                selected_frame_indices: indices, dropped_frame_indices: Vec::new(),
+            }],
+            connections: Vec::new(),
+            total_excess_before_90khz_subticks: 0,
+            total_excess_after_90khz_subticks: 0,
+        };
+        let merged = assemble_interleaved_track(&truehd, &plan(vec![0]), &ac3, &plan(vec![0])).unwrap();
+        assert_eq!(merged.report.initial_offset_90khz_subticks, 3);
     }
 }
