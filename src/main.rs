@@ -5,7 +5,7 @@ use std::{fs, path::PathBuf};
 use bd_thd_branch::{demux_pid, inspect_file, inspect_mixed_payload, inspect_mixed_payload_with_pts, load_mpls, scan_disc_folder, split_mixed_clip, plan_playlist_frames, truehd_timeline_from_frames, ac3_timeline_from_frames, trim_playitem_timeline, assemble_selected_track, find_ac3_candidates, inspect_truehd, build_playlist_candidates, PlaylistFrameSelectionPlan, PlayItemAudioTimeline, PesSegment, write_json};
 
 #[derive(Debug, Parser)]
-#[command(name = "bd-thd-branch", version, about = "Blu-ray MPLS and TrueHD seamless-branch diagnostics")]
+#[command(name = "bd-thd-branch", version, about = "Reconstruct playlist-level TrueHD/AC-3 audio from Blu-ray seamless branching")]
 struct Cli { #[command(subcommand)] command: Command }
 
 #[derive(Debug, Subcommand)]
@@ -32,11 +32,11 @@ enum Command {
     /// This writes per-PlayItem elementary payloads; it does not trim to MPLS times or join branches.
     Extract { disc_root: PathBuf, playlist: PathBuf, #[arg(short, long)] output_dir: PathBuf,
         #[arg(long, default_value_t = 0)] pes_prefix: usize, #[arg(long)] json: Option<PathBuf> },
-    /// Build playlist-level candidate audio streams from an explicitly selected MPLS playlist.
+    /// Reconstruct playlist-level audio from an explicitly selected MPLS playlist.
     ///
     /// By default, final TrueHD parser/decoder validation runs. AC-3 frame headers and CRCs
     /// are validated during splitting and output assembly; this is not a full AC-3 decode.
-    /// Timing and branch-selection checks are conservative and reject unresolved timing.
+    /// Audio-frame timing is preserved; reconstructed timestamps are exported separately for MKV muxing.
     ///
     /// Examples:
     ///   bd-thd-branch process DISC 00800 --output-dir out --audio-layout separate
