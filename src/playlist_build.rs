@@ -101,6 +101,9 @@ pub struct TrueHdPcmBoundaryDiagnostic {
     pub local_peak_abs_delta: Option<i64>,
     pub local_rms_delta: Option<f64>,
     pub seam_to_local_rms_ratio: Option<f64>,
+    /// Decoded TrueHD matrix PCM samples at the selected splice (not speaker-remapped).
+    pub outgoing_tail_pcm_matrix: Vec<[i32; 16]>,
+    pub incoming_head_pcm_matrix: Vec<[i32; 16]>,
     pub status: String,
 }
 
@@ -307,6 +310,8 @@ fn build_truehd_pcm_boundary_diagnostics(
             local_peak_abs_delta: local_peak,
             local_rms_delta: local_rms,
             seam_to_local_rms_ratio: ratio,
+            outgoing_tail_pcm_matrix: outgoing.map(|edge| edge.tail.clone()).unwrap_or_default(),
+            incoming_head_pcm_matrix: incoming.map(|edge| edge.head.clone()).unwrap_or_default(),
             status,
         }
     }).collect()
@@ -636,7 +641,7 @@ pub fn build_playlist_candidates(
     let truehd_pcm_boundary = build_truehd_pcm_boundary_diagnostics(&truehd_timelines, &truehd_plan, &truehd_pcm_edges);
     let truehd_pcm_boundary_json_path = output_dir.join("truehd-pcm-boundary.json");
     crate::write_json(&serde_json::json!({
-        "note": "PCM samples were decoded in source-clip AU order with the TrueHD decoder state carried through each clip. The diagnostic compares the last selected outgoing sample with the first selected incoming sample, and reports adjacent-sample variation in 64-sample edge windows on both sides as context. This is a waveform diagnostic, not a perceptual or player-level pass/fail oracle.",
+        "note": "PCM samples were decoded in source-clip AU order with the TrueHD decoder state carried through each clip. For every join, outgoing_tail_pcm_matrix and incoming_head_pcm_matrix contain the actual 64-sample edge windows from the selected AUs in decoder matrix-channel order (16 slots; not speaker-remapped). Metrics compare the last selected outgoing sample with the first selected incoming sample and contextual adjacent-sample variation on both sides. This is a waveform diagnostic, not a perceptual or player-level pass/fail oracle.",
         "connections": &truehd_pcm_boundary
     }), &truehd_pcm_boundary_json_path)?;
     let truehd_branch_timing_json_path = output_dir.join("truehd-branch-timing.json");
