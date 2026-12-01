@@ -1,8 +1,9 @@
 //! Blu-ray playlist parsing and TrueHD elementary-stream diagnostics.
 //!
-//! This crate deliberately does not rewrite TrueHD access units. Branch-safe
-//! stream construction requires verified AU-boundary selection and decoder-state
-//! continuity across real disc playlists; diagnostics alone cannot prove that.
+//! Playlist assembly can repair restart-header lossless checks using decoded PCM,
+//! parser-verified block order, independently scanned bit offsets, and recalculated
+//! substream integrity fields. Ambiguous syntax or failed post-repair validation
+//! aborts publication; reference-disc/player compatibility remains unproven.
 
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
