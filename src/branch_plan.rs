@@ -34,6 +34,11 @@ impl PlaylistAudioFrame {
         AudioFrameTiming {
             pts_90khz_subticks: self.pts_90khz_subticks,
             duration_90khz_subticks: self.duration_90khz_subticks,
+                    pts_provenance: None,
+                    pts_anchor_pes_index: None,
+                    pts_anchor_elementary_offset: None,
+                    pts_anchor_unwrapped_90khz: None,
+                    pts_anchor_frame_delta: None,
         }
     }
 }
@@ -324,6 +329,11 @@ mod tests {
                 byte_len: 84,
                 pts_90khz_subticks: (first_pts + index as i64 * 75) * PTS_SUBTICKS_PER_TICK,
                 duration_90khz_subticks: d,
+                    pts_provenance: None,
+                    pts_anchor_pes_index: None,
+                    pts_anchor_elementary_offset: None,
+                    pts_anchor_unwrapped_90khz: None,
+                    pts_anchor_frame_delta: None,
             }).collect(),
         }
     }
