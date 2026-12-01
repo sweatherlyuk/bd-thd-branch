@@ -2,7 +2,8 @@
 //!
 //! The caller supplies one timeline array and its branch-selection plan. The
 //! source elementary files are read from each timeline's source_path. This module
-//! copies original frame bytes unchanged; it does not repair TrueHD restart headers.
+//! copies original frame bytes unchanged; the playlist builder performs targeted
+//! TrueHD integrity repair after assembly when its audit finds mismatches.
 
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -124,7 +125,7 @@ where
         output_bytes: usize::try_from(output_bytes).context("assembled output exceeds addressable report size")?,
         initial_offset_90khz_subticks,
         per_play_item_frame_counts,
-        note: "frame bytes copied unchanged in playlist order; streamed in bounded chunks; no TrueHD restart-header/lossless-check repair or player validation performed".to_string(),
+        note: "low-level byte assembly copies selected frame bytes unchanged in playlist order and performs no repair itself; the playlist builder runs the targeted TrueHD integrity audit/repair pass after assembly".to_string(),
     })
 }
 
@@ -376,7 +377,7 @@ where
         selected_ac3_frame_count: ac3_count,
         output_bytes: usize::try_from(output_bytes).context("interleaved output exceeds addressable report size")?,
         initial_offset_90khz_subticks: initial_offset,
-        ordering: "frames sorted by reconstructed PTS; equal-PTS frames within a PlayItem retain source .es byte order; payloads streamed from source ranges".to_string(),
+        ordering: "frames sorted by reconstructed playlist-mapped PTS; equal-PTS frames within a PlayItem retain source .es byte order; payloads streamed from source ranges".to_string(),
     })
 }
 
