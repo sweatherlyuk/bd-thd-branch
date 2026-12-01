@@ -361,8 +361,14 @@ mod tests {
             pts_anchor_elementary_offset: Some(0),
             pts_anchor_unwrapped_90khz: Some(90_000),
             pts_anchor_frame_delta: Some(0),
-            pcm_head: Vec::new(),
-            pcm_tail: Vec::new(),
+            pcm_first_sample: None,
+            pcm_last_sample: None,
+            pcm_head_local_peak_abs_delta: None,
+            pcm_head_local_sum_squares: None,
+            pcm_head_local_delta_count: 0,
+            pcm_tail_local_peak_abs_delta: None,
+            pcm_tail_local_sum_squares: None,
+            pcm_tail_local_delta_count: 0,
             pcm_channel_count: None,
         };
         let timeline = truehd_timeline_from_frames("00001", 100, 200, &[frame.clone()]).unwrap();
