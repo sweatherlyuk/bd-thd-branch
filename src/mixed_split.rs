@@ -396,6 +396,38 @@ pub fn split_mixed_clip(data: &[u8], pes_segments: &[PesSegment]) -> Result<Mixe
     })
 }
 
+
+    #[test]
+    fn records_exact_pes_anchor_and_forward_propagation_provenance() {
+        let scale = crate::PTS_SUBTICKS_PER_TICK;
+        let segments = vec![
+            PesSegment { elementary_start: 0, elementary_end: 100, pts_90khz: Some(100), unwrapped_pts_90khz: Some(100) },
+            PesSegment { elementary_start: 200, elementary_end: 300, pts_90khz: Some(110), unwrapped_pts_90khz: Some(110) },
+        ];
+        let assigned = assign_frame_pts(&[0, 100, 200], &[Some(10 * scale); 3], &segments, 0).unwrap();
+        assert_eq!(assigned[0].pts_90khz_subticks, Some(100 * scale));
+        assert_eq!(assigned[0].provenance.as_deref(), Some("pes_payload_start"));
+        assert_eq!(assigned[1].pts_90khz_subticks, Some(110 * scale));
+        assert_eq!(assigned[1].provenance.as_deref(), Some("forward_propagated_from_anchor"));
+        assert_eq!(assigned[1].anchor_pes_index, Some(0));
+        assert_eq!(assigned[1].anchor_frame_delta, Some(1));
+        assert_eq!(assigned[2].pts_90khz_subticks, Some(110 * scale));
+        assert_eq!(assigned[2].provenance.as_deref(), Some("pes_payload_start"));
+        assert_eq!(assigned[2].anchor_pes_index, Some(1));
+    }
+
+    #[test]
+    fn records_back_propagated_pts_as_distinct_from_exact_anchors() {
+        let scale = crate::PTS_SUBTICKS_PER_TICK;
+        let segments = vec![
+            PesSegment { elementary_start: 100, elementary_end: 200, pts_90khz: Some(200), unwrapped_pts_90khz: Some(200) },
+        ];
+        let assigned = assign_frame_pts(&[0, 100], &[Some(10 * scale); 2], &segments, 0).unwrap();
+        assert_eq!(assigned[0].pts_90khz_subticks, Some(190 * scale));
+        assert_eq!(assigned[0].provenance.as_deref(), Some("back_propagated_from_anchor"));
+        assert_eq!(assigned[0].anchor_frame_delta, Some(-1));
+        assert_eq!(assigned[1].provenance.as_deref(), Some("pes_payload_start"));
+    }
 #[cfg(test)]
 mod tests {
     use super::*;
