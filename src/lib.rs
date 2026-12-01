@@ -195,9 +195,11 @@ impl LosslessAuditState {
         decoded: &DecodedAccessUnit,
         presentation: usize,
         access_unit_index: u64,
+        branch_restart: bool,
     ) -> Result<Vec<LosslessCheckReport>> {
-        self.consume_access_unit_with_accumulators(au, decoded, presentation, access_unit_index)
-            .map(|(reports, _)| reports)
+        self.consume_access_unit_with_accumulators(
+            au, decoded, presentation, access_unit_index, branch_restart,
+        ).map(|(reports, _)| reports)
     }
 
     fn consume_access_unit_with_accumulators(
@@ -206,6 +208,7 @@ impl LosslessAuditState {
         decoded: &DecodedAccessUnit,
         presentation: usize,
         access_unit_index: u64,
+        branch_restart: bool,
     ) -> Result<(Vec<LosslessCheckReport>, Vec<(usize, u32)>)> {
         let mut reports = Vec::new();
         let mut restart_accumulators = Vec::new();
@@ -215,7 +218,6 @@ impl LosslessAuditState {
                 let accumulator = self.accumulator;
                 restart_accumulators.push((block_index, accumulator));
                 let calculated = crate::truehd_repair::fold_lossless_accumulator(accumulator);
-                let branch_restart = au.has_valid_branch;
                 reports.push(LosslessCheckReport {
                     access_unit_index,
                     presentation,
@@ -439,6 +441,8 @@ pub fn repair_truehd_file(path: &Path) -> Result<TrueHdRepairSummary> {
                     let (_, restart_accumulators) = states[presentation]
                         .consume_access_unit_with_accumulators(
                             &au, decoded_presentation, presentation, frame.index,
+                            parser.branches().iter().any(|branch|
+                                branch.au_index as u64 == frame.index && !branch.conditions.is_valid()),
                         )
                         .with_context(|| format!("calculating presentation {presentation} lossless state at AU {}", frame.index))?;
                     for (block_index, accumulator) in restart_accumulators {
@@ -729,7 +733,9 @@ pub fn inspect_truehd(bytes: &[u8], input_name: &str, presentation: usize) -> Re
                 report.decoded_samples = Some(decoded.sample_length);
                 report.sample_rate = Some(decoded.sampling_frequency);
                 report.channels = Some(decoded.channel_count);
-                match lossless_state.consume_access_unit(&au, &decoded, presentation, frame.index) {
+                let branch_restart = parser.branches().iter().any(|branch|
+                    branch.au_index as u64 == frame.index && !branch.conditions.is_valid());
+                match lossless_state.consume_access_unit(&au, &decoded, presentation, frame.index, branch_restart) {
                     Ok(mut checks) => lossless_checks.append(&mut checks),
                     Err(e) => {
                         decode_errors += 1;
