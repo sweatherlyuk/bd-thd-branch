@@ -40,6 +40,11 @@ pub struct BranchBoundaryFrameDiagnostic {
     pub pts_90khz_subticks: i64,
     pub duration_90khz_subticks: i64,
     pub selected_for_output: bool,
+    pub pts_provenance: Option<String>,
+    pub pts_anchor_pes_index: Option<usize>,
+    pub pts_anchor_elementary_offset: Option<u64>,
+    pub pts_anchor_unwrapped_90khz: Option<i64>,
+    pub pts_anchor_frame_delta: Option<i64>,
 }
 
 /// Exact inputs and arithmetic for one TrueHD PlayItem connection.
@@ -63,6 +68,38 @@ pub struct TrueHdBranchTimingDiagnostic {
     pub total_excess_before_90khz_subticks: i64,
     pub total_excess_after_90khz_subticks: i64,
     pub decision: String,
+}
+
+
+/// Compact decoded PCM edge retained for the actual selected splice comparison.
+#[derive(Debug, Clone)]
+struct TrueHdPcmFrameEdge {
+    source_offset: u64,
+    sample_rate_hz: Option<u32>,
+    channel_count: Option<usize>,
+    head: Vec<[i32; 16]>,
+    tail: Vec<[i32; 16]>,
+}
+
+/// Waveform comparison at the exact pair of AUs selected by the branch plan.
+/// The seam jump is compared with local adjacent-sample changes on both sides.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrueHdPcmBoundaryDiagnostic {
+    pub outgoing_play_item: usize,
+    pub incoming_play_item: usize,
+    pub outgoing_clip_id: String,
+    pub incoming_clip_id: String,
+    pub outgoing_selected_frame_index: Option<usize>,
+    pub incoming_selected_frame_index: Option<usize>,
+    pub sample_rate_hz: Option<u32>,
+    pub channel_count: Option<usize>,
+    pub sample_window_per_side: usize,
+    pub seam_peak_abs_delta: Option<i64>,
+    pub seam_rms_delta: Option<f64>,
+    pub local_peak_abs_delta: Option<i64>,
+    pub local_rms_delta: Option<f64>,
+    pub seam_to_local_rms_ratio: Option<f64>,
+    pub status: String,
 }
 
 /// These PTS values are anchored only where a TrueHD AU starts exactly at a PES
@@ -144,6 +181,8 @@ pub struct PlaylistBuildReport {
     pub truehd_branch_timing: Vec<TrueHdBranchTimingDiagnostic>,
     pub truehd_branch_timing_json: String,
     pub truehd_branch_timing_csv: String,
+    pub truehd_pcm_boundary: Vec<TrueHdPcmBoundaryDiagnostic>,
+    pub truehd_pcm_boundary_json: String,
     pub ac3_plan: Option<PlaylistFrameSelectionPlan>,
     pub truehd_assembly: AssembledTrackReport,
     pub ac3_assembly: Option<AssembledTrackReport>,
@@ -178,6 +217,99 @@ pub struct PlaylistBuildReport {
 }
 
 
+fn pcm_edge_for_frame<'a>(
+    timelines: &'a [crate::PlayItemAudioTimeline],
+    edges: &'a [Vec<TrueHdPcmFrameEdge>],
+    item_index: usize,
+    frame_index: usize,
+) -> Option<&'a TrueHdPcmFrameEdge> {
+    let source_offset = timelines.get(item_index)?.frames.get(frame_index)?.source_offset;
+    edges.get(item_index)?.iter().find(|edge| edge.source_offset == source_offset)
+}
+
+fn build_truehd_pcm_boundary_diagnostics(
+    timelines: &[crate::PlayItemAudioTimeline],
+    plan: &PlaylistFrameSelectionPlan,
+    edges: &[Vec<TrueHdPcmFrameEdge>],
+) -> Vec<TrueHdPcmBoundaryDiagnostic> {
+    plan.connections.iter().map(|connection| {
+        let out_idx = connection.outgoing_play_item.saturating_sub(1);
+        let in_idx = connection.incoming_play_item.saturating_sub(1);
+        let out_selection = plan.play_items.get(out_idx);
+        let in_selection = plan.play_items.get(in_idx);
+        let out_frame_idx = out_selection.and_then(|selection| selection.selected_frame_indices.last()).copied();
+        let in_frame_idx = in_selection.and_then(|selection| selection.selected_frame_indices.first()).copied();
+        let outgoing = out_frame_idx.and_then(|index| pcm_edge_for_frame(timelines, edges, out_idx, index));
+        let incoming = in_frame_idx.and_then(|index| pcm_edge_for_frame(timelines, edges, in_idx, index));
+
+        let mut sample_rate_hz = None;
+        let mut channel_count = None;
+        let mut seam_peak: Option<i64> = None;
+        let mut seam_squares = 0.0f64;
+        let mut seam_count = 0usize;
+        let mut local_peak: Option<i64> = None;
+        let mut local_squares = 0.0f64;
+        let mut local_count = 0usize;
+        let mut status = "pcm_unavailable".to_string();
+
+        if let (Some(out), Some(input)) = (outgoing, incoming) {
+            if out.sample_rate_hz.is_some() && out.sample_rate_hz == input.sample_rate_hz
+                && out.channel_count.is_some() && out.channel_count == input.channel_count
+                && !out.tail.is_empty() && !input.head.is_empty()
+            {
+                sample_rate_hz = out.sample_rate_hz;
+                channel_count = out.channel_count;
+                let channels = channel_count.unwrap_or(0).min(16);
+                if let (Some(last), Some(first)) = (out.tail.last(), input.head.first()) {
+                    for channel in 0..channels {
+                        let delta = i64::from(first[channel]) - i64::from(last[channel]);
+                        let magnitude = delta.saturating_abs();
+                        seam_peak = Some(seam_peak.unwrap_or(0).max(magnitude));
+                        seam_squares += (delta as f64) * (delta as f64);
+                        seam_count += 1;
+                    }
+                }
+                for window in out.tail.windows(2).chain(input.head.windows(2)) {
+                    for channel in 0..channels {
+                        let delta = i64::from(window[1][channel]) - i64::from(window[0][channel]);
+                        let magnitude = delta.saturating_abs();
+                        local_peak = Some(local_peak.unwrap_or(0).max(magnitude));
+                        local_squares += (delta as f64) * (delta as f64);
+                        local_count += 1;
+                    }
+                }
+                status = "measured".to_string();
+            } else {
+                status = "pcm_format_mismatch_or_empty_window".to_string();
+            }
+        }
+        let seam_rms = (seam_count > 0).then(|| (seam_squares / seam_count as f64).sqrt());
+        let local_rms = (local_count > 0).then(|| (local_squares / local_count as f64).sqrt());
+        let ratio = match (seam_rms, local_rms) {
+            (Some(seam), Some(local)) if local > 0.0 => Some(seam / local),
+            (Some(_), Some(_)) => None,
+            _ => None,
+        };
+        TrueHdPcmBoundaryDiagnostic {
+            outgoing_play_item: connection.outgoing_play_item,
+            incoming_play_item: connection.incoming_play_item,
+            outgoing_clip_id: timelines.get(out_idx).map(|t| t.clip_id.clone()).unwrap_or_default(),
+            incoming_clip_id: timelines.get(in_idx).map(|t| t.clip_id.clone()).unwrap_or_default(),
+            outgoing_selected_frame_index: out_frame_idx,
+            incoming_selected_frame_index: in_frame_idx,
+            sample_rate_hz,
+            channel_count,
+            sample_window_per_side: 64,
+            seam_peak_abs_delta: seam_peak,
+            seam_rms_delta: seam_rms,
+            local_peak_abs_delta: local_peak,
+            local_rms_delta: local_rms,
+            seam_to_local_rms_ratio: ratio,
+            status,
+        }
+    }).collect()
+}
+
 fn build_truehd_branch_timing_diagnostics(
     timelines: &[crate::PlayItemAudioTimeline],
     plan: &PlaylistFrameSelectionPlan,
@@ -194,6 +326,11 @@ fn build_truehd_branch_timing_diagnostics(
             pts_90khz_subticks: source.pts_90khz_subticks,
             duration_90khz_subticks: source.duration_90khz_subticks,
             selected_for_output: selection.selected_frame_indices.contains(&frame_index),
+            pts_provenance: source.pts_provenance.clone(),
+            pts_anchor_pes_index: source.pts_anchor_pes_index,
+            pts_anchor_elementary_offset: source.pts_anchor_elementary_offset,
+            pts_anchor_unwrapped_90khz: source.pts_anchor_unwrapped_90khz,
+            pts_anchor_frame_delta: source.pts_anchor_frame_delta,
         })
     };
     let mut diagnostics = Vec::with_capacity(plan.connections.len());
@@ -358,6 +495,7 @@ pub fn build_playlist_candidates(
     let mut ac3_presence: Option<bool> = None;
     let mut play_item_reports = Vec::with_capacity(scan.items.len());
     let mut truehd_source_frames: Vec<Vec<crate::audio_audit::AuditSourceFrame>> = Vec::with_capacity(scan.items.len());
+    let mut truehd_pcm_edges: Vec<Vec<TrueHdPcmFrameEdge>> = Vec::with_capacity(scan.items.len());
     let mut ac3_source_frames: Vec<Vec<crate::audio_audit::AuditSourceFrame>> = Vec::with_capacity(scan.items.len());
 
     for item in &scan.items {
@@ -399,6 +537,13 @@ pub fn build_playlist_candidates(
         let split = split_mixed_clip(&es, &demux_report.pes_segments)
             .with_context(|| format!("splitting mixed audio for PlayItem {}", item.index))?;
         truehd_source_frames.push(split.report.truehd_access_units.iter().map(|f| crate::audio_audit::AuditSourceFrame { offset: f.offset as u64, byte_len: f.length, pts: f.pts_90khz_subticks, duration: f.duration_90khz_subticks }).collect());
+        truehd_pcm_edges.push(split.report.truehd_access_units.iter().map(|f| TrueHdPcmFrameEdge {
+            source_offset: f.offset as u64,
+            sample_rate_hz: f.sample_rate_hz,
+            channel_count: f.pcm_channel_count,
+            head: f.pcm_head.clone(),
+            tail: f.pcm_tail.clone(),
+        }).collect());
         ac3_source_frames.push(split.report.ac3_frames.iter().map(|f| crate::audio_audit::AuditSourceFrame { offset: f.offset as u64, byte_len: f.header.frame_size_bytes, pts: f.pts_90khz_subticks, duration: f.duration_90khz_subticks }).collect());
         let truehd_clip_path = output_dir.join(format!("{stem}.thd"));
         if debug {
@@ -477,6 +622,12 @@ pub fn build_playlist_candidates(
 
     let truehd_plan = plan_playlist_frames(&truehd_timelines, 0)?;
     let truehd_branch_timing = build_truehd_branch_timing_diagnostics(&truehd_timelines, &truehd_plan)?;
+    let truehd_pcm_boundary = build_truehd_pcm_boundary_diagnostics(&truehd_timelines, &truehd_plan, &truehd_pcm_edges);
+    let truehd_pcm_boundary_json_path = output_dir.join("truehd-pcm-boundary.json");
+    crate::write_json(&serde_json::json!({
+        "note": "PCM samples were decoded in source-clip AU order with the TrueHD decoder state carried through each clip. The diagnostic compares the last selected outgoing sample with the first selected incoming sample, and reports adjacent-sample variation in 64-sample edge windows on both sides as context. This is a waveform diagnostic, not a perceptual or player-level pass/fail oracle.",
+        "connections": &truehd_pcm_boundary
+    }), &truehd_pcm_boundary_json_path)?;
     let truehd_branch_timing_json_path = output_dir.join("truehd-branch-timing.json");
     let truehd_branch_timing_csv_path = output_dir.join("truehd-branch-timing.csv");
     crate::write_json(&serde_json::json!({
@@ -742,6 +893,8 @@ pub fn build_playlist_candidates(
         truehd_branch_timing,
         truehd_branch_timing_json: truehd_branch_timing_json_path.display().to_string(),
         truehd_branch_timing_csv: truehd_branch_timing_csv_path.display().to_string(),
+        truehd_pcm_boundary,
+        truehd_pcm_boundary_json: truehd_pcm_boundary_json_path.display().to_string(),
         ac3_plan,
         truehd_assembly: truehd_assembly_report,
         ac3_assembly: ac3_assembly_report,
