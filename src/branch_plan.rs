@@ -38,13 +38,6 @@ impl PlaylistAudioFrame {
         AudioFrameTiming {
             pts_90khz_subticks: self.pts_90khz_subticks,
             duration_90khz_subticks: self.duration_90khz_subticks,
-                containing_pes_pts_90khz: None,
-                containing_pes_unwrapped_pts_90khz: None,
-                    pts_provenance: None,
-                    pts_anchor_pes_index: None,
-                    pts_anchor_elementary_offset: None,
-                    pts_anchor_unwrapped_90khz: None,
-                    pts_anchor_frame_delta: None,
         }
     }
 }
