@@ -60,6 +60,18 @@ bd-thd-branch process /media/mydisc 00800 --output-dir process-output --audio-la
 
 Without `--debug`, intermediate elementary payloads are held in a temporary working directory and removed after processing. The final TrueHD inspection/decoder pass over the assembled playlist runs by default, regardless of `--debug`. Playlist assembly is streamed from selected source byte ranges into temporary output files. TrueHD validation runs incrementally over bounded chunks with one persistent extractor/parser/decoder across the complete playlist; it does not first build a playlist-sized byte buffer or retain a per-access-unit report list. Interleaved output sorts compact frame descriptors and then streams each selected frame from its source file. AC-3 frames are CRC-checked individually as they are written. The JSON report includes `truehd_validation_elapsed_ms` for the parser/decoder feed time. Supply `--skip-output-file-validation` to skip it for a faster run. This does not affect whether intermediate diagnostic files are retained. The second pass can be expensive on long playlists. The report sets `truehd_inspection_performed` to `false` and leaves `truehd_parse_errors` / `truehd_decode_errors` as `null` when skipped; otherwise those fields contain the parser/decoder error counts.
 
+### CLI help
+
+Run the following to view the current command/option help (including the `--debug` and `--skip-output-file-validation` flags):
+
+```sh
+bd-thd-branch process --help
+```
+
+`--debug` retains intermediate per-PlayItem files and sidecars; it does not enable final TrueHD validation (validation is enabled by default). `--skip-output-file-validation` skips only the final assembled TrueHD parser/decoder pass. Demux/transport checks, frame parsing, AC-3 CRC checks, timeline construction, and branch planning still run.
+
+Current validation coverage: TrueHD receives final parser/decoder inspection unless explicitly skipped. AC-3 frame headers, frame sizes, and CRC regions are checked, including selected output frames; AC-3 is not currently independently decoded for PCM/sample-count validation. The interleaved stream is frame-assembled in timestamp order and AC-3 frames are CRC-validated, but no full mixed-stream decoder or independent continuity audit is performed. Timing checks are based on reconstructed frame timelines and conservative PES PTS anchors; they are not reference-disc/PCM verification.
+
 The build fails closed on ambiguous TrueHD PIDs, incomplete or unknown frame timing, discontinuous per-clip timelines, unsupported non-seamless joins, or inconsistent AC-3 core presence across PlayItems.
 
 ### Mux with MKVToolNix
