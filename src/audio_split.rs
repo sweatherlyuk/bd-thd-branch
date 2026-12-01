@@ -193,11 +193,24 @@ pub struct TrueHdRange {
     /// Signed AU distance from the anchor AU (negative means back-propagated).
     #[serde(default)]
     pub pts_anchor_frame_delta: Option<i64>,
-    /// First/last decoded PCM samples retained in memory for splice diagnostics; omitted from JSON.
+    /// Actual decoded first/last sample vectors and compact 64-sample local statistics.
+    /// Kept in memory for selected splice diagnostics, omitted from split JSON.
     #[serde(skip)]
-    pub pcm_head: Vec<[i32; 16]>,
+    pub pcm_first_sample: Option<[i32; 16]>,
     #[serde(skip)]
-    pub pcm_tail: Vec<[i32; 16]>,
+    pub pcm_last_sample: Option<[i32; 16]>,
+    #[serde(skip)]
+    pub pcm_head_local_peak_abs_delta: Option<i64>,
+    #[serde(skip)]
+    pub pcm_head_local_sum_squares: Option<u64>,
+    #[serde(skip)]
+    pub pcm_head_local_delta_count: usize,
+    #[serde(skip)]
+    pub pcm_tail_local_peak_abs_delta: Option<i64>,
+    #[serde(skip)]
+    pub pcm_tail_local_sum_squares: Option<u64>,
+    #[serde(skip)]
+    pub pcm_tail_local_delta_count: usize,
     #[serde(skip)]
     pub pcm_channel_count: Option<usize>,
 }
@@ -279,8 +292,14 @@ pub fn inspect_mixed_payload_with_pts(data: &[u8], pes_segments: &[crate::PesSeg
                 pts_anchor_elementary_offset: None,
                 pts_anchor_unwrapped_90khz: None,
                 pts_anchor_frame_delta: None,
-                pcm_head: Vec::new(),
-                pcm_tail: Vec::new(),
+                pcm_first_sample: None,
+                pcm_last_sample: None,
+                pcm_head_local_peak_abs_delta: None,
+                pcm_head_local_sum_squares: None,
+                pcm_head_local_delta_count: 0,
+                pcm_tail_local_peak_abs_delta: None,
+                pcm_tail_local_sum_squares: None,
+                pcm_tail_local_delta_count: 0,
                 pcm_channel_count: None,
             }),
             Err(_) => extractor_errors += 1,
