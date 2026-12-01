@@ -161,18 +161,24 @@ mod tests {
             out_time_45khz: 1,
             frames: vec![
                 PlaylistAudioFrame { source_offset: 0, byte_len: 2, pts_90khz_subticks: 0, duration_90khz_subticks: 1 
+                    containing_pes_pts_90khz: None,
+                    containing_pes_unwrapped_pts_90khz: None,
                     pts_provenance: None,
                     pts_anchor_pes_index: None,
                     pts_anchor_elementary_offset: None,
                     pts_anchor_unwrapped_90khz: None,
                     pts_anchor_frame_delta: None,},
                 PlaylistAudioFrame { source_offset: 2, byte_len: 2, pts_90khz_subticks: 1, duration_90khz_subticks: 1 
+                    containing_pes_pts_90khz: None,
+                    containing_pes_unwrapped_pts_90khz: None,
                     pts_provenance: None,
                     pts_anchor_pes_index: None,
                     pts_anchor_elementary_offset: None,
                     pts_anchor_unwrapped_90khz: None,
                     pts_anchor_frame_delta: None,},
                 PlaylistAudioFrame { source_offset: 4, byte_len: 2, pts_90khz_subticks: 2, duration_90khz_subticks: 1 
+                    containing_pes_pts_90khz: None,
+                    containing_pes_unwrapped_pts_90khz: None,
                     pts_provenance: None,
                     pts_anchor_pes_index: None,
                     pts_anchor_elementary_offset: None,
@@ -429,12 +435,16 @@ mod interleaved_tests {
         };
         let truehd = vec![timeline(vec![
             PlaylistAudioFrame { source_offset: 0, byte_len: 2, pts_90khz_subticks: 0, duration_90khz_subticks: 2 
+                    containing_pes_pts_90khz: None,
+                    containing_pes_unwrapped_pts_90khz: None,
                     pts_provenance: None,
                     pts_anchor_pes_index: None,
                     pts_anchor_elementary_offset: None,
                     pts_anchor_unwrapped_90khz: None,
                     pts_anchor_frame_delta: None,},
             PlaylistAudioFrame { source_offset: 4, byte_len: 2, pts_90khz_subticks: 2, duration_90khz_subticks: 2 
+                    containing_pes_pts_90khz: None,
+                    containing_pes_unwrapped_pts_90khz: None,
                     pts_provenance: None,
                     pts_anchor_pes_index: None,
                     pts_anchor_elementary_offset: None,
@@ -443,6 +453,8 @@ mod interleaved_tests {
         ])];
         let ac3 = vec![timeline(vec![
             PlaylistAudioFrame { source_offset: 2, byte_len: 2, pts_90khz_subticks: 0, duration_90khz_subticks: 4 
+                    containing_pes_pts_90khz: None,
+                    containing_pes_unwrapped_pts_90khz: None,
                     pts_provenance: None,
                     pts_anchor_pes_index: None,
                     pts_anchor_elementary_offset: None,
