@@ -115,17 +115,34 @@ pub fn patch_restart_integrity(
     layout: RestartIntegrityLayout,
     lossless_accumulator: u32,
 ) -> Result<()> {
-    ensure!(layout.header.end()? <= data.len() * 8, "restart header outside buffer");
-    ensure!(layout.lossless_check_bit >= layout.header.start
-        && layout.lossless_check_bit + 8 <= layout.header.end()?,
+    let header_end = layout.header.end()?;
+    let substream_end = layout.substream_data.end()?;
+    let lossless_end = layout.lossless_check_bit.checked_add(8)
+        .ok_or_else(|| anyhow::anyhow!("lossless-check field offset overflow"))?;
+    let restart_crc_end = layout.restart_crc_bit.checked_add(8)
+        .ok_or_else(|| anyhow::anyhow!("restart CRC field offset overflow"))?;
+    let parity_end = layout.substream_parity_bit.checked_add(8)
+        .ok_or_else(|| anyhow::anyhow!("substream parity offset overflow"))?;
+    let substream_crc_end = layout.substream_crc_bit.checked_add(8)
+        .ok_or_else(|| anyhow::anyhow!("substream CRC offset overflow"))?;
+
+    ensure!(header_end <= data.len() * 8, "restart header outside buffer");
+    ensure!(layout.lossless_check_bit >= layout.header.start && lossless_end <= header_end,
         "lossless-check field is outside restart header");
-    ensure!(layout.restart_crc_bit == layout.header.end()?, "restart CRC must immediately follow header");
+    ensure!(layout.restart_crc_bit == header_end, "restart CRC must immediately follow header");
+    ensure!(restart_crc_end <= substream_end && layout.header.start >= layout.substream_data.start,
+        "restart header and its CRC must be contained in the protected substream data");
     ensure!(layout.substream_data.start % 8 == 0 && layout.substream_data.len % 8 == 0,
         "substream integrity range must be byte aligned");
-    ensure!(layout.substream_data.end()? <= data.len() * 8, "substream range outside buffer");
-    ensure!(layout.substream_parity_bit + 8 <= data.len() * 8
-        && layout.substream_crc_bit + 8 <= data.len() * 8,
-        "substream integrity byte outside buffer");
+    ensure!(substream_end <= data.len() * 8, "substream range outside buffer");
+    ensure!(layout.substream_parity_bit == substream_end,
+        "substream parity must immediately follow protected substream data");
+    ensure!(layout.substream_crc_bit == parity_end,
+        "substream CRC must immediately follow substream parity");
+    ensure!(substream_crc_end <= data.len() * 8, "substream integrity byte outside buffer");
+    ensure!(layout.lossless_check_bit >= layout.header.start
+        && lossless_end <= layout.restart_crc_bit,
+        "lossless-check field overlaps restart CRC");
 
     write_bits(data, layout.lossless_check_bit, 8, u64::from(fold_lossless_accumulator(lossless_accumulator)))?;
     let restart_crc = crc8_bits(data, layout.header, 0x00, 0x1d)?;
