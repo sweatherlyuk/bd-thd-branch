@@ -299,9 +299,9 @@ pub fn split_mixed_clip(data: &[u8], pes_segments: &[PesSegment]) -> Result<Mixe
                     let head_end = decoded.pcm_data.len().min(PCM_EDGE_SAMPLES);
                     let tail_start = decoded.pcm_data.len().saturating_sub(PCM_EDGE_SAMPLES);
                     (pcm_head_local_peak_abs_delta, pcm_head_local_sum_squares, pcm_head_local_delta_count) =
-                        pcm_local_stats(&decoded.pcm_data[..head_end], decoded.channel_count);
+                        pcm_local_stats(&decoded.pcm_data[..head_end], 16);
                     (pcm_tail_local_peak_abs_delta, pcm_tail_local_sum_squares, pcm_tail_local_delta_count) =
-                        pcm_local_stats(&decoded.pcm_data[tail_start..], decoded.channel_count);
+                        pcm_local_stats(&decoded.pcm_data[tail_start..], 16);
                     sample_cursor = sample_cursor.saturating_add(decoded.sample_length as u64);
                 }
                 Err(_) => truehd_decode_errors += 1,
