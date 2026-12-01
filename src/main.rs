@@ -32,26 +32,40 @@ enum Command {
     /// This writes per-PlayItem elementary payloads; it does not trim to MPLS times or join branches.
     Extract { disc_root: PathBuf, playlist: PathBuf, #[arg(short, long)] output_dir: PathBuf,
         #[arg(long, default_value_t = 0)] pes_prefix: usize, #[arg(long)] json: Option<PathBuf> },
-    /// Build playlist-level separate TrueHD and AC-3 candidate tracks for mkvmerge.
-    /// Process the selected playlist and extract playlist-level candidate audio tracks.
+    /// Build playlist-level candidate audio streams from an explicitly selected MPLS playlist.
+    ///
+    /// By default, final TrueHD parser/decoder validation runs. AC-3 frame headers and CRCs
+    /// are validated during splitting and output assembly; this is not a full AC-3 decode.
+    /// Timing and branch-selection checks are conservative and reject unresolved timing.
+    ///
+    /// Examples:
+    ///   bd-thd-branch process DISC 00800 --output-dir out --audio-layout separate
+    ///   bd-thd-branch process DISC 00800 --output-dir out --audio-layout both --debug
+    ///   bd-thd-branch process DISC 00800 --output-dir out --audio-layout interleaved --skip-output-file-validation
     Process {
+        /// Root of the extracted BDMV folder/disc.
         disc_root: PathBuf,
+        /// Explicit playlist number, MPLS filename, or path (never auto-selected).
         playlist: PathBuf,
-        #[arg(short, long)]
+        /// Destination for final candidate elementary streams and (optionally) reports.
+        #[arg(short, long, help = "Destination directory for candidate audio outputs")]
         output_dir: PathBuf,
-        /// Required output layout: separate tracks, one interleaved elementary stream, or both.
-        #[arg(long, value_parser = ["separate", "interleaved", "both"])]
+        /// Output layout: separate TrueHD/AC-3 tracks, timestamp-interleaved stream, or both.
+        #[arg(long, value_parser = ["separate", "interleaved", "both"], help = "Output layout: separate, interleaved, or both")]
         audio_layout: String,
-        /// Retain per-PlayItem .es/.thd/.ac3 files and PES/PlayItem/split diagnostic reports.
-        #[arg(long)]
+        /// Keep per-PlayItem .es/.thd/.ac3 files and PES/PlayItem/split JSON diagnostics.
+        /// Without this option, intermediates use a temporary directory and are deleted.
+        #[arg(long, help = "Retain per-PlayItem intermediates and diagnostic sidecars")]
         debug: bool,
-        /// Skip the final parser/decoder validation of the assembled playlist TrueHD output.
-        /// By default validation runs; --debug controls intermediate-file retention only.
-        #[arg(long)]
+        /// Skip final assembled TrueHD parser/decoder validation (enabled by default).
+        /// This does not skip demux, frame parsing, AC-3 CRC, timeline, or branch checks.
+        #[arg(long, help = "Skip final TrueHD parser/decoder validation (runs by default)")]
         skip_output_file_validation: bool,
-        #[arg(long, default_value_t = 0)]
+        /// Strip N bytes at the start of each PES payload only when independently identified.
+        #[arg(long, default_value_t = 0, help = "Known private PES payload prefix length (default: 0; never guessed)")]
         pes_prefix: usize,
-        #[arg(long)]
+        /// Write the JSON build report to this path. With --debug and no path, defaults to output-dir/build-report.json.
+        #[arg(long, help = "Write JSON report (with --debug defaults to output-dir/build-report.json)")]
         json: Option<PathBuf>,
     },
 }
