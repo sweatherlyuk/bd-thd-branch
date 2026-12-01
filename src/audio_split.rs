@@ -62,6 +62,25 @@ pub struct Ac3Candidate {
     pub containing_pes_unwrapped_pts_90khz: Option<i64>,
     pub pts_90khz_subticks: Option<i64>,
     pub duration_90khz_subticks: Option<i64>,
+    /// How the AU timestamp was obtained: exact PES payload anchor or duration propagation.
+    #[serde(default)]
+    pub pts_provenance: Option<String>,
+    #[serde(default)]
+    pub pts_anchor_pes_index: Option<usize>,
+    #[serde(default)]
+    pub pts_anchor_elementary_offset: Option<u64>,
+    #[serde(default)]
+    pub pts_anchor_unwrapped_90khz: Option<i64>,
+    /// Signed AU distance from the anchor AU (negative means back-propagated).
+    #[serde(default)]
+    pub pts_anchor_frame_delta: Option<i64>,
+    /// First/last decoded PCM samples retained in memory for splice diagnostics; omitted from JSON.
+    #[serde(skip)]
+    pub pcm_head: Vec<[i32; 16]>,
+    #[serde(skip)]
+    pub pcm_tail: Vec<[i32; 16]>,
+    #[serde(skip)]
+    pub pcm_channel_count: Option<usize>,
 }
 
 impl Ac3Candidate {
