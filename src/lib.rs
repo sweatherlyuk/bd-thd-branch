@@ -215,6 +215,7 @@ impl LosslessAuditState {
                     },
                 });
                 self.accumulator = 0;
+                self.block_size = 8;
                 self.max_matrix_channel = Some(header.max_matrix_chan);
                 for index in 0..=header.max_matrix_chan as usize {
                     ensure!(header.ch_assign[index] < 16, "TrueHD channel assignment is outside PCM channel array");
