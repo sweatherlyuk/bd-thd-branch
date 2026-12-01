@@ -1,0 +1,158 @@
+//! In-project TrueHD lossless-check and integrity-field primitives.
+//!
+//! This module separates PCM checksum calculation from bitstream rewriting.
+//! Callers must provide offsets obtained from a validated TrueHD syntax walk;
+//! the patcher refuses unaligned or overlapping ranges.
+
+use anyhow::{ensure, Result};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BitRange { pub start: usize, pub len: usize }
+impl BitRange {
+    pub fn end(self) -> Result<usize> {
+        self.start.checked_add(self.len).ok_or_else(|| anyhow::anyhow!("bit range overflow"))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestartIntegrityLayout {
+    pub header: BitRange,
+    pub lossless_check_bit: usize,
+    pub restart_crc_bit: usize,
+    pub substream_data: BitRange,
+    pub substream_parity_bit: usize,
+    pub substream_crc_bit: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LosslessSample {
+    pub value: i32,
+    pub matrix_channel: usize,
+}
+
+pub fn fold_lossless_accumulator(mut value: u32) -> u8 {
+    value ^= value >> 16;
+    value ^= value >> 8;
+    value as u8
+}
+
+pub fn accumulate_lossless_samples(accumulator: &mut u32, samples: &[LosslessSample]) {
+    for sample in samples {
+        let value = (sample.value as u32) & 0x00ff_ffff;
+        *accumulator ^= value.wrapping_shl((sample.matrix_channel & 7) as u32);
+    }
+}
+
+pub fn read_bits(data: &[u8], start: usize, len: usize) -> Result<u64> {
+    ensure!(len <= 64, "bit field wider than 64 bits");
+    ensure!(start.checked_add(len).is_some_and(|end| end <= data.len() * 8), "bit field outside buffer");
+    let mut value = 0u64;
+    for bit in start..start + len {
+        value = (value << 1) | u64::from((data[bit / 8] >> (7 - bit % 8)) & 1);
+    }
+    Ok(value)
+}
+
+pub fn write_bits(data: &mut [u8], start: usize, len: usize, value: u64) -> Result<()> {
+    ensure!(len <= 64, "bit field wider than 64 bits");
+    ensure!(start.checked_add(len).is_some_and(|end| end <= data.len() * 8), "bit field outside buffer");
+    ensure!(len == 64 || value < (1u64 << len), "value does not fit bit field");
+    for index in 0..len {
+        let bit = (value >> (len - index - 1)) as u8 & 1;
+        let absolute = start + index;
+        let mask = 1u8 << (7 - absolute % 8);
+        data[absolute / 8] = (data[absolute / 8] & !mask) | (bit * mask);
+    }
+    Ok(())
+}
+
+pub fn crc8_bits(data: &[u8], range: BitRange, initial: u8, polynomial: u8) -> Result<u8> {
+    let end = range.end()?;
+    ensure!(end <= data.len() * 8, "CRC range outside buffer");
+    let mut crc = initial;
+    for bit in range.start..end {
+        let incoming = (data[bit / 8] >> (7 - bit % 8)) & 1;
+        let feedback = ((crc >> 7) & 1) ^ incoming;
+        crc <<= 1;
+        if feedback != 0 { crc ^= polynomial; }
+    }
+    Ok(crc)
+}
+
+pub fn substream_parity(data: &[u8], range: BitRange) -> Result<u8> {
+    ensure!(range.start % 8 == 0 && range.len % 8 == 0, "substream parity range must be byte aligned");
+    ensure!(range.end()? <= data.len() * 8, "parity range outside buffer");
+    let first = range.start / 8;
+    let last = first + range.len / 8;
+    Ok(data[first..last].iter().fold(0xa9, |acc, byte| acc ^ byte))
+}
+
+/// Offsets are absolute bit positions. The CRC and parity fields are excluded
+/// from substream_data; the restart CRC follows the restart header immediately.
+pub fn patch_restart_integrity(
+    data: &mut [u8],
+    layout: RestartIntegrityLayout,
+    lossless_accumulator: u32,
+) -> Result<()> {
+    ensure!(layout.header.end()? <= data.len() * 8, "restart header outside buffer");
+    ensure!(layout.lossless_check_bit >= layout.header.start
+        && layout.lossless_check_bit + 8 <= layout.header.end()?,
+        "lossless-check field is outside restart header");
+    ensure!(layout.restart_crc_bit == layout.header.end()?, "restart CRC must immediately follow header");
+    ensure!(layout.substream_data.start % 8 == 0 && layout.substream_data.len % 8 == 0,
+        "substream integrity range must be byte aligned");
+    ensure!(layout.substream_data.end()? <= data.len() * 8, "substream range outside buffer");
+    ensure!(layout.substream_parity_bit + 8 <= data.len() * 8
+        && layout.substream_crc_bit + 8 <= data.len() * 8,
+        "substream integrity byte outside buffer");
+
+    write_bits(data, layout.lossless_check_bit, 8, u64::from(fold_lossless_accumulator(lossless_accumulator)))?;
+    let restart_crc = crc8_bits(data, layout.header, 0x00, 0x1d)?;
+    write_bits(data, layout.restart_crc_bit, 8, u64::from(restart_crc))?;
+
+    let parity = substream_parity(data, layout.substream_data)?;
+    write_bits(data, layout.substream_parity_bit, 8, u64::from(parity))?;
+    let substream_crc = crc8_bits(data, layout.substream_data, 0xa2, 0x63)?;
+    write_bits(data, layout.substream_crc_bit, 8, u64::from(substream_crc))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folds_lossless_accumulator_to_eight_bits() {
+        assert_eq!(fold_lossless_accumulator(0x1234_5678), 0x5c);
+        assert_eq!(fold_lossless_accumulator(0), 0);
+    }
+
+    #[test]
+    fn accumulates_shifted_twenty_four_bit_samples() {
+        let mut acc = 0;
+        accumulate_lossless_samples(&mut acc, &[
+            LosslessSample { value: 0x123456, matrix_channel: 0 },
+            LosslessSample { value: -1, matrix_channel: 1 },
+        ]);
+        assert_eq!(acc, 0x123456 ^ 0x01fffffe);
+    }
+
+    #[test]
+    fn bit_writer_preserves_adjacent_fields() {
+        let mut bytes = [0b1010_0101, 0b0101_1010];
+        write_bits(&mut bytes, 3, 5, 0b11100).unwrap();
+        assert_eq!(read_bits(&bytes, 0, 3).unwrap(), 0b101);
+        assert_eq!(read_bits(&bytes, 3, 5).unwrap(), 0b11100);
+        assert_eq!(read_bits(&bytes, 8, 8).unwrap(), 0b0101_1010);
+    }
+
+    #[test]
+    fn crc8_known_empty_ranges_return_initial_value() {
+        assert_eq!(crc8_bits(&[0], BitRange { start: 0, len: 0 }, 0xa2, 0x63).unwrap(), 0xa2);
+    }
+
+    #[test]
+    fn parity_includes_truehd_xor_constant() {
+        assert_eq!(substream_parity(&[0x12, 0x34], BitRange { start: 0, len: 16 }).unwrap(), 0x8f);
+    }
+}
