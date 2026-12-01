@@ -277,7 +277,7 @@ fn build_truehd_pcm_boundary_diagnostics(
                 for channel in 0..channels {
                     let delta = i64::from(first[channel]) - i64::from(last[channel]);
                     let magnitude = delta.saturating_abs();
-                    per_channel_seam_delta.push(delta);
+                    per_matrix_channel_seam_delta.push(delta);
                     seam_peak = Some(seam_peak.unwrap_or(0).max(magnitude));
                     seam_squares += (delta as f64) * (delta as f64);
                     seam_count += 1;
@@ -311,7 +311,7 @@ fn build_truehd_pcm_boundary_diagnostics(
             sample_rate_hz,
             channel_count,
             sample_window_per_side: 16,
-            per_channel_seam_delta,
+            per_matrix_channel_seam_delta,
             seam_peak_abs_delta: seam_peak,
             seam_rms_delta: seam_rms,
             local_peak_abs_delta: local_peak,
