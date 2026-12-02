@@ -52,6 +52,20 @@ GitHub Actions checks formatting, tests, and release builds on Linux and Windows
 bd-thd-branch scan /media/mydisc 00001 --json scan-report.json
 ```
 
+## Collect timing diagnostics without building audio tracks
+
+For timing investigation, use the dedicated `timings` command:
+
+```sh
+bd-thd-branch timings /media/mydisc 00800 --output-dir timing-output
+```
+
+This reads the selected playlist's source M2TS clips, demultiplexes the selected TrueHD PID, parses/splits the mixed TrueHD/AC-3 payload in memory, and runs the same AU timing, branch, PCM-edge and AV-boundary analysis as `process`. It writes the video timing reports, audio AU timing JSON/CSV, TrueHD branch timing JSON/CSV, TrueHD PCM boundary JSON, TrueHD internal-clock timing JSON/CSV, and AV boundary JSON. It does **not** write per-clip `.es`, `.thd`, `.ac3`, `.pes.json`, `.item.json`, or `.split.json` files, and does not assemble or validate candidate playlist tracks.
+
+The internal-clock report records each AU's 16-bit `input_timing`, each parsed restart header's 16-bit `output_timing`, modular deltas, decoded-sample progression from the preceding major sync, candidate output-clock discontinuities, and the boundary offset/padding arithmetic used in the Media3 MAT-packer investigation. These are diagnostic measurements only; they do not alter the branch planner's AU drop/retain decisions. The 64-bytes-per-sample carried-padding estimate is an observed MAT-packer model, not a normative Blu-ray rule.
+
+In a normal `process --debug` run, timing reports are now written before the staged per-clip debug files are copied into the output directory. This makes the reports available first without changing the source data or final assembly workflow. The per-clip split/decode work is still required to derive accurate AU durations and decoded PCM edges.
+
 ## Process playlist audio
 
 The playlist must be supplied explicitly as a numeric identifier, MPLS filename, or path. A numeric identifier is resolved under `BDMV/PLAYLIST`.
@@ -87,6 +101,7 @@ Every `process` run writes:
 - `audio-audit.json` and `audio-audit-changes.csv`: source frames omitted by PlayItem IN/OUT trimming or branch selection. Retained frames are not listed.
 - `audio-timing.json`: compact per-PlayItem summaries for TrueHD and AC-3, including first/last AU PTS and durations, playlist-mapped edge times, AU counts, timestamp provenance, and whether edge AUs cross MPLS IN/OUT. The detailed `audio-timing.csv` (one row per AU in the trimmed boundary timeline) is now emitted only with `--debug`.
 - `truehd-branch-timing.json` and `truehd-branch-timing.csv`: branch-boundary AUs, their source/PES PTS provenance, selection decisions, and accumulated-excess arithmetic.
+- `truehd-internal-timing.json`, `truehd-internal-timing.csv`, and `truehd-internal-boundaries.csv`: per-AU 16-bit TrueHD input clocks, restart-header output clocks, modular clock progression from major sync, candidate clock jumps, and the derived boundary offsets/carried-padding estimate. These diagnostics do not change AU selection.
 - `video-timing.json` and `video-timing-boundaries.csv`: compact per-PlayItem video summaries and one record per adjacent PlayItem boundary. The native parser supports AVC, HEVC and MPEG-2 access-unit detection and confirms whether the detected units are progressive frame pictures or unsupported field pictures. An individual picture PTS is accepted only when its PES carries a PTS and exactly one coded-picture start is found in that PES. When every progressive picture has its own PTS anchor, each picture's natural duration is derived from the next picture PTS in presentation order; this does not require a fixed-cadence SPS/VUI declaration and does not interpolate missing timestamps. The final source-clip picture's natural duration is inferred from the mean of adjacent picture-PTS intervals only when the complete source-clip sequence demonstrates stable cadence (all intervals span no more than one 90 kHz tick). This preserves fractional-tick cadence such as alternating 3,753/3,754-tick intervals. Variable/inconsistent cadence leaves the natural duration unknown. The inferred natural end is reported separately from the effective selected end clipped at the PlayItem's exclusive MPLS OUT endpoint. Each PlayItem reports the outgoing picture's natural end separately from its effective end clipped at MPLS OUT, and maps the incoming first picture from its clip-local PTS relative to MPLS IN. Boundary CSV/JSON distinguish the natural adjacent-picture interval gap/overlap from a gap between the outgoing PlayItem OUT endpoint and the incoming first picture. Interlaced/field sequences, missing anchors, duplicate PTS and non-increasing presentation timestamps remain indeterminate. Optional diagnostic fields that cannot be measured are omitted rather than serialized as `null`. Detailed `video-timing-pes.csv` and `video-timing-access-units.csv` are emitted only with `--debug`.
 - `av-boundaries.json`: one record per adjacent PlayItem pair, combining video picture continuity, selected TrueHD/AC-3 AU interval continuity, and audio AU edge offsets relative to the actual outgoing/incoming video picture edges when those are measurable. Non-zero audio/video edge offsets are measurements, not automatic failures: audio AU durations need not equal video picture durations.
   - `truehd-pcm-boundary.json`: complete decoded PCM sample matrices for the final two timeline AUs of every outgoing PlayItem and first two timeline AUs of every incoming PlayItem, including AUs dropped by branch selection, plus compact seam summaries. Each AU includes source/timing identity and its selection status. This is a waveform diagnostic, not a perceptual or player-level pass/fail test.
