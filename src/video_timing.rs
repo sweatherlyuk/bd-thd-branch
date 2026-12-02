@@ -117,6 +117,12 @@ pub struct VideoPlayItemDiagnostic {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_picture_natural_duration_90khz_subticks: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_picture_effective_duration_90khz_subticks: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_picture_effective_duration_minus_median_interval_90khz_subticks: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_picture_effective_end_provenance: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_picture_duration_clipped_at_out: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub first_picture_pts_provenance: Option<String>,
@@ -139,6 +145,8 @@ pub struct VideoBoundaryDiagnostic {
     pub outgoing_last_picture_natural_end_playlist_90khz_subticks: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outgoing_last_picture_end_playlist_90khz_subticks: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outgoing_last_picture_effective_duration_90khz_subticks: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outgoing_segment_end_playlist_90khz_subticks: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -358,6 +366,9 @@ fn empty_item(item: &crate::DiscPlayItemReport, pid: Option<u16>, status: &str,
         last_picture_natural_end_playlist_90khz_subticks: None,
         last_picture_end_playlist_90khz_subticks: None,
         last_picture_natural_duration_90khz_subticks: None,
+        last_picture_effective_duration_90khz_subticks: None,
+        last_picture_effective_duration_minus_median_interval_90khz_subticks: None,
+        last_picture_effective_end_provenance: None,
         last_picture_duration_clipped_at_out: None,
         first_picture_pts_provenance: None,
         last_picture_pts_provenance: None,
@@ -391,9 +402,31 @@ fn diagnostic_for_item(item: &crate::DiscPlayItemReport, pid: u16, probe: &ClipV
         .and_then(|duration| frame.pts_subticks.checked_add(duration)));
     let natural_end_playlist = natural_end_clip.map(|end|
         start.saturating_add(end.saturating_sub(input)));
-    let effective_end_clip = natural_end_clip.map(|end| end.min(output));
+    // MPLS OUT is the exclusive end of this PlayItem's selected presentation interval.
+    // If the selected last picture is also the final source-clip picture, its natural
+    // duration is unknown, but its effective selected interval still ends at OUT.
+    let is_final_source_picture = last.zip(probe.frames.last())
+        .map(|(selected, final_picture)| selected.pts_subticks == final_picture.pts_subticks)
+        .unwrap_or(false);
+    let effective_end_clip = match natural_end_clip {
+        Some(end) => Some(end.min(output)),
+        None if probe.picture_timing_complete && is_final_source_picture && last.is_some() => Some(output),
+        None => None,
+    };
     let effective_end_playlist = effective_end_clip.map(|end|
         start.saturating_add(end.saturating_sub(input)));
+    let effective_duration = last.zip(effective_end_clip)
+        .and_then(|(frame, end)| end.checked_sub(frame.pts_subticks));
+    let effective_duration_minus_median = effective_duration.zip(probe.median_picture_interval_subticks)
+        .map(|(duration, median)| duration.saturating_sub(median));
+    let effective_end_provenance = match (natural_end_clip, effective_end_clip) {
+        (Some(natural), Some(effective)) if natural > output && effective == output =>
+            Some("MPLS_OUT_clips_natural_picture_interval".to_owned()),
+        (Some(_), Some(_)) => Some("next_picture_PTS".to_owned()),
+        (None, Some(_)) if is_final_source_picture && probe.picture_timing_complete =>
+            Some("MPLS_OUT_endpoint_final_source_picture_natural_duration_unknown".to_owned()),
+        _ => None,
+    };
     let duration_clipped = natural_end_clip.map(|end| end > output);
     VideoPlayItemDiagnostic {
         play_item_index: item.index,
@@ -431,6 +464,9 @@ fn diagnostic_for_item(item: &crate::DiscPlayItemReport, pid: u16, probe: &ClipV
         last_picture_natural_end_playlist_90khz_subticks: natural_end_playlist,
         last_picture_end_playlist_90khz_subticks: effective_end_playlist,
         last_picture_natural_duration_90khz_subticks: last.and_then(|frame| frame.duration_subticks),
+        last_picture_effective_duration_90khz_subticks: effective_duration,
+        last_picture_effective_duration_minus_median_interval_90khz_subticks: effective_duration_minus_median,
+        last_picture_effective_end_provenance: effective_end_provenance,
         last_picture_duration_clipped_at_out: duration_clipped,
         first_picture_pts_provenance: first.map(|frame| frame.pts_provenance.clone()),
         last_picture_pts_provenance: last.map(|frame| frame.pts_provenance.clone()),
@@ -456,7 +492,7 @@ fn build_boundaries(items: &[VideoPlayItemDiagnostic]) -> Vec<VideoBoundaryDiagn
         let status = if natural_delta.is_some() && playlist_gap.is_some() {
             "measured_natural_picture_interval_and_playlist_boundary"
         } else if playlist_gap.is_some() {
-            "measured_playlist_boundary_picture_timing_incomplete"
+            "measured_playlist_boundary_natural_picture_end_unknown"
         } else {
             "incomplete_video_timing"
         };
@@ -470,6 +506,8 @@ fn build_boundaries(items: &[VideoPlayItemDiagnostic]) -> Vec<VideoBoundaryDiagn
                 outgoing.last_picture_natural_end_playlist_90khz_subticks,
             outgoing_last_picture_end_playlist_90khz_subticks:
                 outgoing.last_picture_end_playlist_90khz_subticks,
+            outgoing_last_picture_effective_duration_90khz_subticks:
+                outgoing.last_picture_effective_duration_90khz_subticks,
             outgoing_segment_end_playlist_90khz_subticks: outgoing_segment_end,
             incoming_first_picture_start_playlist_90khz_subticks:
                 incoming.first_picture_start_playlist_90khz_subticks,
@@ -525,14 +563,15 @@ pub fn write_boundaries_csv(report: &VideoTimingReport, path: &Path) -> Result<(
     use std::io::Write;
     let file = std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
     let mut writer = std::io::BufWriter::new(file);
-    writeln!(writer, "outgoing_play_item,incoming_play_item,outgoing_clip_id,incoming_clip_id,gap_overlap_90khz_subticks,outgoing_last_picture_natural_end_playlist_90khz_subticks,outgoing_last_picture_end_playlist_90khz_subticks,outgoing_segment_end_playlist_90khz_subticks,incoming_first_picture_start_playlist_90khz_subticks,incoming_first_picture_offset_from_segment_start_90khz_subticks,playlist_boundary_gap_90khz_subticks,status")?;
+    writeln!(writer, "outgoing_play_item,incoming_play_item,outgoing_clip_id,incoming_clip_id,gap_overlap_90khz_subticks,outgoing_last_picture_natural_end_playlist_90khz_subticks,outgoing_last_picture_end_playlist_90khz_subticks,outgoing_last_picture_effective_duration_90khz_subticks,outgoing_segment_end_playlist_90khz_subticks,incoming_first_picture_start_playlist_90khz_subticks,incoming_first_picture_offset_from_segment_start_90khz_subticks,playlist_boundary_gap_90khz_subticks,status")?;
     for boundary in &report.boundaries {
-        writeln!(writer, "{},{},{},{},{},{},{},{},{},{},{},{}",
+        writeln!(writer, "{},{},{},{},{},{},{},{},{},{},{},{},{}",
             boundary.outgoing_play_item, boundary.incoming_play_item,
             boundary.outgoing_clip_id, boundary.incoming_clip_id,
             opt(boundary.gap_overlap_90khz_subticks),
             opt(boundary.outgoing_last_picture_natural_end_playlist_90khz_subticks),
             opt(boundary.outgoing_last_picture_end_playlist_90khz_subticks),
+            opt(boundary.outgoing_last_picture_effective_duration_90khz_subticks),
             opt(boundary.outgoing_segment_end_playlist_90khz_subticks),
             opt(boundary.incoming_first_picture_start_playlist_90khz_subticks),
             opt(boundary.incoming_first_picture_offset_from_segment_start_90khz_subticks),
