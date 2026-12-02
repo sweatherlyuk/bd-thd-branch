@@ -309,6 +309,7 @@ pub struct PlaylistBuildReport {
     pub interleaved_assembly: Option<InterleavedTrackReport>,
     pub interleaved_mkvmerge_sync_ms: Option<f64>,
     pub truehd_plan: PlaylistFrameSelectionPlan,
+    pub duplicate_truehd_aus_removed: usize,
     pub truehd_branch_timing: Vec<TrueHdBranchTimingDiagnostic>,
     pub truehd_branch_timing_json: String,
     pub truehd_branch_timing_csv: String,
@@ -860,9 +861,9 @@ pub fn build_playlist_candidates(
     let video_timing_csv_path = output_dir.join("video-timing-boundaries.csv");
     let video_timing_pes_csv_path = output_dir.join("video-timing-pes.csv");
     let video_timing_access_units_csv_path = output_dir.join("video-timing-access-units.csv");
-    crate::write_json(&video_timing, &video_timing_json_path)?;
-    crate::video_timing::write_boundaries_csv(&video_timing, &video_timing_csv_path)?;
     if debug {
+        crate::write_json(&video_timing, &video_timing_json_path)?;
+        crate::video_timing::write_boundaries_csv(&video_timing, &video_timing_csv_path)?;
         crate::video_timing::write_pes_csv(&video_timing, &video_timing_pes_csv_path)?;
         crate::video_timing::write_access_units_csv(&video_timing, &video_timing_access_units_csv_path)?;
     }
@@ -1043,45 +1044,54 @@ pub fn build_playlist_candidates(
     } else {
         None
     };
-    let truehd_internal_timing = crate::truehd_internal_timing::build(
-        &scan.items, &truehd_internal_ranges, &truehd_timelines, &truehd_plan,
-    )?;
     let truehd_internal_timing_json_path = output_dir.join("truehd-internal-timing.json");
     let truehd_internal_timing_csv_path = output_dir.join("truehd-internal-timing.csv");
     let truehd_internal_boundaries_csv_path = output_dir.join("truehd-internal-boundaries.csv");
-    crate::write_json(&truehd_internal_timing, &truehd_internal_timing_json_path)?;
-    crate::truehd_internal_timing::write_aus_csv(&truehd_internal_timing, &truehd_internal_timing_csv_path)?;
-    crate::truehd_internal_timing::write_boundaries_csv(&truehd_internal_timing, &truehd_internal_boundaries_csv_path)?;
-    drop(truehd_internal_timing);
+    if debug {
+        let internal_timing = crate::truehd_internal_timing::build(
+            &scan.items, &truehd_internal_ranges, &truehd_timelines, &truehd_plan,
+        )?;
+        crate::write_json(&internal_timing, &truehd_internal_timing_json_path)?;
+        crate::truehd_internal_timing::write_aus_csv(&internal_timing, &truehd_internal_timing_csv_path)?;
+        crate::truehd_internal_timing::write_boundaries_csv(&internal_timing, &truehd_internal_boundaries_csv_path)?;
+    }
+    let truehd_branch_timing = if debug {
+        build_truehd_branch_timing_diagnostics(&truehd_timelines, &truehd_plan)?
+    } else { Vec::new() };
+    let truehd_pcm_boundary = if debug {
+        build_truehd_pcm_boundary_diagnostics(&truehd_timelines, &truehd_plan, &truehd_pcm_edges)
+    } else { Vec::new() };
     drop(truehd_internal_ranges);
-    let truehd_branch_timing = build_truehd_branch_timing_diagnostics(&truehd_timelines, &truehd_plan)?;
-    let truehd_pcm_boundary = build_truehd_pcm_boundary_diagnostics(&truehd_timelines, &truehd_plan, &truehd_pcm_edges);
     let truehd_pcm_boundary_json_path = output_dir.join("truehd-pcm-boundary.json");
-    crate::write_json(&serde_json::json!({
-        "note": "PCM was decoded in source-clip AU order with TrueHD decoder state carried through each clip. For every playlist join, this report includes the complete decoded PCM sample matrices for the final two timeline AUs of the outgoing PlayItem and initial two timeline AUs of the incoming PlayItem, regardless of whether branch selection retained or dropped them. Each AU includes source/timing identity and selected_for_output. The 16-slot matrices are sample-major in decoder channel order and are not speaker-remapped. AUs are intentionally repeated when they participate in adjacent joins. This is a waveform diagnostic, not a perceptual or player-level pass/fail oracle.",
-        "connections": &truehd_pcm_boundary
-    }), &truehd_pcm_boundary_json_path)?;
+    if debug {
+        crate::write_json(&serde_json::json!({
+            "note": "PCM decoded in source-clip AU order; boundary report contains the full PCM matrices for the final two outgoing and first two incoming AUs.",
+            "connections": &truehd_pcm_boundary
+        }), &truehd_pcm_boundary_json_path)?;
+    }
     let truehd_branch_timing_json_path = output_dir.join("truehd-branch-timing.json");
     let truehd_branch_timing_csv_path = output_dir.join("truehd-branch-timing.csv");
-    crate::write_json(&serde_json::json!({
-        "note": "PTS values are anchored at exact PES payload-start AU boundaries (or the recognized initial timestamp prefix) and propagated by decoded AU duration; containing-PES PTS alone is not treated as exact AU PTS. Values are integer 1/1568th-of-90kHz subticks.",
-        "connections": &truehd_branch_timing
-    }), &truehd_branch_timing_json_path)?;
-    write_truehd_branch_timing_csv(&truehd_branch_timing, &truehd_branch_timing_csv_path)?;
+    if debug {
+        crate::write_json(&serde_json::json!({
+            "note": "PTS values are anchored at exact PES payload-start AU boundaries and propagated by decoded AU duration.",
+            "connections": &truehd_branch_timing
+        }), &truehd_branch_timing_json_path)?;
+        write_truehd_branch_timing_csv(&truehd_branch_timing, &truehd_branch_timing_csv_path)?;
+    }
     let audio_timing_json_path = output_dir.join("audio-timing.json");
     let audio_timing_csv_path = output_dir.join("audio-timing.csv");
-    let av_timing = crate::av_timing::build(&video_timing, &play_item_reports,
-        &truehd_timelines, &truehd_plan,
-        ac3_plan.as_ref().map(|_| ac3_timelines.as_slice()), ac3_plan.as_ref());
-    crate::write_json(&serde_json::json!({
-        "note": "Compact per-PlayItem audio timing summaries. Detailed per-AU timing CSV is emitted only with --debug.",
-        "timebase": av_timing.timebase,
-        "truehd": av_timing.audio_play_items.iter().filter(|row| row.codec == "TrueHD").collect::<Vec<_>>(),
-        "ac3": av_timing.audio_play_items.iter().filter(|row| row.codec == "AC-3").collect::<Vec<_>>()
-    }), &audio_timing_json_path)?;
     let av_timing_json_path = output_dir.join("av-boundaries.json");
-    crate::write_json(&av_timing, &av_timing_json_path)?;
     if debug {
+        let av_timing = crate::av_timing::build(&video_timing, &play_item_reports,
+            &truehd_timelines, &truehd_plan,
+            ac3_plan.as_ref().map(|_| ac3_timelines.as_slice()), ac3_plan.as_ref());
+        crate::write_json(&serde_json::json!({
+            "note": "Compact per-PlayItem audio timing summaries.",
+            "timebase": av_timing.timebase,
+            "truehd": av_timing.audio_play_items.iter().filter(|row| row.codec == "TrueHD").collect::<Vec<_>>(),
+            "ac3": av_timing.audio_play_items.iter().filter(|row| row.codec == "AC-3").collect::<Vec<_>>()
+        }), &audio_timing_json_path)?;
+        crate::write_json(&av_timing, &av_timing_json_path)?;
         write_audio_timing_csv(&audio_timing_csv_path, &truehd_timelines, &truehd_plan,
             ac3_plan.as_ref().map(|_| ac3_timelines.as_slice()), ac3_plan.as_ref())?;
     }
@@ -1268,22 +1278,25 @@ pub fn build_playlist_candidates(
     let truehd_timecodes_path = output_dir.join("playlist.truehd.timecodes.txt");
     let ac3_timecodes_path = output_dir.join("playlist.ac3.timecodes.txt");
     let interleaved_timecodes_path = output_dir.join("playlist.interleaved.timecodes.txt");
-    let truehd_timecodes = if write_separate {
-        let selected = crate::mkv_timecodes::selected_timestamps(&truehd_timelines, &truehd_plan)?;
-        crate::mkv_timecodes::write_mkv_v2_timecodes(&selected, &truehd_timecodes_path)?;
-        Some(truehd_timecodes_path.display().to_string())
-    } else { None };
-    let ac3_timecodes = if write_separate && ac3_plan.is_some() {
-        let selected = crate::mkv_timecodes::selected_timestamps(&ac3_timelines, ac3_plan.as_ref().expect("AC3 plan exists"))?;
-        crate::mkv_timecodes::write_mkv_v2_timecodes(&selected, &ac3_timecodes_path)?;
-        Some(ac3_timecodes_path.display().to_string())
-    } else { None };
-    let interleaved_timecodes = if write_interleaved {
-        let selected = crate::mkv_timecodes::interleaved_timestamps(&truehd_timelines, &truehd_plan,
-            &ac3_timelines, ac3_plan.as_ref().expect("interleaved requires AC3 plan"))?;
-        crate::mkv_timecodes::write_mkv_v2_timecodes(&selected, &interleaved_timecodes_path)?;
-        Some(interleaved_timecodes_path.display().to_string())
-    } else { None };
+    let (truehd_timecodes, ac3_timecodes, interleaved_timecodes) = if debug {
+        let truehd = if write_separate {
+            let selected = crate::mkv_timecodes::selected_timestamps(&truehd_timelines, &truehd_plan)?;
+            crate::mkv_timecodes::write_mkv_v2_timecodes(&selected, &truehd_timecodes_path)?;
+            Some(truehd_timecodes_path.display().to_string())
+        } else { None };
+        let ac3 = if write_separate && ac3_plan.is_some() {
+            let selected = crate::mkv_timecodes::selected_timestamps(&ac3_timelines, ac3_plan.as_ref().expect("AC3 plan exists"))?;
+            crate::mkv_timecodes::write_mkv_v2_timecodes(&selected, &ac3_timecodes_path)?;
+            Some(ac3_timecodes_path.display().to_string())
+        } else { None };
+        let interleaved = if write_interleaved {
+            let selected = crate::mkv_timecodes::interleaved_timestamps(&truehd_timelines, &truehd_plan,
+                &ac3_timelines, ac3_plan.as_ref().expect("interleaved requires AC3 plan"))?;
+            crate::mkv_timecodes::write_mkv_v2_timecodes(&selected, &interleaved_timecodes_path)?;
+            Some(interleaved_timecodes_path.display().to_string())
+        } else { None };
+        (truehd, ac3, interleaved)
+    } else { (None, None, None) };
 
     let truehd_timeline_continuity = check_timeline_continuity(&truehd_timelines, &truehd_plan)?;
     let ac3_timeline_continuity = ac3_plan.as_ref()
@@ -1298,11 +1311,18 @@ pub fn build_playlist_candidates(
     let truehd_sync = sync_ms(&truehd_assembly_report);
     let ac3_sync = ac3_assembly_report.as_ref().map(sync_ms);
     let interleaved_sync = interleaved_assembled.as_ref().map(interleaved_sync_ms);
-    let audio_audit = crate::audio_audit::build_audio_audit(audio_layout, &truehd_source_frames, &ac3_source_frames, &truehd_timelines, &truehd_plan, ac3_plan.as_ref().map(|_| ac3_timelines.as_slice()), ac3_plan.as_ref(), truehd_assembly_report.initial_offset_90khz_subticks, ac3_assembly_report.as_ref().map(|r| r.initial_offset_90khz_subticks), interleaved_assembled.as_ref().map(|r| r.initial_offset_90khz_subticks));
     let audio_audit_json_path = output_dir.join("audio-audit.json");
     let audio_audit_csv_path = output_dir.join("audio-audit-changes.csv");
-    crate::write_json(&audio_audit, &audio_audit_json_path)?;
-    crate::audio_audit::write_changes_csv(&audio_audit, &audio_audit_csv_path)?;
+    if debug {
+        let audio_audit = crate::audio_audit::build_audio_audit(audio_layout, &truehd_source_frames,
+            &ac3_source_frames, &truehd_timelines, &truehd_plan,
+            ac3_plan.as_ref().map(|_| ac3_timelines.as_slice()), ac3_plan.as_ref(),
+            truehd_assembly_report.initial_offset_90khz_subticks,
+            ac3_assembly_report.as_ref().map(|r| r.initial_offset_90khz_subticks),
+            interleaved_assembled.as_ref().map(|r| r.initial_offset_90khz_subticks));
+        crate::write_json(&audio_audit, &audio_audit_json_path)?;
+        crate::audio_audit::write_changes_csv(&audio_audit, &audio_audit_csv_path)?;
+    }
 
 
 
@@ -1318,22 +1338,26 @@ pub fn build_playlist_candidates(
 
     // In "both" mode the report recommends the conventional split-track mux
     // command; in "interleaved" mode it points at the combined elementary stream.
-    let mkvmerge_command = if audio_layout == "interleaved" {
-        let sync = interleaved_sync.context("missing interleaved sync offset")?;
-        let path = interleaved_output.as_deref().context("missing interleaved output path")?;
-        let timecodes = interleaved_timecodes.as_deref().context("missing interleaved timecode sidecar")?;
-        format!("mkvmerge --timestamp-scale -1 -o output.mkv video.mkv --timestamps 0:{timecodes} --sync 0:{sync:.6} {path}")
-    } else {
-        let truehd_path = truehd_output.as_deref().context("missing separate TrueHD output path")?;
-        let thd_tc = truehd_timecodes.as_deref().context("missing TrueHD timecode sidecar")?;
-        let mut command = format!(
-            "mkvmerge --timestamp-scale -1 -o output.mkv video.mkv --timestamps 0:{thd_tc} --sync 0:{truehd_sync:.6} {truehd_path}"
-        );
-        if let (Some(sync), Some(path)) = (ac3_sync, &ac3_output) {
-            command.push_str(&format!(" --timestamps 0:{} --sync 0:{sync:.6} {path}",
-                ac3_timecodes.as_deref().context("missing AC-3 timecode sidecar")?));
+    let mkvmerge_command = if debug {
+        if audio_layout == "interleaved" {
+            let sync = interleaved_sync.context("missing interleaved sync offset")?;
+            let path = interleaved_output.as_deref().context("missing interleaved output path")?;
+            let timecodes = interleaved_timecodes.as_deref().context("missing interleaved timecode sidecar")?;
+            format!("mkvmerge --timestamp-scale -1 -o output.mkv video.mkv --timestamps 0:{timecodes} --sync 0:{sync:.6} {path}")
+        } else {
+            let truehd_path = truehd_output.as_deref().context("missing separate TrueHD output path")?;
+            let thd_tc = truehd_timecodes.as_deref().context("missing TrueHD timecode sidecar")?;
+            let mut command = format!(
+                "mkvmerge --timestamp-scale -1 -o output.mkv video.mkv --timestamps 0:{thd_tc} --sync 0:{truehd_sync:.6} {truehd_path}"
+            );
+            if let (Some(sync), Some(path)) = (ac3_sync, &ac3_output) {
+                command.push_str(&format!(" --timestamps 0:{} --sync 0:{sync:.6} {path}",
+                    ac3_timecodes.as_deref().context("missing AC-3 timecode sidecar")?));
+            }
+            command
         }
-        command
+    } else {
+        "No timestamp sidecars generated by process; use generate-timings for source timing diagnostics.".to_string()
     };
 
     Ok(PlaylistBuildReport {
@@ -1354,6 +1378,7 @@ pub fn build_playlist_candidates(
         interleaved_assembly: interleaved_assembled,
         interleaved_mkvmerge_sync_ms: interleaved_sync,
         truehd_plan,
+        duplicate_truehd_aus_removed,
         truehd_branch_timing,
         truehd_branch_timing_json: truehd_branch_timing_json_path.display().to_string(),
         truehd_branch_timing_csv: truehd_branch_timing_csv_path.display().to_string(),
@@ -1382,7 +1407,7 @@ pub fn build_playlist_candidates(
         truehd_mkvmerge_sync_ms: truehd_sync,
         ac3_mkvmerge_sync_ms: ac3_sync,
         mkvmerge_command,
-        warning: "candidate streams only: full decoded PCM for the two AUs on each side of every trimmed PlayItem boundary is exported regardless of selection, alongside seam metrics; this is a waveform diagnostic, not a perceptual/player-level pass/fail oracle; reference-disc and player interoperability have not been validated; interleaved elementary-stream ordering is timestamp-derived and has not yet been validated against a real-disc reference stream".to_string(),
+        warning: "candidate streams only; PCM-identical boundary AUs are removed when a non-major-sync copy can safely be discarded; reference-disc and player interoperability have not yet been validated".to_string(),
         audio_audit_json: audio_audit_json_path.display().to_string(),
         audio_audit_csv: audio_audit_csv_path.display().to_string(),
         audio_timing_json: audio_timing_json_path.display().to_string(),
