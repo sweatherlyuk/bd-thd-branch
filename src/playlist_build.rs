@@ -279,17 +279,10 @@ pub struct BuiltPlayItemReport {
     pub clip_id: String,
     pub connection_condition: u8,
     pub pid: u16,
-    pub es_path: Option<String>,
-    pub pes_report_path: Option<String>,
-    pub item_report_path: Option<String>,
-    pub split_report_path: Option<String>,
-    pub truehd_clip_path: Option<String>,
-    pub ac3_clip_path: Option<String>,
     pub truehd_frames: usize,
     pub ac3_frames: usize,
     pub truehd_timeline_frames: usize,
     pub ac3_timeline_frames: usize,
-    pub video: crate::video_timing::VideoPlayItemDiagnostic,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1173,7 +1166,7 @@ pub struct PlaylistTimingReport {
     pub interleaved_initial_sync_ms: Option<f64>,
 }
 
-/// Collect all current timing/debug reports directly from the source M2TS clips.
+/// Collect timing reports directly from the source M2TS clips.
 /// Unlike `process`, this does not materialize per-clip .es/.thd/.ac3 files,
 /// split JSON sidecars, or assemble/validate playlist output tracks.
 pub fn build_playlist_timing_diagnostics(
@@ -1208,8 +1201,6 @@ pub fn build_playlist_timing_diagnostics(
     let mut truehd_decode_errors = 0usize;
 
     for item in &scan.items {
-        let video = video_timing.play_items.get(item.index.saturating_sub(1))
-            .cloned().context("video timing diagnostic missing for PlayItem")?;
         ensure!(item.stream_exists, "PlayItem {} references missing M2TS {}",
             item.index, item.stream_path);
         ensure!(item.matched_truehd_pids.len() == 1,
@@ -1303,17 +1294,10 @@ pub fn build_playlist_timing_diagnostics(
             clip_id: item.clip_id.clone(),
             connection_condition: item.connection_condition,
             pid,
-            es_path: None,
-            pes_report_path: None,
-            item_report_path: None,
-            split_report_path: None,
-            truehd_clip_path: None,
-            ac3_clip_path: None,
             truehd_frames: split.report.truehd_access_units.len(),
             ac3_frames: split.report.ac3_frames.len(),
             truehd_timeline_frames,
             ac3_timeline_frames,
-            video,
         });
     }
 
