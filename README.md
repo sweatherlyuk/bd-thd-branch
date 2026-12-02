@@ -27,7 +27,7 @@ The application does not create an MKV. Use MKVToolNix `mkvmerge` to mux the aud
 - Connection handling: condition 5 applies the audio splice selection; condition 6 preserves logically continuous audio; condition 1 (non-seamless) is refused rather than flattened into one continuous elementary stream.
 - Playlist assembly copies selected original frame byte ranges. TrueHD lossless-check mismatches trigger a targeted repair of the affected restart-header lossless-check byte and dependent restart/substream integrity fields; compressed audio payloads are not re-encoded.
 - Post-repair TrueHD parser/decoder and lossless-check validation. The output is not published if parsing/decoding fails, mismatches remain, or the required repair offsets cannot be established safely.
-- AC-3 output frame CRC validation and optional FFmpeg decode validation when FFmpeg is available.
+- Native AC-3 frame CRC validation and full syncframe decoding through a pure-Rust decoder; no FFmpeg installation is required.
 - Separate TrueHD/AC-3 output, a timestamp-ordered interleaved TrueHD+AC-3 elementary stream, or both.
 - MKVToolNix v2 timecode sidecars derived from the reconstructed playlist presentation timestamps. These are external container-timing data and do not modify audio frames.
 

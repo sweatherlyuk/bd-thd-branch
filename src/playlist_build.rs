@@ -174,20 +174,73 @@ fn check_timeline_continuity(
     })
 }
 
-fn decode_ac3_with_ffmpeg(path: &Path) -> CodecDecodeCheck {
-    if Command::new("ffmpeg").arg("-version").output().is_err() {
-        return CodecDecodeCheck { status: "unavailable".into(), decoder: None,
-            detail: Some("FFmpeg not installed or not executable on PATH; AC-3 CRC/header checks still ran.".into()) };
+/// Decode every complete AC-3 syncframe using the in-process pure-Rust decoder.
+///
+/// This is deliberately a full sequential decode rather than a header/CRC-only
+/// check. One decoder instance is retained across frames so overlap state is
+/// carried correctly through the assembled elementary stream.
+fn decode_ac3_natively(path: &Path) -> CodecDecodeCheck {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) => return CodecDecodeCheck {
+            status: "failed".into(),
+            decoder: Some("filmcraft-ac3 (native Rust)".into()),
+            detail: Some(format!("Could not read AC-3 output: {err}")),
+        },
+    };
+    if bytes.is_empty() {
+        return CodecDecodeCheck {
+            status: "failed".into(),
+            decoder: Some("filmcraft-ac3 (native Rust)".into()),
+            detail: Some("AC-3 output is empty; no syncframes were decoded.".into()),
+        };
     }
-    match Command::new("ffmpeg").args(["-v", "error", "-xerror", "-i"])
-        .arg(path).args(["-f", "null", "-"]).output() {
-        Ok(output) if output.status.success() => CodecDecodeCheck {
-            status: "passed".into(), decoder: Some("ffmpeg".into()),
-            detail: Some("AC-3 stream decoded with FFmpeg without reported errors.".into()) },
-        Ok(output) => CodecDecodeCheck { status: "failed".into(), decoder: Some("ffmpeg".into()),
-            detail: Some(String::from_utf8_lossy(&output.stderr).trim().to_string()) },
-        Err(err) => CodecDecodeCheck { status: "unavailable".into(), decoder: None,
-            detail: Some(format!("Could not invoke FFmpeg: {err}")) },
+
+    let mut decoder = filmcraft_ac3::Decoder::new();
+    let mut offset = 0usize;
+    let mut frame_count = 0usize;
+    let mut decoded_samples_per_channel = 0usize;
+    while offset < bytes.len() {
+        let remaining = &bytes[offset..];
+        let header = match crate::audio_split::parse_ac3_header(remaining) {
+            Ok(header) => header,
+            Err(err) => return CodecDecodeCheck {
+                status: "failed".into(),
+                decoder: Some("filmcraft-ac3 (native Rust)".into()),
+                detail: Some(format!("Invalid AC-3 syncframe at byte offset {offset}: {err:#}")),
+            },
+        };
+        let end = match offset.checked_add(header.frame_size_bytes) {
+            Some(end) if end <= bytes.len() => end,
+            _ => return CodecDecodeCheck {
+                status: "failed".into(),
+                decoder: Some("filmcraft-ac3 (native Rust)".into()),
+                detail: Some(format!(
+                    "Truncated AC-3 syncframe at byte offset {offset}: expected {} bytes, only {} remain.",
+                    header.frame_size_bytes, remaining.len()
+                )),
+            },
+        };
+
+        if let Err(err) = decoder.decode(&bytes[offset..end]) {
+            return CodecDecodeCheck {
+                status: "failed".into(),
+                decoder: Some("filmcraft-ac3 (native Rust)".into()),
+                detail: Some(format!("AC-3 decode failed at byte offset {offset}: {err}")),
+            };
+        }
+        frame_count += 1;
+        decoded_samples_per_channel =
+            decoded_samples_per_channel.saturating_add(header.samples_per_frame as usize);
+        offset = end;
+    }
+
+    CodecDecodeCheck {
+        status: "passed".into(),
+        decoder: Some("filmcraft-ac3 (native Rust)".into()),
+        detail: Some(format!(
+            "Decoded {frame_count} AC-3 syncframes ({decoded_samples_per_channel} samples per channel) without parser or decoder errors."
+        )),
     }
 }
 
@@ -971,7 +1024,7 @@ pub fn build_playlist_candidates(
     // not consecutive audio segments. A single mixed-frame gap/overlap metric
     // is therefore not meaningful; leave this diagnostic unavailable.
     let interleaved_timeline_continuity = None;
-    let ac3_decode_check = if write_separate { ac3_output_path.as_ref().map(|path| decode_ac3_with_ffmpeg(path)) } else { None };
+    let ac3_decode_check = if write_separate { ac3_output_path.as_ref().map(|path| decode_ac3_natively(path)) } else { None };
 
     let truehd_sync = sync_ms(&truehd_assembly_report);
     let ac3_sync = ac3_assembly_report.as_ref().map(sync_ms);
