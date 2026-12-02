@@ -49,6 +49,12 @@ pub struct VideoPlayItemDiagnostic {
     pub last_frame_pts_provenance: Option<String>,
     pub last_frame_duration_90khz_subticks: Option<i64>,
     pub segment_start_playlist_90khz_subticks: i64,
+    /// MLP-equivalent segment duration: whole-clip video packet count multiplied by 1/r_frame_rate.
+    pub mlp_segment_duration_90khz_subticks: Option<i64>,
+    /// Cumulative segment start using MLP's packet-count-derived durations, not MPLS durations.
+    pub mlp_segment_start_playlist_90khz_subticks: Option<i64>,
+    pub mlp_segment_end_playlist_90khz_subticks: Option<i64>,
+    pub mlp_start_minus_mpls_start_90khz_subticks: Option<i64>,
     pub first_frame_playlist_90khz_subticks: Option<i64>,
     pub last_frame_end_playlist_90khz_subticks: Option<i64>,
 }
@@ -67,6 +73,11 @@ pub struct VideoBoundaryDiagnostic {
     pub boundary_falls_on_video_frame_grid: Option<bool>,
     pub boundary_grid_error_90khz_subticks: Option<i64>,
     pub boundary_grid_index: Option<i64>,
+    /// Incoming start on the MLP packet-count-derived timeline.
+    pub mlp_incoming_segment_start_playlist_90khz_subticks: Option<i64>,
+    pub mlp_start_minus_mpls_boundary_90khz_subticks: Option<i64>,
+    pub mlp_boundary_falls_on_video_frame_grid: Option<bool>,
+    pub mlp_boundary_grid_error_90khz_subticks: Option<i64>,
     pub frame_duration_90khz_subticks: Option<i64>,
     pub status: String,
 }
@@ -186,7 +197,9 @@ fn empty_item(item: &crate::DiscPlayItemReport, pid: Option<u16>, status: &str,
         selected_decoded_frame_count: None, first_frame_pts_90khz_subticks: None,
         last_frame_pts_90khz_subticks: None, first_frame_pts_provenance: None,
         last_frame_pts_provenance: None, last_frame_duration_90khz_subticks: None,
-        segment_start_playlist_90khz_subticks: start, first_frame_playlist_90khz_subticks: None,
+        segment_start_playlist_90khz_subticks: start, mlp_segment_duration_90khz_subticks: None,
+        mlp_segment_start_playlist_90khz_subticks: None, mlp_segment_end_playlist_90khz_subticks: None,
+        mlp_start_minus_mpls_start_90khz_subticks: None, first_frame_playlist_90khz_subticks: None,
         last_frame_end_playlist_90khz_subticks: None,
     }
 }
@@ -226,6 +239,8 @@ fn diagnostic_for_item(item: &crate::DiscPlayItemReport, pid: u16, probe: &ClipV
         last_frame_pts_provenance: last.map(|f| f.pts_provenance.clone()),
         last_frame_duration_90khz_subticks: last.map(|f| f.duration_subticks),
         segment_start_playlist_90khz_subticks: start,
+        mlp_segment_duration_90khz_subticks: None, mlp_segment_start_playlist_90khz_subticks: None,
+        mlp_segment_end_playlist_90khz_subticks: None, mlp_start_minus_mpls_start_90khz_subticks: None,
         first_frame_playlist_90khz_subticks: first_playlist,
         last_frame_end_playlist_90khz_subticks: last_end_playlist,
     }
@@ -265,6 +280,15 @@ fn build_boundaries(items: &[VideoPlayItemDiagnostic]) -> Vec<VideoBoundaryDiagn
             boundary_falls_on_video_frame_grid: aligned,
             boundary_grid_error_90khz_subticks: grid.map(|v| v.0),
             boundary_grid_index: grid.map(|v| v.1),
+            mlp_incoming_segment_start_playlist_90khz_subticks: input.mlp_segment_start_playlist_90khz_subticks,
+            mlp_start_minus_mpls_boundary_90khz_subticks: input.mlp_start_minus_mpls_start_90khz_subticks,
+            mlp_boundary_falls_on_video_frame_grid: input.mlp_segment_start_playlist_90khz_subticks
+                .zip(grid_duration).filter(|_| same_rate)
+                .and_then(|(start, duration)| nearest_grid_error(start, duration))
+                .map(|(error, _)| error.abs() <= GRID_TOLERANCE_SUBTICKS),
+            mlp_boundary_grid_error_90khz_subticks: input.mlp_segment_start_playlist_90khz_subticks
+                .zip(grid_duration).filter(|_| same_rate)
+                .and_then(|(start, duration)| nearest_grid_error(start, duration)).map(|v| v.0),
             frame_duration_90khz_subticks: if same_rate { grid_duration } else { None },
             status: if delta.is_some() && aligned.is_some() { "measured" } else { "incomplete_video_timing" }.to_owned(),
         }
@@ -276,6 +300,7 @@ pub fn collect(items: &[crate::DiscPlayItemReport]) -> VideoTimingReport {
     let mut cache: HashMap<(String, u16), std::result::Result<ClipVideoProbe, String>> = HashMap::new();
     let mut diagnostics = Vec::with_capacity(items.len());
     let mut playlist_start = 0i64;
+    let mut mlp_start: Option<i64> = Some(0);
     for item in items {
         let pids = &item.playlist_primary_video_pids;
         let diagnostic = if pids.len() != 1 {
@@ -294,13 +319,27 @@ pub fn collect(items: &[crate::DiscPlayItemReport]) -> VideoTimingReport {
                     Some(error), playlist_start),
             }
         };
+        let mut diagnostic = diagnostic;
+        let mlp_duration = diagnostic.whole_clip_video_packet_count
+            .zip(diagnostic.frame_duration_90khz_subticks)
+            .and_then(|(count, frame_duration)| {
+                i64::try_from(i128::from(count).checked_mul(i128::from(frame_duration))?).ok()
+            });
+        diagnostic.mlp_segment_duration_90khz_subticks = mlp_duration;
+        diagnostic.mlp_segment_start_playlist_90khz_subticks = mlp_start;
+        diagnostic.mlp_segment_end_playlist_90khz_subticks = mlp_start.zip(mlp_duration)
+            .map(|(start, duration)| start.saturating_add(duration));
+        diagnostic.mlp_start_minus_mpls_start_90khz_subticks = mlp_start
+            .map(|start| start.saturating_sub(playlist_start));
+        mlp_start = mlp_start.zip(mlp_duration)
+            .map(|(start, duration)| start.saturating_add(duration));
         diagnostics.push(diagnostic);
         let duration = i128::from(item.out_time_45khz.saturating_sub(item.in_time_45khz)) * 2 * 1_568;
         playlist_start = playlist_start.saturating_add(i64::try_from(duration).unwrap_or(i64::MAX));
     }
     let boundaries = build_boundaries(&diagnostics);
     VideoTimingReport {
-        note: "ffprobe inspects the MPLS primary-video PID. whole_clip_video_packet_count is the full M2TS packet count used for comparison with MLP's packet-count-based timing calculation; selected_video_packet_count and selected_decoded_frame_count are restricted to PTS in the PlayItem [IN, OUT) range. First/last frame PTS values are clip-local; provenance distinguishes frame PTS from best-effort inferred timestamps; *_playlist_* values map them through cumulative MPLS durations. Gap/overlap is incoming first-frame PTS minus outgoing last-frame presentation end (positive=gap, negative=overlap). Grid alignment checks the nominal incoming PlayItem start against the first decoded frame's constant-rate grid and is unknown when timing/rates are unavailable or differ. All PTS/duration integers are 1/1568 of a 90 kHz tick. Diagnostic only; audio selection is unchanged.".to_owned(),
+        note: "ffprobe inspects the MPLS primary-video PID. whole_clip_video_packet_count is the full M2TS packet count used for comparison with MLP's packet-count-based timing calculation; selected_video_packet_count and selected_decoded_frame_count are restricted to PTS in the PlayItem [IN, OUT) range. mlp_segment_duration and mlp_segment_start reproduce MLP's whole-clip packet-count times frame-duration accumulation; compare these with MPLS-mapped starts to see how its synthetic timeline differs. First/last frame PTS values are clip-local; provenance distinguishes frame PTS from best-effort inferred timestamps; *_playlist_* values map them through cumulative MPLS durations. Gap/overlap is incoming first-frame PTS minus outgoing last-frame presentation end (positive=gap, negative=overlap). Grid alignment checks the nominal incoming PlayItem start against the first decoded frame's constant-rate grid and is unknown when timing/rates are unavailable or differ. All PTS/duration integers are 1/1568 of a 90 kHz tick. Diagnostic only; audio selection is unchanged.".to_owned(),
         probe: "ffprobe -show_packets -show_frames -count_packets -count_frames".to_owned(),
         play_items: diagnostics, boundaries,
     }
@@ -310,14 +349,16 @@ pub fn write_boundaries_csv(report: &VideoTimingReport, path: &Path) -> Result<(
     use std::io::Write;
     let file = std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
     let mut writer = std::io::BufWriter::new(file);
-    writeln!(writer, "outgoing_play_item,incoming_play_item,outgoing_clip_id,incoming_clip_id,gap_overlap_90khz_subticks,outgoing_last_frame_end_playlist_90khz_subticks,incoming_first_frame_playlist_90khz_subticks,incoming_first_frame_offset_from_segment_start_90khz_subticks,boundary_falls_on_video_frame_grid,boundary_grid_error_90khz_subticks,boundary_grid_index,frame_duration_90khz_subticks,status")?;
+    writeln!(writer, "outgoing_play_item,incoming_play_item,outgoing_clip_id,incoming_clip_id,gap_overlap_90khz_subticks,outgoing_last_frame_end_playlist_90khz_subticks,incoming_first_frame_playlist_90khz_subticks,incoming_first_frame_offset_from_segment_start_90khz_subticks,boundary_falls_on_video_frame_grid,boundary_grid_error_90khz_subticks,boundary_grid_index,mlp_incoming_segment_start_playlist_90khz_subticks,mlp_start_minus_mpls_boundary_90khz_subticks,mlp_boundary_falls_on_video_frame_grid,mlp_boundary_grid_error_90khz_subticks,frame_duration_90khz_subticks,status")?;
     for b in &report.boundaries {
         writeln!(writer, "{},{},{},{},{},{},{},{},{},{},{},{},{}",
             b.outgoing_play_item, b.incoming_play_item, b.outgoing_clip_id, b.incoming_clip_id,
             opt(b.gap_overlap_90khz_subticks), opt(b.outgoing_last_frame_end_playlist_90khz_subticks),
             opt(b.incoming_first_frame_playlist_90khz_subticks), opt(b.incoming_first_frame_offset_from_segment_start_90khz_subticks),
             opt(b.boundary_falls_on_video_frame_grid), opt(b.boundary_grid_error_90khz_subticks),
-            opt(b.boundary_grid_index), opt(b.frame_duration_90khz_subticks), b.status)?;
+            opt(b.boundary_grid_index), opt(b.mlp_incoming_segment_start_playlist_90khz_subticks),
+            opt(b.mlp_start_minus_mpls_boundary_90khz_subticks), opt(b.mlp_boundary_falls_on_video_frame_grid),
+            opt(b.mlp_boundary_grid_error_90khz_subticks), opt(b.frame_duration_90khz_subticks), b.status)?;
     }
     writer.flush().with_context(|| format!("flushing {}", path.display()))?;
     Ok(())

@@ -566,6 +566,9 @@ fn run() -> Result<()> {
                     video.selected_video_packet_count, video.whole_clip_video_packet_count,
                     video.whole_clip_decoded_frame_count, video.frame_rate,
                     video.first_frame_pts_90khz_subticks, video.last_frame_pts_90khz_subticks);
+                println!("  MLP-equivalent start={:?} duration={:?} start_minus_MPLS={:?}",
+                    video.mlp_segment_start_playlist_90khz_subticks, video.mlp_segment_duration_90khz_subticks,
+                    video.mlp_start_minus_mpls_start_90khz_subticks);
             }
             for boundary in &report.video_timing.boundaries {
                 println!("Video boundary PI {}->{} gap_overlap_subticks={:?} grid_aligned={:?} grid_error_subticks={:?}",
