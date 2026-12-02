@@ -490,6 +490,29 @@ pub fn write_pes_csv(report: &VideoTimingReport, path: &Path) -> Result<()> {
     Ok(())
 }
 
+
+/// Write every parsed video access unit and its containing PES/timestamp association.
+pub fn write_access_units_csv(report: &VideoTimingReport, path: &Path) -> Result<()> {
+    use std::io::Write;
+    let file = std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
+    let mut writer = std::io::BufWriter::new(file);
+    writeln!(writer, "play_item_index,clip_id,video_pid,mpls_in_time_45khz,mpls_out_time_45khz,access_unit_index,elementary_start,elementary_end,containing_pes_index,containing_pes_pts_90khz,containing_pes_unwrapped_pts_90khz,is_pes_timestamp_anchor")?;
+    for item in &report.play_items {
+        for au in &item.video_access_units {
+            writeln!(writer, "{},{},{},{},{},{},{},{},{},{},{},{}",
+                item.play_item_index, item.clip_id, item.video_pid.map(|v| v.to_string()).unwrap_or_default(),
+                item.mpls_in_time_45khz, item.mpls_out_time_45khz, au.access_unit_index,
+                au.elementary_start, au.elementary_end,
+                au.containing_pes_index.map(|v| v.to_string()).unwrap_or_default(),
+                au.containing_pes_pts_90khz.map(|v| v.to_string()).unwrap_or_default(),
+                au.containing_pes_unwrapped_pts_90khz.map(|v| v.to_string()).unwrap_or_default(),
+                au.is_pes_timestamp_anchor)?;
+        }
+    }
+    writer.flush().with_context(|| format!("flushing {}", path.display()))?;
+    Ok(())
+}
+
 fn opt<T: std::fmt::Display>(value: Option<T>) -> String {
     value.map(|v| v.to_string()).unwrap_or_default()
 }
