@@ -376,7 +376,8 @@ mod tests {
         assert_eq!(report.access_units[1].input_delta_mod_65536, Some(40));
         assert_eq!(report.access_units[1].input_delta_minus_expected_samples, Some(0));
         assert_eq!(report.access_units[1].expected_output_timing_16, Some(0x0020));
-        assert_eq!(report.access_units[1].restart_output_delta_mod_65536, vec![Some(0)]);\n        assert_eq!(report.access_units[1].restart_output_delta_from_expected, vec![Some(0)]);
+        assert_eq!(report.access_units[1].restart_output_delta_mod_65536, vec![Some(0)]);
+        assert_eq!(report.access_units[1].restart_output_delta_from_expected, vec![Some(0)]);
         assert!(!report.access_units[1].branch_point_candidate);
     }
 }
