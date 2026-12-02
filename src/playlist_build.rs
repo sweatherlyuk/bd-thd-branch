@@ -1216,7 +1216,7 @@ pub fn build_playlist_candidates(
         video_timing,
         video_timing_json: video_timing_json_path.display().to_string(),
         video_timing_csv: video_timing_csv_path.display().to_string(),
-        video_timing_pes_csv: video_timing_pes_csv_path.display().to_string(),
+        video_timing_pes_csv: if debug { video_timing_pes_csv_path.display().to_string() } else { String::new() },
         video_timing_access_units_csv: if debug { video_timing_access_units_csv_path.display().to_string() } else { String::new() },
         av_timing_json: av_timing_json_path.display().to_string(),
         truehd_output,
