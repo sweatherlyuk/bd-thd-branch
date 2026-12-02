@@ -29,6 +29,8 @@ pub struct DiscPlayItemReport {
     pub clpi_truehd_pids: Vec<u16>,
     pub matched_truehd_pids: Vec<u16>,
     pub playlist_primary_video_pids: Vec<u16>,
+    #[serde(default)]
+    pub playlist_primary_video_coding_types: Vec<u8>,
     pub atc_start_spn: Option<u32>,
     pub stc_start_spn: Option<u32>,
     pub stc_presentation_range_45khz: Option<(u32, u32)>,
@@ -199,6 +201,9 @@ pub fn scan_disc_folder(disc_root: &Path, supplied_playlist: &Path) -> Result<Di
             playlist_primary_video_pids: item.streams.iter()
                 .filter(|stream| stream.category == "primary_video")
                 .filter_map(|stream| stream.pid).collect(),
+            playlist_primary_video_coding_types: item.streams.iter()
+                .filter(|stream| stream.category == "primary_video")
+                .filter_map(|stream| stream.coding_type).collect(),
             atc_start_spn,
             stc_start_spn,
             stc_presentation_range_45khz,
