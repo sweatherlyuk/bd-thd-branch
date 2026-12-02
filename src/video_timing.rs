@@ -11,22 +11,29 @@ const PTS_WRAP_SUBTICKS: i128 = (1i128 << 33) * 1_568;
 const GRID_TOLERANCE_SUBTICKS: i64 = 1_568;
 
 #[derive(Debug, Clone)]
-struct TimedVideoUnit { pts_subticks: i64, duration_subticks: i64, pts_provenance: String }
+struct TimedVideoUnit {
+    pts_subticks: i64,
+    /// Natural presentation duration inferred from the next picture PTS.
+    /// The final picture in a clip has no duration unless a later picture exists.
+    duration_subticks: Option<i64>,
+    pts_provenance: String,
+}
 
 #[derive(Debug, Clone)]
 struct ClipVideoProbe {
     codec_name: Option<String>,
     picture_timing_complete: bool,
+    picture_timing_status: String,
     timestamped_picture_count: usize,
     pes_timestamps: Vec<VideoPesTimestamp>,
     access_units: Vec<VideoAccessUnitDiagnostic>,
     frame_rate: Option<String>,
-    frame_duration_subticks: Option<i64>,
+    median_picture_interval_subticks: Option<i64>,
     frame_timing_provenance: Option<String>,
-    whole_clip_packet_count: Option<u64>,
-    whole_clip_frame_count: Option<u64>,
-    ts_packet_count: Option<u64>,
-    pes_count: Option<u64>,
+    codec_timing_provenance: Option<String>,
+    whole_clip_access_unit_count: u64,
+    ts_packet_count: u64,
+    pes_count: u64,
     packets: Vec<TimedVideoUnit>,
     frames: Vec<TimedVideoUnit>,
 }
@@ -55,60 +62,68 @@ pub struct VideoPesTimestamp {
 pub struct VideoPlayItemDiagnostic {
     pub play_item_index: usize,
     pub clip_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub video_pid: Option<u16>,
     pub mpls_in_time_45khz: u64,
     pub mpls_out_time_45khz: u64,
     pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub codec_name: Option<String>,
+    /// Average picture rate measured from the first and last anchored picture PTS.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub frame_rate: Option<String>,
-    pub frame_duration_90khz_subticks: Option<i64>,
+    /// Median of adjacent picture PTS intervals; individual durations remain per-picture.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub median_picture_interval_90khz_subticks: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub frame_timing_provenance: Option<String>,
-    /// Legacy ambiguous field; None so TS, PES and picture-AU counts are never conflated.
-    pub whole_clip_video_packet_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codec_timing_provenance: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub whole_clip_ts_packet_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub whole_clip_video_pes_count: Option<u64>,
     /// Number of coded-picture access units found by the native codec scanner.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub whole_clip_video_access_unit_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub whole_clip_timestamped_picture_count: Option<u64>,
     pub picture_timing_complete: bool,
     pub picture_timing_status: String,
-    /// Legacy decoded-frame field; None because this tool does not decode video.
-    pub whole_clip_decoded_frame_count: Option<u64>,
     #[serde(skip_serializing)]
     pub video_pes_timestamps: Vec<VideoPesTimestamp>,
     #[serde(skip_serializing)]
     pub video_access_units: Vec<VideoAccessUnitDiagnostic>,
-    pub selected_video_packet_count: Option<usize>,
-    pub selected_video_pes_count: Option<usize>,
-    /// Number of coded pictures whose containing PES carries a timestamp anchor in [IN, OUT).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_timestamped_video_pes_count: Option<usize>,
+    /// Number of coded pictures with an exact PES PTS anchor in [IN, OUT).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub selected_timestamp_anchored_access_unit_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub selected_picture_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub first_picture_pts_clip_90khz_subticks: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_picture_pts_clip_90khz_subticks: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub first_picture_start_playlist_90khz_subticks: Option<i64>,
+    /// Natural end inferred from the next source-clip picture PTS, before MPLS OUT clipping.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_picture_natural_end_playlist_90khz_subticks: Option<i64>,
+    /// Effective selected interval end, clipped to the PlayItem OUT endpoint.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_picture_end_playlist_90khz_subticks: Option<i64>,
-    /// Decoded display-frame count; None because this diagnostic does not decode video.
-    pub selected_decoded_frame_count: Option<usize>,
-    /// Clip-local PTS values in 1/1568 of a 90 kHz tick.
-    #[serde(rename = "first_pes_pts_anchor_clip_90khz_subticks")]
-    pub first_frame_pts_90khz_subticks: Option<i64>,
-    #[serde(rename = "last_pes_pts_anchor_clip_90khz_subticks")]
-    pub last_frame_pts_90khz_subticks: Option<i64>,
-    pub first_frame_pts_provenance: Option<String>,
-    pub last_frame_pts_provenance: Option<String>,
-    pub last_frame_duration_90khz_subticks: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_picture_natural_duration_90khz_subticks: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_picture_duration_clipped_at_out: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_picture_pts_provenance: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_picture_pts_provenance: Option<String>,
     pub segment_start_playlist_90khz_subticks: i64,
-    /// MLP-equivalent segment duration: whole-clip video packet count multiplied by 1/r_frame_rate.
-    pub mlp_segment_duration_90khz_subticks: Option<i64>,
-    /// Cumulative segment start using MLP's packet-count-derived durations, not MPLS durations.
-    pub mlp_segment_start_playlist_90khz_subticks: Option<i64>,
-    pub mlp_segment_end_playlist_90khz_subticks: Option<i64>,
-    pub mlp_start_minus_mpls_start_90khz_subticks: Option<i64>,
-    #[serde(rename = "first_pes_pts_anchor_playlist_90khz_subticks")]
-    pub first_frame_playlist_90khz_subticks: Option<i64>,
-    #[serde(rename = "last_pes_pts_anchor_end_playlist_90khz_subticks")]
-    pub last_frame_end_playlist_90khz_subticks: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -117,20 +132,23 @@ pub struct VideoBoundaryDiagnostic {
     pub incoming_play_item: usize,
     pub outgoing_clip_id: String,
     pub incoming_clip_id: String,
-    /// Positive means a presentation gap; negative means the outgoing frame overlaps the incoming start.
+    /// Difference between the incoming first-picture start and the outgoing last picture's
+    /// natural end. Positive is a gap; negative is natural-interval overlap.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub gap_overlap_90khz_subticks: Option<i64>,
-    pub outgoing_last_frame_end_playlist_90khz_subticks: Option<i64>,
-    pub incoming_first_frame_playlist_90khz_subticks: Option<i64>,
-    pub incoming_first_frame_offset_from_segment_start_90khz_subticks: Option<i64>,
-    pub boundary_falls_on_video_frame_grid: Option<bool>,
-    pub boundary_grid_error_90khz_subticks: Option<i64>,
-    pub boundary_grid_index: Option<i64>,
-    /// Incoming start on the MLP packet-count-derived timeline.
-    pub mlp_incoming_segment_start_playlist_90khz_subticks: Option<i64>,
-    pub mlp_start_minus_mpls_boundary_90khz_subticks: Option<i64>,
-    pub mlp_boundary_falls_on_video_frame_grid: Option<bool>,
-    pub mlp_boundary_grid_error_90khz_subticks: Option<i64>,
-    pub frame_duration_90khz_subticks: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outgoing_last_picture_natural_end_playlist_90khz_subticks: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outgoing_last_picture_end_playlist_90khz_subticks: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outgoing_segment_end_playlist_90khz_subticks: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub incoming_first_picture_start_playlist_90khz_subticks: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub incoming_first_picture_offset_from_segment_start_90khz_subticks: Option<i64>,
+    /// Gap from the outgoing PlayItem OUT endpoint to the incoming first picture.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub playlist_boundary_gap_90khz_subticks: Option<i64>,
     pub status: String,
 }
 
@@ -149,6 +167,49 @@ fn unwrap_near(value: i64, expected: i64) -> i64 {
         else { -((-delta + modulus / 2) / modulus) };
     i64::try_from(i128::from(value) + wraps * modulus).unwrap_or(value)
 }
+
+fn assign_adjacent_pts_durations(frames: &mut [TimedVideoUnit]) -> bool {
+    frames.sort_by_key(|unit| unit.pts_subticks);
+    let strictly_increasing = frames.windows(2).all(|pair| pair[1].pts_subticks > pair[0].pts_subticks);
+    for index in 0..frames.len() {
+        frames[index].duration_subticks = frames.get(index + 1).and_then(|next| {
+            let delta = next.pts_subticks.checked_sub(frames[index].pts_subticks)?;
+            (delta > 0).then_some(delta)
+        });
+    }
+    strictly_increasing
+}
+
+fn median_picture_interval(frames: &[TimedVideoUnit]) -> Option<i64> {
+    let mut intervals = frames.windows(2).filter_map(|pair| {
+        let delta = pair[1].pts_subticks.checked_sub(pair[0].pts_subticks)?;
+        (delta > 0).then_some(delta)
+    }).collect::<Vec<_>>();
+    if intervals.is_empty() { return None; }
+    intervals.sort_unstable();
+    let middle = intervals.len() / 2;
+    if intervals.len() % 2 == 1 { Some(intervals[middle]) }
+    else {
+        i64::try_from((i128::from(intervals[middle - 1]) + i128::from(intervals[middle])) / 2).ok()
+    }
+}
+
+fn gcd_i128(mut a: i128, mut b: i128) -> i128 {
+    while b != 0 { let r = a % b; a = b; b = r; }
+    a.abs()
+}
+
+fn observed_average_frame_rate(frames: &[TimedVideoUnit]) -> Option<String> {
+    let first = frames.first()?.pts_subticks;
+    let last = frames.last()?.pts_subticks;
+    let intervals = i128::try_from(frames.len().checked_sub(1)?).ok()?;
+    let elapsed = i128::from(last.checked_sub(first)?);
+    if intervals <= 0 || elapsed <= 0 { return None; }
+    let numerator = 90_000i128 * 1_568 * intervals;
+    let divisor = gcd_i128(numerator, elapsed);
+    Some(format!("{}/{} (PTS-derived average)", numerator / divisor, elapsed / divisor))
+}
+
 fn probe_clip(path: &Path, pid: u16, coding_type: u8) -> Result<ClipVideoProbe> {
     use crate::native_video::{access_units, VideoCodec};
     let codec = match coding_type {
@@ -162,40 +223,90 @@ fn probe_clip(path: &Path, pid: u16, coding_type: u8) -> Result<ClipVideoProbe> 
         .with_context(|| format!("native TS/PES demux of video PID 0x{pid:04x}"))?;
     let ranges = access_units(&es, codec);
     let timing = crate::native_video::codec_timing(&es, codec);
+
     let packets = demux.pes_segments.iter().filter_map(|segment| {
         let pts = i64::try_from(i128::from(segment.unwrapped_pts_90khz?) * 1_568).ok()?;
-        Some(TimedVideoUnit { pts_subticks: pts, duration_subticks: 0, pts_provenance: "PES_PTS".to_owned() })
+        Some(TimedVideoUnit { pts_subticks: pts, duration_subticks: None, pts_provenance: "PES_PTS".to_owned() })
     }).collect::<Vec<_>>();
-    // A PES PTS belongs to the first AU beginning in that PES. If a PES contains
-    // multiple picture starts, later pictures are deliberately left untimestamped:
-    // no equal-spacing interpolation is attempted without picture-order syntax.
-    let mut frames = Vec::new();
-    for segment in &demux.pes_segments {
-        let starts = ranges.iter().enumerate().filter(|(_, unit)|
-            unit.start as u64 >= segment.elementary_start && (unit.start as u64) < segment.elementary_end)
-            .map(|(index, _)| index).collect::<Vec<_>>();
-        if let (Some(_first_au), Some(raw_pts)) = (starts.first(), segment.unwrapped_pts_90khz) {
-            if let Ok(pts_subticks) = i64::try_from(i128::from(raw_pts) * 1_568) {
-                frames.push(TimedVideoUnit { pts_subticks,
-                    duration_subticks: timing.frame_duration_90khz_subticks.unwrap_or(0),
-                    pts_provenance: "PES_PTS_for_first_AU_in_PES".to_owned() });
+
+    // Associate AUs with PES segments in one forward pass. The previous code
+    // rescanned every AU for every PES (and vice versa), making long clips quadratic.
+    let mut associations = vec![None::<(usize, bool)>; ranges.len()];
+    let mut first_au_by_pes = vec![None::<usize>; demux.pes_segments.len()];
+    let mut pes_index = 0usize;
+    for (au_index, range) in ranges.iter().enumerate() {
+        let start = range.start as u64;
+        while pes_index < demux.pes_segments.len()
+            && start >= demux.pes_segments[pes_index].elementary_end
+        {
+            pes_index += 1;
+        }
+        if let Some(segment) = demux.pes_segments.get(pes_index) {
+            if start >= segment.elementary_start && start < segment.elementary_end {
+                let is_first = first_au_by_pes[pes_index].is_none();
+                if is_first { first_au_by_pes[pes_index] = Some(au_index); }
+                associations[au_index] = Some((pes_index, is_first));
             }
         }
     }
-    frames.sort_by_key(|unit| unit.pts_subticks);
+
+    // A PES PTS anchors only the first coded-picture AU beginning in that PES.
+    // No timestamp is invented for a second picture in the same PES.
+    let mut frames = Vec::new();
+    for association in &associations {
+        if let Some((pes_index, true)) = association {
+            if let Some(raw_pts) = demux.pes_segments[*pes_index].unwrapped_pts_90khz {
+                if let Ok(pts_subticks) = i64::try_from(i128::from(raw_pts) * 1_568) {
+                    frames.push(TimedVideoUnit {
+                        pts_subticks,
+                        duration_subticks: None,
+                        pts_provenance: "PES_PTS_for_first_AU_in_PES".to_owned(),
+                    });
+                }
+            }
+        }
+    }
+    let pts_strictly_increasing = assign_adjacent_pts_durations(&mut frames);
+    let frame_structure_is_progressive = timing.picture_units_are_frames == Some(true);
     let picture_timing_complete = !ranges.is_empty()
         && frames.len() == ranges.len()
-        && timing.frame_duration_90khz_subticks.is_some()
-        && timing.fixed_cadence;
+        && frame_structure_is_progressive
+        && pts_strictly_increasing;
+
+    let picture_timing_status = if ranges.is_empty() {
+        "no_coded_picture_access_units"
+    } else if timing.picture_units_are_frames == Some(false) {
+        "interlaced_or_field_picture_timing_not_supported"
+    } else if timing.picture_units_are_frames.is_none() {
+        "picture_structure_not_confirmed"
+    } else if frames.len() != ranges.len() {
+        "missing_picture_level_pes_pts_anchor"
+    } else if !pts_strictly_increasing {
+        "duplicate_or_non_increasing_picture_pts"
+    } else {
+        "complete_pes_pts_anchor_per_progressive_picture"
+    }.to_owned();
+
+    let frame_rate = if picture_timing_complete { observed_average_frame_rate(&frames) } else { None };
+    let median_interval = if picture_timing_complete { median_picture_interval(&frames) } else { None };
     Ok(ClipVideoProbe {
-        codec_name: Some(match codec { VideoCodec::Avc => "h264", VideoCodec::Hevc => "hevc", VideoCodec::Mpeg2 => "mpeg2video" }.to_owned()),
-        picture_timing_complete, timestamped_picture_count: frames.len(),
-        frame_rate: timing.frame_rate.clone(), frame_duration_subticks: timing.frame_duration_90khz_subticks,
-        frame_timing_provenance: timing.provenance.clone(),
-        whole_clip_packet_count: None,
-        whole_clip_frame_count: Some(ranges.len() as u64),
-        ts_packet_count: Some((bytes.len() / demux.packet_size) as u64),
-        pes_count: Some(demux.pes_packets),
+        codec_name: Some(match codec {
+            VideoCodec::Avc => "h264",
+            VideoCodec::Hevc => "hevc",
+            VideoCodec::Mpeg2 => "mpeg2video",
+        }.to_owned()),
+        picture_timing_complete,
+        picture_timing_status,
+        timestamped_picture_count: frames.len(),
+        frame_rate,
+        median_picture_interval_subticks: median_interval,
+        frame_timing_provenance: if picture_timing_complete {
+            Some("PES_PTS_delta_between_adjacent_pictures".to_owned())
+        } else { None },
+        codec_timing_provenance: timing.provenance.clone(),
+        whole_clip_access_unit_count: ranges.len() as u64,
+        ts_packet_count: (bytes.len() / demux.packet_size) as u64,
+        pes_count: demux.pes_packets,
         pes_timestamps: demux.pes_segments.iter().enumerate().map(|(index, segment)| VideoPesTimestamp {
             pes_index: index,
             elementary_start: segment.elementary_start,
@@ -204,63 +315,75 @@ fn probe_clip(path: &Path, pid: u16, coding_type: u8) -> Result<ClipVideoProbe> 
             unwrapped_pts_90khz: segment.unwrapped_pts_90khz,
         }).collect(),
         access_units: ranges.iter().enumerate().map(|(au_index, range)| {
-            let containing = demux.pes_segments.iter().enumerate().find(|(_, segment)|
-                range.start as u64 >= segment.elementary_start && (range.start as u64) < segment.elementary_end);
-            let anchor = containing.map(|(pes_index, segment)| {
-                let first_au = ranges.iter().find(|candidate|
-                    candidate.start as u64 >= segment.elementary_start && (candidate.start as u64) < segment.elementary_end);
-                (pes_index, segment, segment.pts_90khz.is_some() && first_au.map(|unit| unit.start) == Some(range.start))
+            let association = associations[au_index];
+            let containing = association.map(|(pes_index, is_anchor)| {
+                (pes_index, &demux.pes_segments[pes_index], is_anchor)
             });
             VideoAccessUnitDiagnostic {
                 access_unit_index: au_index,
                 elementary_start: range.start as u64,
                 elementary_end: range.end as u64,
-                containing_pes_index: anchor.map(|v| v.0),
-                containing_pes_pts_90khz: anchor.and_then(|v| v.1.pts_90khz),
-                containing_pes_unwrapped_pts_90khz: anchor.and_then(|v| v.1.unwrapped_pts_90khz),
-                is_pes_timestamp_anchor: anchor.map(|v| v.2).unwrap_or(false),
+                containing_pes_index: containing.map(|v| v.0),
+                containing_pes_pts_90khz: containing.and_then(|v| v.1.pts_90khz),
+                containing_pes_unwrapped_pts_90khz: containing.and_then(|v| v.1.unwrapped_pts_90khz),
+                is_pes_timestamp_anchor: containing.map(|v| v.2).unwrap_or(false),
             }
         }).collect(),
-        packets, frames,
+        packets,
+        frames,
     })
 }
 fn empty_item(item: &crate::DiscPlayItemReport, pid: Option<u16>, status: &str,
     detail: Option<String>, start: i64) -> VideoPlayItemDiagnostic {
     VideoPlayItemDiagnostic {
-        play_item_index: item.index, clip_id: item.clip_id.clone(), video_pid: pid,
-        mpls_in_time_45khz: item.in_time_45khz, mpls_out_time_45khz: item.out_time_45khz,
-        status: status.to_owned(), detail, codec_name: None, frame_rate: None,
-        frame_duration_90khz_subticks: None, frame_timing_provenance: None, whole_clip_video_packet_count: None,
-        whole_clip_ts_packet_count: None, whole_clip_video_pes_count: None,
-        whole_clip_video_access_unit_count: None, whole_clip_timestamped_picture_count: None,
-        picture_timing_complete: false, picture_timing_status: "unavailable".to_owned(),
-        whole_clip_decoded_frame_count: None,
+        play_item_index: item.index,
+        clip_id: item.clip_id.clone(),
+        video_pid: pid,
+        mpls_in_time_45khz: item.in_time_45khz,
+        mpls_out_time_45khz: item.out_time_45khz,
+        status: status.to_owned(),
+        detail,
+        codec_name: None,
+        frame_rate: None,
+        median_picture_interval_90khz_subticks: None,
+        frame_timing_provenance: None,
+        codec_timing_provenance: None,
+        whole_clip_ts_packet_count: None,
+        whole_clip_video_pes_count: None,
+        whole_clip_video_access_unit_count: None,
+        whole_clip_timestamped_picture_count: None,
+        picture_timing_complete: false,
+        picture_timing_status: "unavailable".to_owned(),
         video_pes_timestamps: Vec::new(),
         video_access_units: Vec::new(),
-        selected_video_packet_count: None, selected_video_pes_count: None,
-        selected_timestamp_anchored_access_unit_count: None, selected_picture_count: None,
-        first_picture_pts_clip_90khz_subticks: None, last_picture_pts_clip_90khz_subticks: None,
-        first_picture_start_playlist_90khz_subticks: None, last_picture_end_playlist_90khz_subticks: None,
-        selected_decoded_frame_count: None, first_frame_pts_90khz_subticks: None,
-        last_frame_pts_90khz_subticks: None, first_frame_pts_provenance: None,
-        last_frame_pts_provenance: None, last_frame_duration_90khz_subticks: None,
-        segment_start_playlist_90khz_subticks: start, mlp_segment_duration_90khz_subticks: None,
-        mlp_segment_start_playlist_90khz_subticks: None, mlp_segment_end_playlist_90khz_subticks: None,
-        mlp_start_minus_mpls_start_90khz_subticks: None, first_frame_playlist_90khz_subticks: None,
-        last_frame_end_playlist_90khz_subticks: None,
+        selected_timestamped_video_pes_count: None,
+        selected_timestamp_anchored_access_unit_count: None,
+        selected_picture_count: None,
+        first_picture_pts_clip_90khz_subticks: None,
+        last_picture_pts_clip_90khz_subticks: None,
+        first_picture_start_playlist_90khz_subticks: None,
+        last_picture_natural_end_playlist_90khz_subticks: None,
+        last_picture_end_playlist_90khz_subticks: None,
+        last_picture_natural_duration_90khz_subticks: None,
+        last_picture_duration_clipped_at_out: None,
+        first_picture_pts_provenance: None,
+        last_picture_pts_provenance: None,
+        segment_start_playlist_90khz_subticks: start,
     }
 }
 fn select_range(units: &[TimedVideoUnit], input: i64, output: i64) -> Vec<TimedVideoUnit> {
     let mut selected = units.iter().filter_map(|unit| {
         let pts = unwrap_near(unit.pts_subticks, input);
         (pts >= input && pts < output).then_some(TimedVideoUnit {
-            pts_subticks: pts, duration_subticks: unit.duration_subticks,
+            pts_subticks: pts,
+            duration_subticks: unit.duration_subticks,
             pts_provenance: unit.pts_provenance.clone(),
         })
     }).collect::<Vec<_>>();
     selected.sort_by_key(|unit| unit.pts_subticks);
     selected
 }
+
 fn diagnostic_for_item(item: &crate::DiscPlayItemReport, pid: u16, probe: &ClipVideoProbe, start: i64)
     -> VideoPlayItemDiagnostic {
     let input = i64::try_from(i128::from(item.in_time_45khz) * 2 * 1_568).unwrap_or(i64::MAX);
@@ -269,104 +392,97 @@ fn diagnostic_for_item(item: &crate::DiscPlayItemReport, pid: u16, probe: &ClipV
     let frames = select_range(&probe.frames, input, output);
     let first = frames.first();
     let last = frames.last();
-    let first_playlist = first.map(|f| start.saturating_add(f.pts_subticks.saturating_sub(input)));
-    let last_end_playlist = last.filter(|f| f.duration_subticks > 0).map(|f|
-        start.saturating_add(f.pts_subticks.saturating_sub(input)).saturating_add(f.duration_subticks));
+    let first_playlist = first.map(|frame|
+        start.saturating_add(frame.pts_subticks.saturating_sub(input)));
+    let natural_end_clip = last.and_then(|frame| frame.duration_subticks
+        .and_then(|duration| frame.pts_subticks.checked_add(duration)));
+    let natural_end_playlist = natural_end_clip.map(|end|
+        start.saturating_add(end.saturating_sub(input)));
+    let effective_end_clip = natural_end_clip.map(|end| end.min(output));
+    let effective_end_playlist = effective_end_clip.map(|end|
+        start.saturating_add(end.saturating_sub(input)));
+    let duration_clipped = natural_end_clip.map(|end| end > output);
     VideoPlayItemDiagnostic {
-        play_item_index: item.index, clip_id: item.clip_id.clone(), video_pid: Some(pid),
-        mpls_in_time_45khz: item.in_time_45khz, mpls_out_time_45khz: item.out_time_45khz,
-        status: if probe.picture_timing_complete { "picture_pts_and_fixed_duration_available" }
-            else if frames.is_empty() { "no_pes_timestamp_anchors_in_playitem_range" }
-            else { "partial_picture_timing_not_sufficient_for_boundary_verdict" }.to_owned(),
-        detail: None, codec_name: probe.codec_name.clone(), frame_rate: probe.frame_rate.clone(),
-        frame_duration_90khz_subticks: probe.frame_duration_subticks,
+        play_item_index: item.index,
+        clip_id: item.clip_id.clone(),
+        video_pid: Some(pid),
+        mpls_in_time_45khz: item.in_time_45khz,
+        mpls_out_time_45khz: item.out_time_45khz,
+        status: if probe.picture_timing_complete && first.is_some() {
+            "complete_picture_pts_and_adjacent_durations"
+        } else if frames.is_empty() {
+            "no_picture_pts_in_playitem_range"
+        } else {
+            "partial_picture_timing_not_sufficient_for_boundary_verdict"
+        }.to_owned(),
+        detail: None,
+        codec_name: probe.codec_name.clone(),
+        frame_rate: probe.frame_rate.clone(),
+        median_picture_interval_90khz_subticks: probe.median_picture_interval_subticks,
         frame_timing_provenance: probe.frame_timing_provenance.clone(),
-        whole_clip_video_packet_count: probe.whole_clip_packet_count,
-        whole_clip_ts_packet_count: probe.ts_packet_count,
-        whole_clip_video_pes_count: probe.pes_count,
-        whole_clip_video_access_unit_count: probe.whole_clip_frame_count,
+        codec_timing_provenance: probe.codec_timing_provenance.clone(),
+        whole_clip_ts_packet_count: Some(probe.ts_packet_count),
+        whole_clip_video_pes_count: Some(probe.pes_count),
+        whole_clip_video_access_unit_count: Some(probe.whole_clip_access_unit_count),
         whole_clip_timestamped_picture_count: Some(probe.timestamped_picture_count as u64),
         picture_timing_complete: probe.picture_timing_complete,
-        picture_timing_status: if probe.picture_timing_complete { "complete_pes_pts_per_picture_with_fixed_codec_cadence".to_owned() }
-            else if probe.frame_duration_subticks.is_none() { "incomplete_codec_cadence_unavailable".to_owned() }
-            else { "partial_pes_pts_anchors_multiple_pictures_per_pes_or_missing_pts".to_owned() },
-        whole_clip_decoded_frame_count: None,
+        picture_timing_status: probe.picture_timing_status.clone(),
         video_pes_timestamps: probe.pes_timestamps.clone(),
         video_access_units: probe.access_units.clone(),
-        selected_video_packet_count: None,
-        selected_video_pes_count: Some(packets.len()),
+        selected_timestamped_video_pes_count: Some(packets.len()),
         selected_timestamp_anchored_access_unit_count: Some(frames.len()),
         selected_picture_count: if probe.picture_timing_complete { Some(frames.len()) } else { None },
-        first_picture_pts_clip_90khz_subticks: if probe.picture_timing_complete { first.map(|f| f.pts_subticks) } else { None },
-        last_picture_pts_clip_90khz_subticks: if probe.picture_timing_complete { last.map(|f| f.pts_subticks) } else { None },
-        first_picture_start_playlist_90khz_subticks: if probe.picture_timing_complete { first_playlist } else { None },
-        last_picture_end_playlist_90khz_subticks: if probe.picture_timing_complete { last_end_playlist } else { None },
-        selected_decoded_frame_count: None,
-        first_frame_pts_90khz_subticks: first.map(|f| f.pts_subticks),
-        last_frame_pts_90khz_subticks: last.map(|f| f.pts_subticks),
-        first_frame_pts_provenance: first.map(|f| f.pts_provenance.clone()),
-        last_frame_pts_provenance: last.map(|f| f.pts_provenance.clone()),
-        last_frame_duration_90khz_subticks: last.map(|f| f.duration_subticks),
+        first_picture_pts_clip_90khz_subticks: first.map(|frame| frame.pts_subticks),
+        last_picture_pts_clip_90khz_subticks: last.map(|frame| frame.pts_subticks),
+        first_picture_start_playlist_90khz_subticks: first_playlist,
+        last_picture_natural_end_playlist_90khz_subticks: natural_end_playlist,
+        last_picture_end_playlist_90khz_subticks: effective_end_playlist,
+        last_picture_natural_duration_90khz_subticks: last.and_then(|frame| frame.duration_subticks),
+        last_picture_duration_clipped_at_out: duration_clipped,
+        first_picture_pts_provenance: first.map(|frame| frame.pts_provenance.clone()),
+        last_picture_pts_provenance: last.map(|frame| frame.pts_provenance.clone()),
         segment_start_playlist_90khz_subticks: start,
-        mlp_segment_duration_90khz_subticks: None, mlp_segment_start_playlist_90khz_subticks: None,
-        mlp_segment_end_playlist_90khz_subticks: None, mlp_start_minus_mpls_start_90khz_subticks: None,
-        first_frame_playlist_90khz_subticks: if probe.picture_timing_complete { first_playlist } else { None },
-        last_frame_end_playlist_90khz_subticks: if probe.picture_timing_complete { last_end_playlist } else { None },
     }
-}
-fn nearest_grid_error(offset: i64, duration: i64) -> Option<(i64, i64)> {
-    if duration <= 0 { return None; }
-    let remainder = offset.rem_euclid(duration);
-    let error = if remainder > duration / 2 { remainder - duration } else { remainder };
-    let index = (i128::from(offset) - i128::from(error)) / i128::from(duration);
-    Some((error, i64::try_from(index).ok()?))
-}
-fn mlp_segment_duration(packet_count: Option<u64>, frame_duration: Option<i64>) -> Option<i64> {
-    let (count, duration) = (packet_count?, frame_duration?);
-    i64::try_from(i128::from(count).checked_mul(i128::from(duration))?).ok()
 }
 
 fn build_boundaries(items: &[VideoPlayItemDiagnostic]) -> Vec<VideoBoundaryDiagnostic> {
-    let origin = items.iter().find_map(|item| item.first_frame_playlist_90khz_subticks);
-    let grid_duration = items.iter().find_map(|item| item.frame_duration_90khz_subticks);
     items.windows(2).map(|pair| {
-        let out = &pair[0]; let input = &pair[1];
-        let delta = match (out.last_frame_end_playlist_90khz_subticks, input.first_frame_playlist_90khz_subticks) {
-            (Some(end), Some(start)) => Some(start.saturating_sub(end)), _ => None,
+        let outgoing = &pair[0];
+        let incoming = &pair[1];
+        let natural_delta = outgoing.last_picture_natural_end_playlist_90khz_subticks
+            .zip(incoming.first_picture_start_playlist_90khz_subticks)
+            .map(|(end, start)| start.saturating_sub(end));
+        let outgoing_duration = i128::from(outgoing.mpls_out_time_45khz
+            .saturating_sub(outgoing.mpls_in_time_45khz)) * 2 * 1_568;
+        let outgoing_segment_end = i64::try_from(outgoing_duration).ok()
+            .map(|duration| outgoing.segment_start_playlist_90khz_subticks.saturating_add(duration));
+        let playlist_gap = outgoing_segment_end.zip(incoming.first_picture_start_playlist_90khz_subticks)
+            .map(|(end, start)| start.saturating_sub(end));
+        let incoming_offset = incoming.first_picture_start_playlist_90khz_subticks
+            .map(|first| first.saturating_sub(incoming.segment_start_playlist_90khz_subticks));
+        let status = if natural_delta.is_some() && playlist_gap.is_some() {
+            "measured_natural_picture_interval_and_playlist_boundary"
+        } else if playlist_gap.is_some() {
+            "measured_playlist_boundary_picture_timing_incomplete"
+        } else {
+            "incomplete_video_timing"
         };
-        let incoming_offset = input.first_frame_playlist_90khz_subticks
-            .map(|first| first.saturating_sub(input.segment_start_playlist_90khz_subticks));
-        let same_rate = out.frame_duration_90khz_subticks.is_some()
-            && out.frame_duration_90khz_subticks == input.frame_duration_90khz_subticks
-            && input.frame_duration_90khz_subticks == grid_duration;
-        let grid = if same_rate {
-            origin.zip(grid_duration).and_then(|(first, duration)|
-                nearest_grid_error(input.segment_start_playlist_90khz_subticks.saturating_sub(first), duration))
-        } else { None };
-        let aligned = grid.map(|(error, _)| error.abs() <= GRID_TOLERANCE_SUBTICKS);
         VideoBoundaryDiagnostic {
-            outgoing_play_item: out.play_item_index, incoming_play_item: input.play_item_index,
-            outgoing_clip_id: out.clip_id.clone(), incoming_clip_id: input.clip_id.clone(),
-            gap_overlap_90khz_subticks: delta,
-            outgoing_last_frame_end_playlist_90khz_subticks: out.last_frame_end_playlist_90khz_subticks,
-            incoming_first_frame_playlist_90khz_subticks: input.first_frame_playlist_90khz_subticks,
-            incoming_first_frame_offset_from_segment_start_90khz_subticks: incoming_offset,
-            boundary_falls_on_video_frame_grid: aligned,
-            boundary_grid_error_90khz_subticks: grid.map(|v| v.0),
-            boundary_grid_index: grid.map(|v| v.1),
-            mlp_incoming_segment_start_playlist_90khz_subticks: input.mlp_segment_start_playlist_90khz_subticks,
-            mlp_start_minus_mpls_boundary_90khz_subticks: input.mlp_start_minus_mpls_start_90khz_subticks,
-            mlp_boundary_falls_on_video_frame_grid: input.mlp_segment_start_playlist_90khz_subticks
-                .zip(grid_duration).filter(|_| same_rate)
-                .and_then(|(start, duration)| nearest_grid_error(start, duration))
-                .map(|(error, _)| error.abs() <= GRID_TOLERANCE_SUBTICKS),
-            mlp_boundary_grid_error_90khz_subticks: input.mlp_segment_start_playlist_90khz_subticks
-                .zip(grid_duration).filter(|_| same_rate)
-                .and_then(|(start, duration)| nearest_grid_error(start, duration)).map(|v| v.0),
-            frame_duration_90khz_subticks: if same_rate { grid_duration } else { None },
-            status: if delta.is_some() && aligned.is_some() { "measured_continuity_and_frame_grid" }
-                else if delta.is_some() { "measured_continuity_frame_grid_not_comparable" }
-                else { "incomplete_video_timing" }.to_owned(),
+            outgoing_play_item: outgoing.play_item_index,
+            incoming_play_item: incoming.play_item_index,
+            outgoing_clip_id: outgoing.clip_id.clone(),
+            incoming_clip_id: incoming.clip_id.clone(),
+            gap_overlap_90khz_subticks: natural_delta,
+            outgoing_last_picture_natural_end_playlist_90khz_subticks:
+                outgoing.last_picture_natural_end_playlist_90khz_subticks,
+            outgoing_last_picture_end_playlist_90khz_subticks:
+                outgoing.last_picture_end_playlist_90khz_subticks,
+            outgoing_segment_end_playlist_90khz_subticks: outgoing_segment_end,
+            incoming_first_picture_start_playlist_90khz_subticks:
+                incoming.first_picture_start_playlist_90khz_subticks,
+            incoming_first_picture_offset_from_segment_start_90khz_subticks: incoming_offset,
+            playlist_boundary_gap_90khz_subticks: playlist_gap,
+            status: status.to_owned(),
         }
     }).collect()
 }
@@ -376,7 +492,6 @@ pub fn collect(items: &[crate::DiscPlayItemReport]) -> VideoTimingReport {
     let mut cache: HashMap<(String, u16, u8), std::result::Result<ClipVideoProbe, String>> = HashMap::new();
     let mut diagnostics = Vec::with_capacity(items.len());
     let mut playlist_start = 0i64;
-    let mut mlp_start: Option<i64> = Some(0);
     for item in items {
         let pids = &item.playlist_primary_video_pids;
         let coding_types = &item.playlist_primary_video_coding_types;
@@ -400,27 +515,16 @@ pub fn collect(items: &[crate::DiscPlayItemReport]) -> VideoTimingReport {
                     Some(error), playlist_start),
             }
         };
-        let mut diagnostic = diagnostic;
-        let mlp_duration = mlp_segment_duration(
-            diagnostic.whole_clip_video_packet_count, diagnostic.frame_duration_90khz_subticks,
-        );
-        diagnostic.mlp_segment_duration_90khz_subticks = mlp_duration;
-        diagnostic.mlp_segment_start_playlist_90khz_subticks = mlp_start;
-        diagnostic.mlp_segment_end_playlist_90khz_subticks = mlp_start.zip(mlp_duration)
-            .map(|(start, duration)| start.saturating_add(duration));
-        diagnostic.mlp_start_minus_mpls_start_90khz_subticks = mlp_start
-            .map(|start| start.saturating_sub(playlist_start));
-        mlp_start = mlp_start.zip(mlp_duration)
-            .map(|(start, duration)| start.saturating_add(duration));
         diagnostics.push(diagnostic);
         let duration = i128::from(item.out_time_45khz.saturating_sub(item.in_time_45khz)) * 2 * 1_568;
         playlist_start = playlist_start.saturating_add(i64::try_from(duration).unwrap_or(i64::MAX));
     }
     let boundaries = build_boundaries(&diagnostics);
     VideoTimingReport {
-        note: "Native Rust TS/PES demux, codec access-unit scan and sequence-level timing parsing. MPEG-2 sequence headers and AVC/HEVC SPS VUI timing are used only when they establish a fixed picture cadence. Absolute picture PTS is taken from the PES timestamp for the first AU beginning in that PES. A PlayItem receives a boundary verdict only when every coded picture in the clip has its own PES PTS anchor and a fixed codec picture duration is available; multiple pictures in one PES or missing timestamps leave the boundary indeterminate. No PTS values are interpolated across unanchored pictures. Detailed PES/AU byte ranges are exported only with --debug. PTS values are in 1/1568 of a 90 kHz tick; MPLS IN/OUT values are in 45 kHz ticks. Diagnostic only; remux and audio selection are unchanged.".to_owned(),
-        probe: "native Rust TS/PES demux + AVC/HEVC/MPEG-2 access-unit and sequence-timing parser".to_owned(),
-        play_items: diagnostics, boundaries,
+        note: "Native Rust TS/PES demux and codec access-unit scan. A picture PTS is accepted only from the PES timestamp anchoring the first picture AU in that PES. When every progressive picture has its own anchor, each picture's natural duration is derived from the next picture PTS in presentation order; no fixed codec cadence or equal-spacing interpolation is required. The final source-clip picture has no inferred duration without a following picture. At each PlayItem, the natural outgoing picture end is reported separately from its effective end clipped to the MPLS OUT endpoint; the incoming picture's playlist start is mapped from its clip-local PTS relative to IN. Boundary diagnostics therefore distinguish natural picture-interval gap/overlap from any gap after the playlist OUT endpoint. Interlaced/field picture structures, missing anchors, duplicate PTS and non-increasing presentation timestamps remain indeterminate. Detailed PES/AU byte ranges are exported only with --debug. PTS values are in 1/1568 of a 90 kHz tick; MPLS IN/OUT values are in 45 kHz ticks. Diagnostic only; remux and audio selection are unchanged.".to_owned(),
+        probe: "native Rust TS/PES demux + AVC/HEVC/MPEG-2 access-unit and picture-structure parser; adjacent-picture PTS duration inference".to_owned(),
+        play_items: diagnostics,
+        boundaries,
     }
 }
 
@@ -428,23 +532,26 @@ pub fn write_boundaries_csv(report: &VideoTimingReport, path: &Path) -> Result<(
     use std::io::Write;
     let file = std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
     let mut writer = std::io::BufWriter::new(file);
-    writeln!(writer, "outgoing_play_item,incoming_play_item,outgoing_clip_id,incoming_clip_id,gap_overlap_90khz_subticks,outgoing_last_frame_end_playlist_90khz_subticks,incoming_first_frame_playlist_90khz_subticks,incoming_first_frame_offset_from_segment_start_90khz_subticks,boundary_falls_on_video_frame_grid,boundary_grid_error_90khz_subticks,boundary_grid_index,mlp_incoming_segment_start_playlist_90khz_subticks,mlp_start_minus_mpls_boundary_90khz_subticks,mlp_boundary_falls_on_video_frame_grid,mlp_boundary_grid_error_90khz_subticks,frame_duration_90khz_subticks,status")?;
-    for b in &report.boundaries {
-        writeln!(writer, "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
-            b.outgoing_play_item, b.incoming_play_item, b.outgoing_clip_id, b.incoming_clip_id,
-            opt(b.gap_overlap_90khz_subticks), opt(b.outgoing_last_frame_end_playlist_90khz_subticks),
-            opt(b.incoming_first_frame_playlist_90khz_subticks), opt(b.incoming_first_frame_offset_from_segment_start_90khz_subticks),
-            opt(b.boundary_falls_on_video_frame_grid), opt(b.boundary_grid_error_90khz_subticks),
-            opt(b.boundary_grid_index), opt(b.mlp_incoming_segment_start_playlist_90khz_subticks),
-            opt(b.mlp_start_minus_mpls_boundary_90khz_subticks), opt(b.mlp_boundary_falls_on_video_frame_grid),
-            opt(b.mlp_boundary_grid_error_90khz_subticks), opt(b.frame_duration_90khz_subticks), b.status)?;
+    writeln!(writer, "outgoing_play_item,incoming_play_item,outgoing_clip_id,incoming_clip_id,gap_overlap_90khz_subticks,outgoing_last_picture_natural_end_playlist_90khz_subticks,outgoing_last_picture_end_playlist_90khz_subticks,outgoing_segment_end_playlist_90khz_subticks,incoming_first_picture_start_playlist_90khz_subticks,incoming_first_picture_offset_from_segment_start_90khz_subticks,playlist_boundary_gap_90khz_subticks,status")?;
+    for boundary in &report.boundaries {
+        writeln!(writer, "{},{},{},{},{},{},{},{},{},{},{},{}",
+            boundary.outgoing_play_item, boundary.incoming_play_item,
+            boundary.outgoing_clip_id, boundary.incoming_clip_id,
+            opt(boundary.gap_overlap_90khz_subticks),
+            opt(boundary.outgoing_last_picture_natural_end_playlist_90khz_subticks),
+            opt(boundary.outgoing_last_picture_end_playlist_90khz_subticks),
+            opt(boundary.outgoing_segment_end_playlist_90khz_subticks),
+            opt(boundary.incoming_first_picture_start_playlist_90khz_subticks),
+            opt(boundary.incoming_first_picture_offset_from_segment_start_90khz_subticks),
+            opt(boundary.playlist_boundary_gap_90khz_subticks),
+            boundary.status)?;
     }
     writer.flush().with_context(|| format!("flushing {}", path.display()))?;
     Ok(())
 }
 
 /// Write every source video PES timestamp and its elementary-stream byte range.
-pub fn write_pes_csv(report: &VideoTimingReport, path: &Path) -> Result<()> {
+pub fn write_pes_csv(pub fn write_pes_csv(report: &VideoTimingReport, path: &Path) -> Result<()> {
     use std::io::Write;
     let file = std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
     let mut writer = std::io::BufWriter::new(file);
@@ -493,17 +600,52 @@ fn opt<T: std::fmt::Display>(value: Option<T>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn mlp_segment_duration_uses_full_clip_packet_count() {
-        // 23.976 fps: 10,000 video packets correspond to 417.083333... seconds.
-        let duration = mlp_segment_duration(Some(10_000), Some(5_885_880)).unwrap();
-        assert_eq!(duration, 58_858_800_000);
-        assert!((duration as f64 / (90_000.0 * 1_568.0) - 417.0833333333).abs() < 0.000001);
+
+    fn unit(pts: i64) -> TimedVideoUnit {
+        TimedVideoUnit {
+            pts_subticks: pts,
+            duration_subticks: None,
+            pts_provenance: "test".to_owned(),
+        }
     }
+
     #[test]
-    fn finds_signed_nearest_grid_error() {
-        let period = 5_885_880i64;
-        assert_eq!(nearest_grid_error(period * 10 + 100, period), Some((100, 10)));
-        assert_eq!(nearest_grid_error(period * 10 - 100, period), Some((-100, 10)));
+    fn adjacent_picture_pts_define_individual_durations() {
+        let mut frames = vec![unit(30_000), unit(22_000), unit(25_753)];
+        assert!(assign_adjacent_pts_durations(&mut frames));
+        assert_eq!(frames.iter().map(|frame| frame.pts_subticks).collect::<Vec<_>>(),
+            vec![22_000, 25_753, 30_000]);
+        assert_eq!(frames.iter().map(|frame| frame.duration_subticks).collect::<Vec<_>>(),
+            vec![Some(3_753), Some(4_247), None]);
+    }
+
+    #[test]
+    fn duplicate_picture_pts_do_not_produce_a_complete_timeline() {
+        let mut frames = vec![unit(10_000), unit(10_000), unit(13_754)];
+        assert!(!assign_adjacent_pts_durations(&mut frames));
+        assert_eq!(frames[0].duration_subticks, None);
+        assert_eq!(frames[1].duration_subticks, Some(3_754));
+        assert_eq!(frames[2].duration_subticks, None);
+    }
+
+    #[test]
+    fn median_interval_uses_observed_pts_deltas() {
+        let mut frames = vec![unit(0), unit(3_753 * 1_568), unit((3_753 + 3_754) * 1_568)];
+        assert!(assign_adjacent_pts_durations(&mut frames));
+        assert_eq!(median_picture_interval(&frames), Some(3_753 * 1_568));
+    }
+
+    #[test]
+    fn selected_range_is_half_open_and_preserves_source_duration() {
+        let frames = vec![TimedVideoUnit {
+            pts_subticks: 100,
+            duration_subticks: Some(50),
+            pts_provenance: "test".to_owned(),
+        }];
+        let selected = select_range(&frames, 100, 150);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].duration_subticks, Some(50));
+        assert!(select_range(&frames, 100, 100).is_empty());
+        assert!(select_range(&frames, 101, 150).is_empty());
     }
 }
