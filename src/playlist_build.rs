@@ -10,7 +10,7 @@ use std::{fs, io::{BufReader, BufWriter, Read, Write}, path::Path};
 
 use crate::{
     ac3_timeline_from_frames, assemble_interleaved_track_to_writer, assemble_selected_track_to_writer, demux_pid, find_ac3_candidates,
-    plan_playlist_frames, repair_truehd_file, scan_disc_folder, split_mixed_clip_for_playitem, TrueHdStreamValidator,
+    repair_truehd_file, scan_disc_folder, split_mixed_clip_for_playitem, TrueHdStreamValidator,
     trim_playitem_timeline, truehd_timeline_from_frames, AssembledTrackReport,
     DiscScanReport, PlaylistFrameSelectionPlan, PlayItemFrameSelection,
     ConnectionPlanEntry, PTS_SUBTICKS_PER_TICK,
@@ -291,6 +291,270 @@ pub struct BuiltPlayItemReport {
     pub ac3_timeline_frames: usize,
 }
 
+
+/// Decoded AC-3 PCM for a boundary frame. Each frame is decoded with a fresh
+/// decoder so the comparison measures the frame's own coded audio, not overlap
+/// history inherited from the preceding syncframe in that clip.
+#[derive(Debug, Clone)]
+struct Ac3PcmFrameEdge {
+    source_offset: u64,
+    sample_rate_hz: u32,
+    channel_count: usize,
+    pcm_channels: Vec<Vec<f32>>,
+    decode_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Ac3PcmFrameDiagnostic {
+    pub frame_index: usize,
+    pub source_offset: u64,
+    pub byte_len: usize,
+    pub pts_90khz_subticks: i64,
+    pub duration_90khz_subticks: i64,
+    pub sample_rate_hz: Option<u32>,
+    pub channel_count: Option<usize>,
+    pub decoded_samples_per_channel: Option<usize>,
+    pub selected_for_output: bool,
+    pub decode_error: Option<String>,
+    /// Planar WAV/SMPTE channel order, as returned by filmcraft-ac3.
+    pub pcm_channels: Option<Vec<Vec<f32>>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Ac3PcmBoundaryDiagnostic {
+    pub outgoing_play_item: usize,
+    pub incoming_play_item: usize,
+    pub outgoing_clip_id: String,
+    pub incoming_clip_id: String,
+    pub connection_condition: u8,
+    pub outgoing_frame_index: usize,
+    pub incoming_frame_index: usize,
+    pub sample_rate_hz: Option<u32>,
+    pub channel_count: Option<usize>,
+    pub decoded_samples_per_channel: Option<usize>,
+    pub relative_rms_error: Option<f64>,
+    pub pearson_correlation: Option<f64>,
+    pub duplicate_match: bool,
+    pub decision: String,
+    pub outgoing_last_two_frames: Vec<Ac3PcmFrameDiagnostic>,
+    pub incoming_first_two_frames: Vec<Ac3PcmFrameDiagnostic>,
+    pub status: String,
+}
+
+fn ac3_pcm_edges_for_timeline(
+    elementary_stream: &[u8],
+    candidates: &[crate::audio_split::Ac3Candidate],
+    timeline: &crate::PlayItemAudioTimeline,
+) -> Vec<Ac3PcmFrameEdge> {
+    let indices = pcm_edge_frame_indices(timeline.frames.len());
+    indices.into_iter().filter_map(|frame_index| {
+        let frame = timeline.frames.get(frame_index)?;
+        let candidate = candidates.iter().find(|candidate| candidate.offset as u64 == frame.source_offset)?;
+        let start = candidate.offset;
+        let end = start.checked_add(candidate.header.frame_size_bytes)?;
+        let bytes = elementary_stream.get(start..end)?;
+        let decoded = filmcraft_ac3::Decoder::new().decode(bytes);
+        Some(match decoded {
+            Ok(decoded) => Ac3PcmFrameEdge {
+                source_offset: frame.source_offset,
+                sample_rate_hz: candidate.header.sample_rate_hz,
+                channel_count: decoded.channels.len(),
+                pcm_channels: decoded.channels,
+                decode_error: None,
+            },
+            Err(error) => Ac3PcmFrameEdge {
+                source_offset: frame.source_offset,
+                sample_rate_hz: candidate.header.sample_rate_hz,
+                channel_count: 0,
+                pcm_channels: Vec::new(),
+                decode_error: Some(error.to_string()),
+            },
+        })
+    }).collect()
+}
+
+fn ac3_pcm_edge_for_frame<'a>(
+    timelines: &[crate::PlayItemAudioTimeline],
+    edges: &'a [Vec<Ac3PcmFrameEdge>],
+    item_index: usize,
+    frame_index: usize,
+) -> Option<&'a Ac3PcmFrameEdge> {
+    let offset = timelines.get(item_index)?.frames.get(frame_index)?.source_offset;
+    edges.get(item_index)?.iter().find(|edge| edge.source_offset == offset)
+}
+
+fn ac3_pcm_comparison(
+    a: &Ac3PcmFrameEdge,
+    b: &Ac3PcmFrameEdge,
+) -> Option<(f64, f64)> {
+    if a.decode_error.is_some() || b.decode_error.is_some()
+        || a.sample_rate_hz != b.sample_rate_hz
+        || a.channel_count == 0 || a.channel_count != b.channel_count
+        || a.pcm_channels.len() != b.pcm_channels.len()
+        || a.pcm_channels.is_empty()
+    {
+        return None;
+    }
+    let samples = a.pcm_channels.first()?.len();
+    if samples == 0 || b.pcm_channels.iter().any(|channel| channel.len() != samples)
+        || a.pcm_channels.iter().any(|channel| channel.len() != samples)
+    {
+        return None;
+    }
+    let mut x = Vec::with_capacity(samples * a.channel_count);
+    let mut y = Vec::with_capacity(samples * b.channel_count);
+    for (left, right) in a.pcm_channels.iter().zip(&b.pcm_channels) {
+        x.extend(left.iter().map(|sample| *sample as f64));
+        y.extend(right.iter().map(|sample| *sample as f64));
+    }
+    let n = x.len() as f64;
+    let mean_x = x.iter().sum::<f64>() / n;
+    let mean_y = y.iter().sum::<f64>() / n;
+    let mut diff_sq = 0.0;
+    let mut energy_x = 0.0;
+    let mut covariance = 0.0;
+    let mut variance_x = 0.0;
+    let mut variance_y = 0.0;
+    for (&vx, &vy) in x.iter().zip(&y) {
+        let dx = vx - vy;
+        let cx = vx - mean_x;
+        let cy = vy - mean_y;
+        diff_sq += dx * dx;
+        energy_x += vx * vx;
+        covariance += cx * cy;
+        variance_x += cx * cx;
+        variance_y += cy * cy;
+    }
+    if energy_x == 0.0 || variance_x == 0.0 || variance_y == 0.0 {
+        return None;
+    }
+    Some((
+        (diff_sq / n).sqrt() / (energy_x / n).sqrt(),
+        covariance / (variance_x * variance_y).sqrt(),
+    ))
+}
+
+fn ac3_pcm_duplicate_match(a: &Ac3PcmFrameEdge, b: &Ac3PcmFrameEdge) -> bool {
+    ac3_pcm_comparison(a, b)
+        .map(|(relative_rms, correlation)| relative_rms < 0.001 && correlation > 0.999)
+        .unwrap_or(false)
+}
+
+/// AC-3 uses the same decoded-PCM duplicate test as TrueHD, but has no major-sync
+/// restriction: on a confirmed duplicate, drop the outgoing copy and retain the
+/// incoming frame. Only CC=5 boundaries are tested; CC=6 remains untouched.
+fn apply_ac3_pcm_duplicate_selection(
+    timelines: &[crate::PlayItemAudioTimeline],
+    edges: &[Vec<Ac3PcmFrameEdge>],
+    plan: &mut PlaylistFrameSelectionPlan,
+) -> Result<usize> {
+    ensure!(timelines.len() == plan.play_items.len(), "AC-3 timeline/plan counts differ");
+    ensure!(edges.len() == timelines.len(), "AC-3 PCM/timeline counts differ");
+    let mut removed = 0usize;
+    for (selection, timeline) in plan.play_items.iter_mut().zip(timelines) {
+        ensure!(!timeline.frames.is_empty(), "PlayItem {} has no AC-3 frames", selection.play_item_index.unwrap_or(0));
+        selection.selected_frame_indices = (0..timeline.frames.len()).collect();
+        selection.dropped_frame_indices.clear();
+    }
+    for connection in &mut plan.connections {
+        connection.selection = None;
+        if connection.connection_condition != 5 { continue; }
+        let out_index = connection.outgoing_play_item.saturating_sub(1);
+        let in_index = connection.incoming_play_item.saturating_sub(1);
+        let Some(out_frame_index) = timelines.get(out_index).and_then(|item| item.frames.len().checked_sub(1)) else { continue };
+        if timelines.get(in_index).is_none_or(|item| item.frames.is_empty()) { continue; }
+        let Some(out_edge) = ac3_pcm_edge_for_frame(timelines, edges, out_index, out_frame_index) else { continue };
+        let Some(in_edge) = ac3_pcm_edge_for_frame(timelines, edges, in_index, 0) else { continue };
+        if ac3_pcm_duplicate_match(out_edge, in_edge) {
+            let selection = &mut plan.play_items[out_index];
+            selection.selected_frame_indices.retain(|index| *index != out_frame_index);
+            selection.dropped_frame_indices.push(out_frame_index);
+            removed += 1;
+        }
+    }
+    plan.total_excess_before_90khz_subticks = 0;
+    plan.total_excess_after_90khz_subticks = 0;
+    Ok(removed)
+}
+
+fn ac3_pcm_frame_diagnostics(
+    timeline: &crate::PlayItemAudioTimeline,
+    selection: Option<&crate::PlayItemFrameSelection>,
+    edges: &[Ac3PcmFrameEdge],
+    indices: impl IntoIterator<Item = usize>,
+) -> Vec<Ac3PcmFrameDiagnostic> {
+    indices.into_iter().filter_map(|frame_index| {
+        let frame = timeline.frames.get(frame_index)?;
+        let edge = edges.iter().find(|edge| edge.source_offset == frame.source_offset);
+        Some(Ac3PcmFrameDiagnostic {
+            frame_index,
+            source_offset: frame.source_offset,
+            byte_len: frame.byte_len,
+            pts_90khz_subticks: frame.pts_90khz_subticks,
+            duration_90khz_subticks: frame.duration_90khz_subticks,
+            sample_rate_hz: edge.map(|value| value.sample_rate_hz),
+            channel_count: edge.map(|value| value.channel_count),
+            decoded_samples_per_channel: edge.and_then(|value| value.pcm_channels.first().map(Vec::len)),
+            selected_for_output: selection.map(|value| value.selected_frame_indices.contains(&frame_index)).unwrap_or(false),
+            decode_error: edge.and_then(|value| value.decode_error.clone()),
+            pcm_channels: edge.filter(|value| value.decode_error.is_none()).map(|value| value.pcm_channels.clone()),
+        })
+    }).collect()
+}
+
+fn build_ac3_pcm_boundary_diagnostics(
+    timelines: &[crate::PlayItemAudioTimeline],
+    plan: &PlaylistFrameSelectionPlan,
+    edges: &[Vec<Ac3PcmFrameEdge>],
+) -> Vec<Ac3PcmBoundaryDiagnostic> {
+    plan.connections.iter().map(|connection| {
+        let out_idx = connection.outgoing_play_item.saturating_sub(1);
+        let in_idx = connection.incoming_play_item.saturating_sub(1);
+        let out_timeline = timelines.get(out_idx);
+        let in_timeline = timelines.get(in_idx);
+        let out_frame_index = out_timeline.map(|timeline| timeline.frames.len().saturating_sub(1)).unwrap_or(0);
+        let out_edge = ac3_pcm_edge_for_frame(timelines, edges, out_idx, out_frame_index);
+        let in_edge = ac3_pcm_edge_for_frame(timelines, edges, in_idx, 0);
+        let comparison = out_edge.zip(in_edge).and_then(|(out, input)| ac3_pcm_comparison(out, input));
+        let duplicate_match = comparison.map(|(rms, corr)| rms < 0.001 && corr > 0.999).unwrap_or(false);
+        let decision = if connection.connection_condition != 5 {
+            "preserve_cc6".to_string()
+        } else if duplicate_match {
+            "drop_outgoing_last".to_string()
+        } else if comparison.is_some() {
+            "keep_both_no_pcm_duplicate".to_string()
+        } else {
+            "keep_both_pcm_unavailable".to_string()
+        };
+        let status = if comparison.is_some() { "compared" } else { "pcm_unavailable" };
+        Ac3PcmBoundaryDiagnostic {
+            outgoing_play_item: connection.outgoing_play_item,
+            incoming_play_item: connection.incoming_play_item,
+            outgoing_clip_id: out_timeline.map(|value| value.clip_id.clone()).unwrap_or_default(),
+            incoming_clip_id: in_timeline.map(|value| value.clip_id.clone()).unwrap_or_default(),
+            connection_condition: connection.connection_condition,
+            outgoing_frame_index: out_frame_index,
+            incoming_frame_index: 0,
+            sample_rate_hz: out_edge.map(|value| value.sample_rate_hz),
+            channel_count: out_edge.map(|value| value.channel_count),
+            decoded_samples_per_channel: out_edge.and_then(|value| value.pcm_channels.first().map(Vec::len)),
+            relative_rms_error: comparison.map(|value| value.0),
+            pearson_correlation: comparison.map(|value| value.1),
+            duplicate_match,
+            decision,
+            outgoing_last_two_frames: out_timeline.map(|timeline| ac3_pcm_frame_diagnostics(
+                timeline, plan.play_items.get(out_idx), edges.get(out_idx).map(Vec::as_slice).unwrap_or(&[]),
+                timeline.frames.len().saturating_sub(2)..timeline.frames.len(),
+            )).unwrap_or_default(),
+            incoming_first_two_frames: in_timeline.map(|timeline| ac3_pcm_frame_diagnostics(
+                timeline, plan.play_items.get(in_idx), edges.get(in_idx).map(Vec::as_slice).unwrap_or(&[]),
+                0..timeline.frames.len().min(2),
+            )).unwrap_or_default(),
+            status: status.to_string(),
+        }
+    }).collect()
+}
+
 /// Per-PlayItem evidence for elementary payload recovered before the first PES start.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PusiPrefixPlayItemDiagnostic {
@@ -317,6 +581,7 @@ pub struct PlaylistBuildReport {
     pub ac3_output: Option<String>,
     pub interleaved_output: Option<String>,
     pub duplicate_truehd_aus_removed: usize,
+    pub duplicate_ac3_frames_removed: usize,
     pub truehd_assembly: AssembledTrackReport,
     pub ac3_assembly: Option<AssembledTrackReport>,
     pub truehd_inspection_performed: bool,
@@ -441,7 +706,7 @@ fn pcm_duplicate_match(a: &TrueHdPcmFrameEdge, b: &TrueHdPcmFrameEdge) -> bool {
 /// decoded-PCM duplicate detection. Prefer dropping the outgoing copy, as MLP
 /// does, but never remove a major-sync AU. If the outgoing copy is a major sync,
 /// the incoming copy may be removed only when it is not a major sync either.
-fn initial_truehd_selection_plan(
+fn initial_pcm_selection_plan(
     timelines: &[crate::PlayItemAudioTimeline],
 ) -> Result<PlaylistFrameSelectionPlan> {
     ensure!(!timelines.is_empty(), "no TrueHD PlayItem timelines supplied");
@@ -845,6 +1110,7 @@ pub fn build_playlist_candidates(
     let mut ac3_presence: Option<bool> = None;
     let mut truehd_internal_ranges = Vec::with_capacity(scan.items.len());
     let mut truehd_pcm_edges: Vec<Vec<TrueHdPcmFrameEdge>> = Vec::with_capacity(scan.items.len());
+    let mut ac3_pcm_edges: Vec<Vec<Ac3PcmFrameEdge>> = Vec::with_capacity(scan.items.len());
 
     for item in &scan.items {
         ensure!(item.stream_exists, "PlayItem {} references missing M2TS {}",
@@ -936,7 +1202,7 @@ pub fn build_playlist_candidates(
 
     // TrueHD selection is exclusively PCM-duplicate based. No duration-excess
     // accumulator or timestamp adjustment participates in these decisions.
-    let mut truehd_plan = initial_truehd_selection_plan(&truehd_timelines)?;
+    let mut truehd_plan = initial_pcm_selection_plan(&truehd_timelines)?;
     let duplicate_truehd_aus_removed = apply_pcm_duplicate_selection(
         &truehd_timelines, &truehd_pcm_edges, &truehd_internal_ranges, &mut truehd_plan,
     )?;
@@ -1132,6 +1398,8 @@ pub struct PlaylistTimingReport {
     pub truehd_access_unit_count: usize,
     pub ac3_frame_count: usize,
     pub duplicate_truehd_aus_removed: usize,
+    pub duplicate_ac3_frames_removed: usize,
+    pub ac3_pcm_boundary_json: String,
     pub truehd_extractor_errors: usize,
     pub truehd_parse_errors: usize,
     pub truehd_decode_errors: usize,
@@ -1182,6 +1450,7 @@ pub fn build_playlist_timing_diagnostics(
     let mut pusi_prefix_play_items = Vec::with_capacity(scan.items.len());
     let mut truehd_internal_ranges = Vec::with_capacity(scan.items.len());
     let mut truehd_pcm_edges: Vec<Vec<TrueHdPcmFrameEdge>> = Vec::with_capacity(scan.items.len());
+    let mut ac3_pcm_edges: Vec<Vec<Ac3PcmFrameEdge>> = Vec::with_capacity(scan.items.len());
     let mut truehd_access_unit_count = 0usize;
     let mut ac3_frame_count = 0usize;
     let mut truehd_extractor_errors = 0usize;
@@ -1319,7 +1588,7 @@ pub fn build_playlist_timing_diagnostics(
         });
     }
 
-    let mut truehd_plan = initial_truehd_selection_plan(&truehd_timelines)?;
+    let mut truehd_plan = initial_pcm_selection_plan(&truehd_timelines)?;
     let duplicate_truehd_aus_removed = apply_pcm_duplicate_selection(
         &truehd_timelines, &truehd_pcm_edges, &truehd_internal_ranges, &mut truehd_plan,
     )?;
