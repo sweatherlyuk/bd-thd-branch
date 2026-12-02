@@ -739,6 +739,24 @@ fn build_truehd_branch_timing_diagnostics(
                 (_, _, _) => "not_a_seamless_connection; retained_boundary_access_units",
             }.to_string()
         };
+        let (a_m, b_n, outgoing_excess, incoming_excess) = if let Some(value) = selection {
+            (Some(value.a_m_90khz_subticks), Some(value.b_n_90khz_subticks),
+             Some(value.outgoing_excess_90khz_subticks), Some(value.incoming_excess_90khz_subticks))
+        } else {
+            // Report the raw boundary offsets for diagnostics only. These values
+            // do not feed the PCM duplicate selector or modify AU timestamps.
+            let out_boundary = i128::from(outgoing.out_time_45khz) * 2
+                * i128::from(PTS_SUBTICKS_PER_TICK);
+            let in_boundary = i128::from(incoming.in_time_45khz) * 2
+                * i128::from(PTS_SUBTICKS_PER_TICK);
+            let a = i64::try_from(out_boundary - i128::from(outgoing.frames[last_index].pts_90khz_subticks))
+                .context("outgoing boundary offset exceeds signed 64-bit range")?;
+            let b = i64::try_from(i128::from(incoming.frames[0].pts_90khz_subticks) - in_boundary)
+                .context("incoming boundary offset exceeds signed 64-bit range")?;
+            let outgoing_excess = outgoing.frames[last_index].duration_90khz_subticks
+                .checked_sub(a).context("outgoing excess duration overflow")?;
+            (Some(a), Some(b), Some(outgoing_excess), Some(b))
+        };
         let excess_before = selection.map(|value| value.total_excess_before_90khz_subticks).unwrap_or(0);
         let excess_after = selection.map(|value| value.total_excess_after_90khz_subticks).unwrap_or(0);
         diagnostics.push(TrueHdBranchTimingDiagnostic {
@@ -753,10 +771,10 @@ fn build_truehd_branch_timing_diagnostics(
             outgoing_last: frame(outgoing_index, last_index)?,
             incoming_first: frame(incoming_index, 0)?,
             incoming_next: frame(incoming_index, 1)?,
-            a_m_90khz_subticks: selection.map(|value| value.a_m_90khz_subticks),
-            b_n_90khz_subticks: selection.map(|value| value.b_n_90khz_subticks),
-            outgoing_excess_90khz_subticks: selection.map(|value| value.outgoing_excess_90khz_subticks),
-            incoming_excess_90khz_subticks: selection.map(|value| value.incoming_excess_90khz_subticks),
+            a_m_90khz_subticks: a_m,
+            b_n_90khz_subticks: b_n,
+            outgoing_excess_90khz_subticks: outgoing_excess,
+            incoming_excess_90khz_subticks: incoming_excess,
             total_excess_before_90khz_subticks: excess_before,
             total_excess_after_90khz_subticks: excess_after,
             decision,
