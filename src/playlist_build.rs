@@ -385,7 +385,7 @@ fn audio_timing_rows(
 }
 
 fn csv_field(value: &str) -> String {
-    format!("\\"{}\\"", value.replace('"', "\\"\\""))
+    format!("\"{}\"", value.replace('"', "\"\""))
 }
 
 fn write_audio_timing_csv(
