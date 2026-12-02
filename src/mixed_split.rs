@@ -374,6 +374,15 @@ fn split_mixed_clip_internal(
     let mut truehd_decode_errors = 0usize;
     let mut sample_cursor = 0u64;
     let mut expected_filtered_offset = timestamp_prefix_bytes;
+    // When the demuxed clip starts in the middle of a PES, the first bytes
+    // before the first PES payload range are unanchored. They may also begin
+    // in the middle of a TrueHD AU, which cannot be reconstructed. Permit the
+    // extractor to resynchronise only within that leading prefix; gaps after
+    // the first complete AU remain a hard error.
+    let leading_unanchored_end = pes_segments.first()
+        .filter(|segment| segment.elementary_start > 0)
+        .map(|segment| segment.elementary_start as usize)
+        .unwrap_or(0);
 
     for extracted in extractor {
         let frame = match extracted {
@@ -387,14 +396,19 @@ fn split_mixed_clip_internal(
         let filtered_end = filtered_start
             .checked_add(frame.data.len())
             .context("TrueHD AU end overflow")?;
+        ensure!(filtered_end <= filtered.len(), "TrueHD AU exceeds filtered payload");
+        let source_start = original_offset(&runs, filtered_start)
+            .context("cannot map TrueHD AU start back to source payload")?;
+        if truehd_access_units.is_empty() && filtered_start > expected_filtered_offset {
+            ensure!(leading_unanchored_end > 0 && source_start <= leading_unanchored_end,
+                "unclassified bytes before the first TrueHD AU are outside the leading unanchored PES prefix");
+            expected_filtered_offset = filtered_start;
+        }
         ensure!(
             filtered_start == expected_filtered_offset,
             "unclassified bytes between TrueHD AUs at filtered offset {expected_filtered_offset}"
         );
-        ensure!(filtered_end <= filtered.len(), "TrueHD AU exceeds filtered payload");
 
-        let source_start = original_offset(&runs, filtered_start)
-            .context("cannot map TrueHD AU start back to source payload")?;
         let source_last = original_offset(&runs, filtered_end - 1)
             .context("cannot map TrueHD AU end back to source payload")?;
         ensure!(
