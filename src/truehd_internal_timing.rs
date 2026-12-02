@@ -30,6 +30,9 @@ pub struct TrueHdInternalAuTiming {
     pub restart_output_timings: Vec<crate::audio_split::TrueHdRestartTiming>,
     pub restart_output_delta_mod_65536: Vec<Option<u16>>,
     pub restart_output_delta_from_expected: Vec<Option<i32>>,
+    pub parser_branch_advance_samples: Option<usize>,
+    pub parser_branch_valid: Option<bool>,
+    pub parser_branch_failed_conditions: Vec<String>,
     pub branch_point_candidate: bool,
 }
 
@@ -125,6 +128,9 @@ fn build_item(
             restart_output_timings: au.restart_output_timings.clone(),
             restart_output_delta_mod_65536: restart_deltas_mod,
             restart_output_delta_from_expected: restart_deltas,
+            parser_branch_advance_samples: au.parser_branch_advance_samples,
+            parser_branch_valid: au.parser_branch_valid,
+            parser_branch_failed_conditions: au.parser_branch_failed_conditions.clone(),
             branch_point_candidate,
         });
 
