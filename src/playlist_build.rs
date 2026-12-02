@@ -11,7 +11,8 @@ use crate::{
     ac3_timeline_from_frames, assemble_interleaved_track_to_writer, assemble_selected_track_to_writer, demux_pid, find_ac3_candidates,
     plan_playlist_frames, repair_truehd_file, scan_disc_folder, split_mixed_clip_for_playitem, TrueHdStreamValidator,
     trim_playitem_timeline, truehd_timeline_from_frames, AssembledTrackReport,
-    DiscScanReport, InterleavedTrackReport, PlaylistFrameSelectionPlan, PTS_SUBTICKS_PER_TICK,
+    DiscScanReport, InterleavedTrackReport, PlaylistFrameSelectionPlan, PlayItemFrameSelection,
+    ConnectionPlanEntry, PTS_SUBTICKS_PER_TICK,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1035,7 +1036,22 @@ pub fn build_playlist_candidates(
         });
     }
 
-    let mut truehd_plan = plan_playlist_frames(&truehd_timelines, 0)?;
+    let mut truehd_plan = PlaylistFrameSelectionPlan {
+        play_items: truehd_timelines.iter().map(|timeline| PlayItemFrameSelection {
+            clip_id: timeline.clip_id.clone(),
+            play_item_index: timeline.play_item_index,
+            selected_frame_indices: (0..timeline.frames.len()).collect(),
+            dropped_frame_indices: Vec::new(),
+        }).collect(),
+        connections: truehd_timelines.windows(2).enumerate().map(|(index, pair)| ConnectionPlanEntry {
+            outgoing_play_item: index + 1,
+            incoming_play_item: index + 2,
+            connection_condition: pair[1].connection_condition.unwrap_or(0),
+            selection: None,
+        }).collect(),
+        total_excess_before_90khz_subticks: 0,
+        total_excess_after_90khz_subticks: 0,
+    };
     let duplicate_truehd_aus_removed = apply_pcm_duplicate_selection(
         &truehd_timelines, &truehd_pcm_edges, &truehd_internal_ranges, &mut truehd_plan,
     )?;
