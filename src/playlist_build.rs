@@ -312,7 +312,6 @@ pub struct PlaylistBuildReport {
     pub truehd_branch_timing: Vec<TrueHdBranchTimingDiagnostic>,
     pub truehd_branch_timing_json: String,
     pub truehd_branch_timing_csv: String,
-    pub truehd_internal_timing: crate::truehd_internal_timing::TrueHdInternalTimingReport,
     pub truehd_internal_timing_json: String,
     pub truehd_internal_timing_csv: String,
     pub truehd_internal_boundaries_csv: String,
@@ -952,6 +951,8 @@ pub fn build_playlist_candidates(
     crate::write_json(&truehd_internal_timing, &truehd_internal_timing_json_path)?;
     crate::truehd_internal_timing::write_aus_csv(&truehd_internal_timing, &truehd_internal_timing_csv_path)?;
     crate::truehd_internal_timing::write_boundaries_csv(&truehd_internal_timing, &truehd_internal_boundaries_csv_path)?;
+    drop(truehd_internal_timing);
+    drop(truehd_internal_ranges);
     let truehd_branch_timing = build_truehd_branch_timing_diagnostics(&truehd_timelines, &truehd_plan)?;
     let truehd_pcm_boundary = build_truehd_pcm_boundary_diagnostics(&truehd_timelines, &truehd_plan, &truehd_pcm_edges);
     let truehd_pcm_boundary_json_path = output_dir.join("truehd-pcm-boundary.json");
@@ -1255,7 +1256,6 @@ pub fn build_playlist_candidates(
         truehd_branch_timing,
         truehd_branch_timing_json: truehd_branch_timing_json_path.display().to_string(),
         truehd_branch_timing_csv: truehd_branch_timing_csv_path.display().to_string(),
-        truehd_internal_timing,
         truehd_internal_timing_json: truehd_internal_timing_json_path.display().to_string(),
         truehd_internal_timing_csv: truehd_internal_timing_csv_path.display().to_string(),
         truehd_internal_boundaries_csv: truehd_internal_boundaries_csv_path.display().to_string(),
@@ -1497,6 +1497,8 @@ pub fn build_playlist_timing_diagnostics(
     crate::write_json(&truehd_internal_timing, &truehd_internal_timing_json_path)?;
     crate::truehd_internal_timing::write_aus_csv(&truehd_internal_timing, &truehd_internal_timing_csv_path)?;
     crate::truehd_internal_timing::write_boundaries_csv(&truehd_internal_timing, &truehd_internal_boundaries_csv_path)?;
+    drop(truehd_internal_timing);
+    drop(truehd_internal_ranges);
 
     let av_timing = crate::av_timing::build(
         &video_timing, &play_item_reports, &truehd_timelines, &truehd_plan,
