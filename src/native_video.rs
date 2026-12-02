@@ -201,7 +201,7 @@ fn mpeg2_timing(data: &[u8], nals: &[Nal]) -> Option<CodecTiming> {
     // modelled, do not assign a full-frame duration to individual field AUs.
     let mut picture_coding_extensions = 0usize;
     for ext in nals.iter().filter(|n| n.code == 0xb5 && n.payload < n.end) {
-        let mut b = Bits::from_ebsp(&data[ext.payload..ext.end]);
+        let mut b = Bits::from_ebsp(&data[ext.payload + 1..ext.end]);
         if b.read(4)? == 8 {
             picture_coding_extensions += 1;
             b.skip(16 + 2)?;
