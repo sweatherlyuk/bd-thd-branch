@@ -12,9 +12,10 @@ const PTS_WRAP_SUBTICKS: i128 = (1i128 << 33) * 1_568;
 #[derive(Debug, Clone)]
 struct TimedVideoUnit {
     pts_subticks: i64,
-    /// Natural presentation duration inferred from the next picture PTS.
-    /// The final picture in a clip has no duration unless a later picture exists.
+    /// Natural presentation duration inferred from the next picture PTS, or
+    /// extrapolated for the final picture when the clip has a stable cadence.
     duration_subticks: Option<i64>,
+    duration_provenance: Option<String>,
     pts_provenance: String,
 }
 
@@ -117,6 +118,8 @@ pub struct VideoPlayItemDiagnostic {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_picture_natural_duration_90khz_subticks: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_picture_natural_duration_provenance: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_picture_effective_duration_90khz_subticks: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_picture_effective_duration_minus_median_interval_90khz_subticks: Option<i64>,
@@ -183,6 +186,8 @@ fn assign_adjacent_pts_durations(frames: &mut [TimedVideoUnit]) -> bool {
             let delta = next.pts_subticks.checked_sub(frames[index].pts_subticks)?;
             (delta > 0).then_some(delta)
         });
+        frames[index].duration_provenance = frames.get(index + 1)
+            .and_then(|_| frames[index].duration_subticks.map(|_| "next_picture_PTS".to_owned()));
     }
     strictly_increasing
 }
@@ -199,6 +204,32 @@ fn median_picture_interval(frames: &[TimedVideoUnit]) -> Option<i64> {
     else {
         i64::try_from((i128::from(intervals[middle - 1]) + i128::from(intervals[middle])) / 2).ok()
     }
+}
+
+/// Infer the final picture duration only when the full observed cadence is stable.
+/// Blu-ray PTS is quantized to whole 90 kHz ticks, so constant-rate 23.976 fps
+/// naturally alternates 3,753/3,754 ticks. The mean preserves the fractional tick
+/// rather than choosing the (biased) integer median. A spread of at most one tick
+/// is accepted; larger variation may indicate variable cadence or a discontinuity.
+fn infer_final_picture_duration(frames: &mut [TimedVideoUnit]) -> Option<i64> {
+    if frames.len() < 3 { return None; }
+    let intervals = frames.windows(2).map(|pair|
+        pair[1].pts_subticks.checked_sub(pair[0].pts_subticks)
+    ).collect::<Option<Vec<_>>>()?;
+    if intervals.iter().any(|interval| *interval <= 0) { return None; }
+    let minimum = *intervals.iter().min()?;
+    let maximum = *intervals.iter().max()?;
+    if maximum.checked_sub(minimum)? > 1_568 { return None; }
+    let total = intervals.iter().try_fold(0i128, |sum, interval|
+        sum.checked_add(i128::from(*interval)))?;
+    let count = i128::try_from(intervals.len()).ok()?;
+    let duration = i64::try_from((total + count / 2) / count).ok()?;
+    if duration <= 0 { return None; }
+    let final_picture = frames.last_mut()?;
+    final_picture.duration_subticks = Some(duration);
+    final_picture.duration_provenance =
+        Some("stable_adjacent_picture_PTS_cadence_mean".to_owned());
+    Some(duration)
 }
 
 fn observed_average_frame_rate(frames: &[TimedVideoUnit]) -> Option<String> {
@@ -227,7 +258,7 @@ fn probe_clip(path: &Path, pid: u16, coding_type: u8) -> Result<ClipVideoProbe> 
 
     let packets = demux.pes_segments.iter().filter_map(|segment| {
         let pts = i64::try_from(i128::from(segment.unwrapped_pts_90khz?) * 1_568).ok()?;
-        Some(TimedVideoUnit { pts_subticks: pts, duration_subticks: None, pts_provenance: "PES_PTS".to_owned() })
+        Some(TimedVideoUnit { pts_subticks: pts, duration_subticks: None, duration_provenance: None, pts_provenance: "PES_PTS".to_owned() })
     }).collect::<Vec<_>>();
 
     // Associate AUs with PES segments in one forward pass. The previous code
@@ -261,6 +292,7 @@ fn probe_clip(path: &Path, pid: u16, coding_type: u8) -> Result<ClipVideoProbe> 
                     frames.push(TimedVideoUnit {
                         pts_subticks,
                         duration_subticks: None,
+                        duration_provenance: None,
                         pts_provenance: "PES_PTS_for_first_AU_in_PES".to_owned(),
                     });
                 }
@@ -273,6 +305,11 @@ fn probe_clip(path: &Path, pid: u16, coding_type: u8) -> Result<ClipVideoProbe> 
         && frames.len() == ranges.len()
         && frame_structure_is_progressive
         && pts_strictly_increasing;
+    let inferred_final_picture_duration = if picture_timing_complete {
+        infer_final_picture_duration(&mut frames)
+    } else {
+        None
+    };
 
     let picture_timing_status = if ranges.is_empty() {
         "no_coded_picture_access_units"
@@ -302,7 +339,11 @@ fn probe_clip(path: &Path, pid: u16, coding_type: u8) -> Result<ClipVideoProbe> 
         frame_rate,
         median_picture_interval_subticks: median_interval,
         frame_timing_provenance: if picture_timing_complete {
-            Some("PES_PTS_delta_between_adjacent_pictures".to_owned())
+            Some(if inferred_final_picture_duration.is_some() {
+                "PES_PTS_adjacent_picture_deltas_with_stable_cadence_final_picture_extrapolation".to_owned()
+            } else {
+                "PES_PTS_delta_between_adjacent_pictures".to_owned()
+            })
         } else { None },
         codec_timing_provenance: timing.provenance.clone(),
         whole_clip_access_unit_count: ranges.len() as u64,
@@ -366,6 +407,7 @@ fn empty_item(item: &crate::DiscPlayItemReport, pid: Option<u16>, status: &str,
         last_picture_natural_end_playlist_90khz_subticks: None,
         last_picture_end_playlist_90khz_subticks: None,
         last_picture_natural_duration_90khz_subticks: None,
+        last_picture_natural_duration_provenance: None,
         last_picture_effective_duration_90khz_subticks: None,
         last_picture_effective_duration_minus_median_interval_90khz_subticks: None,
         last_picture_effective_end_provenance: None,
@@ -381,6 +423,7 @@ fn select_range(units: &[TimedVideoUnit], input: i64, output: i64) -> Vec<TimedV
         (pts >= input && pts < output).then_some(TimedVideoUnit {
             pts_subticks: pts,
             duration_subticks: unit.duration_subticks,
+            duration_provenance: unit.duration_provenance.clone(),
             pts_provenance: unit.pts_provenance.clone(),
         })
     }).collect::<Vec<_>>();
@@ -403,8 +446,8 @@ fn diagnostic_for_item(item: &crate::DiscPlayItemReport, pid: u16, probe: &ClipV
     let natural_end_playlist = natural_end_clip.map(|end|
         start.saturating_add(end.saturating_sub(input)));
     // MPLS OUT is the exclusive end of this PlayItem's selected presentation interval.
-    // If the selected last picture is also the final source-clip picture, its natural
-    // duration is unknown, but its effective selected interval still ends at OUT.
+    // A final source-clip picture has a natural duration only when the complete
+    // source-clip PTS sequence demonstrated a stable adjacent-picture cadence.
     let is_final_source_picture = last.zip(probe.frames.last())
         .map(|(selected, final_picture)| selected.pts_subticks == final_picture.pts_subticks)
         .unwrap_or(false);
@@ -423,6 +466,15 @@ fn diagnostic_for_item(item: &crate::DiscPlayItemReport, pid: u16, probe: &ClipV
         (Some(natural), Some(effective)) if natural > output && effective == output =>
             Some("MPLS_OUT_clips_natural_picture_interval".to_owned()),
         (Some(_), Some(_)) => Some("next_picture_PTS".to_owned()),
+        (Some(_), Some(_)) if is_final_source_picture && last
+            .and_then(|frame| frame.duration_provenance.as_deref())
+            == Some("stable_adjacent_picture_PTS_cadence_mean")
+            && natural_end_clip.is_some_and(|end| end > output) =>
+            Some("stable_adjacent_picture_PTS_cadence_inferred_natural_end_clipped_at_MPLS_OUT".to_owned()),
+        (Some(_), Some(_)) if is_final_source_picture && last
+            .and_then(|frame| frame.duration_provenance.as_deref())
+            == Some("stable_adjacent_picture_PTS_cadence_mean") =>
+            Some("stable_adjacent_picture_PTS_cadence_inferred_final_picture_end".to_owned()),
         (None, Some(_)) if is_final_source_picture && probe.picture_timing_complete =>
             Some("MPLS_OUT_endpoint_final_source_picture_natural_duration_unknown".to_owned()),
         _ => None,
@@ -464,6 +516,7 @@ fn diagnostic_for_item(item: &crate::DiscPlayItemReport, pid: u16, probe: &ClipV
         last_picture_natural_end_playlist_90khz_subticks: natural_end_playlist,
         last_picture_end_playlist_90khz_subticks: effective_end_playlist,
         last_picture_natural_duration_90khz_subticks: last.and_then(|frame| frame.duration_subticks),
+        last_picture_natural_duration_provenance: last.and_then(|frame| frame.duration_provenance.clone()),
         last_picture_effective_duration_90khz_subticks: effective_duration,
         last_picture_effective_duration_minus_median_interval_90khz_subticks: effective_duration_minus_median,
         last_picture_effective_end_provenance: effective_end_provenance,
@@ -637,6 +690,7 @@ mod tests {
         TimedVideoUnit {
             pts_subticks: pts,
             duration_subticks: None,
+            duration_provenance: None,
             pts_provenance: "test".to_owned(),
         }
     }
@@ -668,10 +722,39 @@ mod tests {
     }
 
     #[test]
+    fn stable_3753_3754_tick_cadence_infers_fractional_final_duration() {
+        let tick = 1_568i64;
+        let mut frames = vec![
+            unit(0),
+            unit(3_753 * tick),
+            unit((3_753 + 3_754) * tick),
+            unit((2 * 3_753 + 2 * 3_754) * tick),
+            unit((3 * 3_753 + 2 * 3_754) * tick),
+        ];
+        assert!(assign_adjacent_pts_durations(&mut frames));
+        let inferred = infer_final_picture_duration(&mut frames).unwrap();
+        assert_eq!(inferred, 3_753 * tick + 1_176);
+        assert_eq!(frames.last().unwrap().duration_provenance.as_deref(),
+            Some("stable_adjacent_picture_PTS_cadence_mean"));
+    }
+
+    #[test]
+    fn variable_cadence_does_not_infer_final_picture_duration() {
+        let mut frames = vec![
+            unit(0), unit(3_753 * 1_568), unit(8_000 * 1_568),
+            unit(11_753 * 1_568),
+        ];
+        assert!(assign_adjacent_pts_durations(&mut frames));
+        assert_eq!(infer_final_picture_duration(&mut frames), None);
+        assert_eq!(frames.last().unwrap().duration_subticks, None);
+    }
+
+    #[test]
     fn selected_range_is_half_open_and_preserves_source_duration() {
         let frames = vec![TimedVideoUnit {
             pts_subticks: 100,
             duration_subticks: Some(50),
+            duration_provenance: Some("test".to_owned()),
             pts_provenance: "test".to_owned(),
         }];
         let selected = select_range(&frames, 100, 150);
