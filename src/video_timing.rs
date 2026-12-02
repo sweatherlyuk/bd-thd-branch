@@ -182,12 +182,13 @@ fn assign_adjacent_pts_durations(frames: &mut [TimedVideoUnit]) -> bool {
     frames.sort_by_key(|unit| unit.pts_subticks);
     let strictly_increasing = frames.windows(2).all(|pair| pair[1].pts_subticks > pair[0].pts_subticks);
     for index in 0..frames.len() {
-        frames[index].duration_subticks = frames.get(index + 1).and_then(|next| {
+        let duration = frames.get(index + 1).and_then(|next| {
             let delta = next.pts_subticks.checked_sub(frames[index].pts_subticks)?;
             (delta > 0).then_some(delta)
         });
-        frames[index].duration_provenance = frames.get(index + 1)
-            .and_then(|_| frames[index].duration_subticks.map(|_| "next_picture_PTS".to_owned()));
+        frames[index].duration_subticks = duration;
+        frames[index].duration_provenance =
+            duration.map(|_| "next_picture_PTS".to_owned());
     }
     strictly_increasing
 }
@@ -463,14 +464,14 @@ fn diagnostic_for_item(item: &crate::DiscPlayItemReport, pid: u16, probe: &ClipV
     let effective_duration_minus_median = effective_duration.zip(probe.median_picture_interval_subticks)
         .map(|(duration, median)| duration.saturating_sub(median));
     let effective_end_provenance = match (natural_end_clip, effective_end_clip) {
+        (Some(natural), Some(effective)) if natural > output && effective == output
+            && is_final_source_picture && last
+                .and_then(|frame| frame.duration_provenance.as_deref())
+                == Some("stable_adjacent_picture_PTS_cadence_mean") =>
+            Some("stable_adjacent_picture_PTS_cadence_inferred_natural_end_clipped_at_MPLS_OUT".to_owned()),
         (Some(natural), Some(effective)) if natural > output && effective == output =>
             Some("MPLS_OUT_clips_natural_picture_interval".to_owned()),
         (Some(_), Some(_)) => Some("next_picture_PTS".to_owned()),
-        (Some(_), Some(_)) if is_final_source_picture && last
-            .and_then(|frame| frame.duration_provenance.as_deref())
-            == Some("stable_adjacent_picture_PTS_cadence_mean")
-            && natural_end_clip.is_some_and(|end| end > output) =>
-            Some("stable_adjacent_picture_PTS_cadence_inferred_natural_end_clipped_at_MPLS_OUT".to_owned()),
         (Some(_), Some(_)) if is_final_source_picture && last
             .and_then(|frame| frame.duration_provenance.as_deref())
             == Some("stable_adjacent_picture_PTS_cadence_mean") =>
