@@ -1339,7 +1339,7 @@ pub fn build_playlist_timing_diagnostics(
     let pusi_prefix_json_path = output_dir.join("pusi-prefix.json");
     let pusi_prefix_csv_path = output_dir.join("pusi-prefix.csv");
     crate::write_json(&serde_json::json!({
-        "note": "Leading PUSI=0 TS payload before the first PUSI=1 PES start is retained as unanchored elementary-stream bytes. It has no PES header or directly associated PTS. The AU count includes extracted TrueHD access units whose source byte ranges overlap this prefix; an AU crossing the prefix/PES boundary is counted once.",
+        "note": "Leading PUSI=0 TS payload before the first PUSI=1 PES start is retained as unanchored elementary-stream bytes and has no directly associated PTS. If the clip begins mid-AU, the incomplete leading AU cannot be reconstructed; the TrueHD extractor may resynchronise at the next complete AU. The overlap count includes extracted TrueHD AUs whose source byte ranges intersect the prefix. prefix_bytes_before_first_truehd_au measures how much of the prefix precedes the first extracted complete AU.",
         "play_items": &pusi_prefix_play_items
     }), &pusi_prefix_json_path)?;
     let mut pusi_prefix_csv = String::from(
