@@ -125,8 +125,16 @@ fn build_item(
 
         previous_input = au.input_timing_16;
         previous_samples = au.decoded_samples;
-        if let Some(elapsed) = samples_since_major_sync.as_mut() {
-            *elapsed = elapsed.saturating_add(au.decoded_samples.unwrap_or(0) as u64);
+        if samples_since_major_sync.is_some() {
+            if let Some(samples) = au.decoded_samples {
+                if let Some(elapsed) = samples_since_major_sync.as_mut() {
+                    *elapsed = elapsed.saturating_add(samples as u64);
+                }
+            } else {
+                // Without this AU's decoded duration, the sample clock cannot be
+                // advanced reliably until the next major sync establishes a base.
+                samples_since_major_sync = None;
+            }
         }
     }
 
