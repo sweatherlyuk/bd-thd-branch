@@ -24,6 +24,7 @@ pub mod playlist_build;
 pub mod audio_audit;
 pub mod mkv_timecodes;
 pub mod video_timing;
+pub mod native_video;
 pub mod truehd_repair;
 pub use playlist_build::{build_playlist_candidates, BuiltPlayItemReport, PlaylistBuildReport};
 pub use assemble::{
