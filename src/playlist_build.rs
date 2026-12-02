@@ -539,12 +539,10 @@ fn apply_pcm_duplicate_selection(
         let out_major = source_ranges.get(out_index).and_then(|ranges|
             ranges.iter().find(|range| range.offset as u64 == out_frame.source_offset))
             .map(|range| range.major_sync);
-        let in_major = source_ranges.get(in_index).and_then(|ranges|
-            ranges.iter().find(|range| range.offset as u64 == in_frame.source_offset))
-            .map(|range| range.major_sync);
-        let drop_location = match (out_major, in_major) {
-            (Some(false), _) => Some((out_index, out_frame_index)),
-            (Some(true), Some(false)) => Some((in_index, 0)),
+        // Preserve the incoming AU (and any restart point it carries). Only
+        // remove the outgoing duplicate when it is positively known to be minor.
+        let drop_location = match out_major {
+            Some(false) => Some((out_index, out_frame_index)),
             _ => None,
         };
         if let Some((item_index, frame_index)) = drop_location {
