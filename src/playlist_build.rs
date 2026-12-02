@@ -428,10 +428,12 @@ fn ac3_pcm_comparison(
     if energy_x == 0.0 || variance_x == 0.0 || variance_y == 0.0 {
         return None;
     }
-    Some((
-        (diff_sq / n).sqrt() / (energy_x / n).sqrt(),
-        covariance / (variance_x * variance_y).sqrt(),
-    ))
+    let relative_rms = (diff_sq / n).sqrt() / (energy_x / n).sqrt();
+    let correlation = covariance / (variance_x * variance_y).sqrt();
+    if !relative_rms.is_finite() || !correlation.is_finite() {
+        return None;
+    }
+    Some((relative_rms, correlation))
 }
 
 fn ac3_pcm_duplicate_match(a: &Ac3PcmFrameEdge, b: &Ac3PcmFrameEdge) -> bool {
