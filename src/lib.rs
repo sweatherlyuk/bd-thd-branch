@@ -931,8 +931,22 @@ pub fn demux_pid(data: &[u8], pid: u16, pes_payload_prefix: usize) -> Result<(Ve
             current_pes.extend_from_slice(payload);
         }
     }
+    // A clip may end before the next PES start. The leading continuation
+    // bytes are still valid elementary-stream data, even though no PES PTS can
+    // be associated with them. Keep them for codec-level resynchronisation.
+    if !seen_pusi && !leading_unanchored.is_empty() {
+        let start = elementary.len() as u64;
+        elementary.extend_from_slice(&leading_unanchored);
+        let end = elementary.len() as u64;
+        report.leading_unanchored_bytes = leading_unanchored.len();
+        report.leading_unanchored_packets = leading_unanchored_packets;
+        report.leading_unanchored_elementary_start = Some(start);
+        report.leading_unanchored_elementary_end = Some(end);
+        report.elementary_bytes = end;
+    }
     flush(&mut current_pes, &mut elementary, &mut report, pes_payload_prefix, &mut current_pts)?;
-    ensure!(report.pes_packets > 0, "no PES packets found for PID 0x{:04x}", pid);
+    ensure!(report.pes_packets > 0 || !elementary.is_empty(),
+        "no PES packets or leading elementary payload found for PID 0x{:04x}", pid);
     report.unwrapped_pts_90khz = crate::timing::unwrap_pts_33(&report.pts_90khz)?;
     let mut unwrapped_index = 0usize;
     for segment in &mut report.pes_segments {
@@ -1034,6 +1048,29 @@ mod tests {
         let recovered = inspect_truehd(&elementary, "demuxed-fixture", 0).unwrap();
         assert_eq!(recovered.access_units.len(), expected.access_units.len());
         assert_eq!(recovered.parse_errors, expected.parse_errors);
+    }
+
+    #[test]
+    fn preserves_leading_pusi_zero_payload_when_clip_ends_before_first_pusi() {
+        let pid = 0x1100;
+        let fixture = truehd::process::EXAMPLE_DATA;
+        let mut transport_stream = Vec::new();
+        let mut continuity_counter = 0u8;
+        for chunk in fixture.chunks(184) {
+            transport_stream.extend_from_slice(&make_test_ts_packet(
+                pid, continuity_counter, false, chunk,
+            ));
+            continuity_counter = continuity_counter.wrapping_add(1);
+        }
+
+        let (elementary, report) = demux_pid(&transport_stream, pid, 0).unwrap();
+        assert_eq!(elementary, fixture);
+        assert_eq!(report.pes_packets, 0);
+        assert_eq!(report.leading_unanchored_bytes, fixture.len());
+        assert_eq!(report.leading_unanchored_packets, fixture.chunks(184).count());
+        assert_eq!(report.leading_unanchored_elementary_start, Some(0));
+        assert_eq!(report.leading_unanchored_elementary_end, Some(fixture.len() as u64));
+        assert_eq!(report.elementary_bytes, fixture.len() as u64);
     }
 
     #[test]
