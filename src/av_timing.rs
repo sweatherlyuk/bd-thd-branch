@@ -195,7 +195,7 @@ pub fn build(video: &VideoTimingReport, items: &[BuiltPlayItemReport],
         }
     }).collect();
     AvTimingReport {
-        note: "Compact per-PlayItem audio edge summaries and one record per adjacent PlayItem boundary. Audio PTS values are mapped from clip-local timestamps onto the cumulative MPLS playlist timeline. Video currently exposes PES PTS anchors, not picture-level PTS/duration; therefore video continuity and exact audio-to-video-boundary alignment are deliberately indeterminate until codec picture timing is implemented. Audio AU start/end times are compared as intervals; an audio AU boundary is not expected to coincide with every video frame boundary.",
+        note: "Compact per-PlayItem audio edge summaries and one record per adjacent PlayItem boundary. Audio PTS values are mapped from clip-local timestamps onto the cumulative MPLS playlist timeline. Video currently exposes PES PTS anchors, not picture-level PTS/duration; therefore video continuity and exact audio-to-video-boundary alignment are deliberately indeterminate until codec picture timing is implemented. Audio AU start/end times are compared as intervals; an audio AU boundary is not expected to coincide with every video frame boundary.".to_owned(),
         timebase: "1/1568 of a 90 kHz tick (audio/video playlist times); MPLS IN/OUT in 45 kHz ticks".to_owned(),
         audio_play_items: summaries, boundaries,
     }
