@@ -784,6 +784,11 @@ mod tests {
         assert_eq!(split.report.ac3_frames[0].offset, ac3_offset);
         assert_eq!(split.report.truehd_access_units[0].pts_90khz_subticks, Some(90_000 * crate::PTS_SUBTICKS_PER_TICK));
         assert_eq!(split.report.ac3_frames[0].containing_pes_pts_90khz, Some(90_000));
+
+        let playitem_split = split_mixed_clip_for_playitem(&mixed, &segments, 45_000, 45_001).unwrap();
+        assert_eq!(playitem_split.truehd_pcm_samples.len(), 1);
+        let captured = playitem_split.truehd_pcm_samples[0].as_ref().unwrap();
+        assert_eq!(captured.len(), playitem_split.report.truehd_access_units[0].decoded_samples.unwrap());
     }
 
     #[test]
