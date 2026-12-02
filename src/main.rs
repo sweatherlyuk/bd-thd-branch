@@ -567,7 +567,7 @@ fn run() -> Result<()> {
                 let video = &item.video;
                 println!("Video PI {:03} clip={} status={} selected_PES_anchors={:?} selected_PES={:?} whole_M2TS_TS_packets={:?} video_PES={:?} video_AUs={:?} rate={:?} first_PES_anchor_pts_subticks={:?} last_PES_anchor_pts_subticks={:?}",
                     video.play_item_index, video.clip_id, video.status, video.selected_timestamp_anchored_access_unit_count,
-                    video.selected_video_packet_count, video.whole_clip_ts_packet_count,
+                    video.selected_video_pes_count, video.whole_clip_ts_packet_count,
                     video.whole_clip_video_pes_count, video.whole_clip_video_access_unit_count, video.frame_rate,
                     video.first_frame_pts_90khz_subticks, video.last_frame_pts_90khz_subticks);
                 println!("  MLP-equivalent start={:?} duration={:?} start_minus_MPLS={:?}",
