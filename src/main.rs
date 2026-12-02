@@ -100,11 +100,14 @@ fn run()->Result<()> {
                 .map(|row| row.leading_unanchored_bytes).sum();
             let prefix_aus: usize = report.pusi_prefix_play_items.iter()
                 .map(|row| row.truehd_access_units_overlapping_prefix).sum();
-            println!("Leading PUSI=0 payload: {} bytes across {} PlayItems; {} TrueHD AUs overlap those prefixes",
+            let prefix_bytes_before_first_au: usize = report.pusi_prefix_play_items.iter()
+                .filter_map(|row| row.prefix_bytes_before_first_truehd_au).sum();
+            println!("Leading PUSI=0 payload: {} bytes across {} PlayItems; {} TrueHD AUs overlap those prefixes; {} prefix bytes precede the first complete AU",
                 prefix_bytes,
                 report.pusi_prefix_play_items.iter()
                     .filter(|row| row.leading_unanchored_bytes > 0).count(),
-                prefix_aus);
+                prefix_aus,
+                prefix_bytes_before_first_au);
             println!("Timing reports: {}",output_dir.display());
             println!("PUSI prefix: {}, {}",report.pusi_prefix_json,report.pusi_prefix_csv);
             println!("Video: {}, {}",report.video_timing_json,report.video_timing_boundaries_csv);
