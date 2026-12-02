@@ -179,12 +179,27 @@ pub fn build(video: &VideoTimingReport, items: &[BuiltPlayItemReport],
         let av_alignment_status = if !video_measurable { "indeterminate_video_picture_timing_incomplete" }
             else if truehd_av_edges_available && ac3_av_edges_available { "measured_offsets" }
             else { "partial_audio_edge_data" };
+        let outgoing_segment_end = i64::try_from(
+            i128::from(out.mpls_out_time_45khz.saturating_sub(out.mpls_in_time_45khz))
+                * 2 * SUBTICKS_PER_90KHZ_TICK
+        ).ok().map(|duration| out.segment_start_playlist_90khz_subticks.saturating_add(duration));
+        let natural_picture_interval_gap_overlap = out.last_picture_natural_end_playlist_90khz_subticks
+            .zip(inc.first_picture_start_playlist_90khz_subticks)
+            .map(|(natural_end, incoming_start)| incoming_start.saturating_sub(natural_end));
+        let playlist_boundary_gap = outgoing_segment_end
+            .zip(inc.first_picture_start_playlist_90khz_subticks)
+            .map(|(segment_end, incoming_start)| incoming_start.saturating_sub(segment_end));
         let video_value = serde_json::json!({
             "status": if video_measurable { "measurable" } else { "indeterminate_picture_pts_or_picture_structure_incomplete" },
             "continuity": if video_measurable {
                 out.last_picture_end_playlist_90khz_subticks.zip(inc.first_picture_start_playlist_90khz_subticks)
                     .map(|(end,start)| if start == end { "continuous" } else if start > end { "gap" } else { "overlap" })
             } else { None },
+            "natural_picture_interval_gap_overlap_90khz_subticks": natural_picture_interval_gap_overlap,
+            "playlist_boundary_gap_90khz_subticks": playlist_boundary_gap,
+            "outgoing_last_picture_natural_end_playlist_90khz_subticks": out.last_picture_natural_end_playlist_90khz_subticks,
+            "outgoing_last_picture_effective_duration_90khz_subticks": out.last_picture_effective_duration_90khz_subticks,
+            "outgoing_last_picture_effective_end_provenance": out.last_picture_effective_end_provenance,
             "outgoing_last_picture_pts_clip_90khz_subticks": out.last_picture_pts_clip_90khz_subticks,
             "incoming_first_picture_pts_clip_90khz_subticks": inc.first_picture_pts_clip_90khz_subticks,
             "outgoing_last_pes_pts_anchor_clip_90khz_subticks": out.last_picture_pts_clip_90khz_subticks,
@@ -207,7 +222,7 @@ pub fn build(video: &VideoTimingReport, items: &[BuiltPlayItemReport],
             "status": av_alignment_status,
             "truehd_edge_offsets_available": truehd_av_edges_available,
             "ac3_edge_offsets_available": ac3_av_edges_available,
-            "interpretation": "Audio AU edges are compared with the effective selected video picture edges (the outgoing picture end is clipped at MPLS OUT). A non-zero offset is not automatically an error because audio AU durations and picture durations differ.",
+            "interpretation": "Audio AU edges are compared with the effective selected video picture edges (the outgoing picture end is the MPLS OUT endpoint). A non-zero offset is not automatically an error because audio AU durations and picture durations differ.",
             "truehd_outgoing_au_end_minus_video_outgoing_picture_end_90khz_subticks":
                 thd.outgoing_last_au_end_playlist_90khz_subticks.zip(out.last_picture_end_playlist_90khz_subticks)
                     .map(|(audio,video)| audio.saturating_sub(video)),
