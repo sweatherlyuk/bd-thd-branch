@@ -425,7 +425,7 @@ fn split_mixed_clip_internal(
         match parser.parse_recovering(&frame) {
             Some(au) => {
                 input_timing_16 = Some(au.input_timing);
-                if let Some(branch) = parser.branches().iter().find(|branch| branch.au_index as u64 == frame.index) {
+                if let Some(branch) = parser.branches().last().filter(|branch| branch.au_index as u64 == frame.index) {
                     parser_branch_advance_samples = Some(branch.advance);
                     parser_branch_valid = Some(branch.conditions.is_valid());
                     parser_branch_failed_conditions = branch.conditions.failed()
