@@ -58,8 +58,7 @@ fn hevc_first_slice(data: &[u8], nal: Nal) -> Option<bool> {
     let kind = (nal.code >> 1) & 0x3f;
     if kind > 31 { return None; }
     // first_slice_segment_in_pic_flag is the first RBSP bit after the 2-byte NAL header.
-    let rbsp = rbsp(&data[nal.payload + 2..nal.end]);
-    rbsp.first().map(|b| b & 0x80 != 0)
+    Some(data[nal.payload + 2] & 0x80 != 0)
 }
 
 pub fn access_units(data: &[u8], codec: VideoCodec) -> Vec<AccessUnitRange> {
