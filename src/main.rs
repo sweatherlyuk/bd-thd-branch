@@ -555,6 +555,8 @@ fn run() -> Result<()> {
             println!("Audio layout: {}", report.audio_layout);
             println!("Audio change audit (JSON): {}", report.audio_audit_json);
             println!("Audio change audit (CSV): {}", report.audio_audit_csv);
+            println!("Audio AU timing diagnostics (JSON): {}", report.audio_timing_json);
+            println!("Audio AU timing diagnostics (CSV): {}", report.audio_timing_csv);
             println!("TrueHD branch timing audit (JSON): {}", report.truehd_branch_timing_json);
             println!("TrueHD branch timing audit (CSV): {}", report.truehd_branch_timing_csv);
             println!("Video timing audit (JSON): {}", report.video_timing_json);
