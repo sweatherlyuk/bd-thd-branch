@@ -179,7 +179,7 @@ fn probe_clip(path: &Path, pid: u16, coding_type: u8) -> Result<ClipVideoProbe> 
             let anchor = containing.map(|(pes_index, segment)| {
                 let first_au = ranges.iter().find(|candidate|
                     candidate.start as u64 >= segment.elementary_start && (candidate.start as u64) < segment.elementary_end);
-                (pes_index, segment, first_au.map(|unit| unit.start) == Some(range.start))
+                (pes_index, segment, segment.pts_90khz.is_some() && first_au.map(|unit| unit.start) == Some(range.start))
             });
             VideoAccessUnitDiagnostic {
                 access_unit_index: au_index,
