@@ -166,7 +166,7 @@ pub fn find_ac3_candidates(data: &[u8], truehd_ranges: &[(usize, usize)]) -> Vec
 }
 
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrueHdRestartTiming {
     pub presentation_index: usize,
     pub block_index: usize,
@@ -174,7 +174,7 @@ pub struct TrueHdRestartTiming {
     pub output_timing_16: u16,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrueHdRange {
     pub offset: usize,
     pub length: usize,
