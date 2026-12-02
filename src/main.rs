@@ -96,7 +96,17 @@ fn run()->Result<()> {
             println!("PCM-matching duplicate TrueHD AUs selected for removal: {}",report.duplicate_truehd_aus_removed);
             println!("TrueHD extractor/parse/decode errors: {}/{}/{}",
                 report.truehd_extractor_errors,report.truehd_parse_errors,report.truehd_decode_errors);
+            let prefix_bytes: usize = report.pusi_prefix_play_items.iter()
+                .map(|row| row.leading_unanchored_bytes).sum();
+            let prefix_aus: usize = report.pusi_prefix_play_items.iter()
+                .map(|row| row.truehd_access_units_overlapping_prefix).sum();
+            println!("Leading PUSI=0 payload: {} bytes across {} PlayItems; {} TrueHD AUs overlap those prefixes",
+                prefix_bytes,
+                report.pusi_prefix_play_items.iter()
+                    .filter(|row| row.leading_unanchored_bytes > 0).count(),
+                prefix_aus);
             println!("Timing reports: {}",output_dir.display());
+            println!("PUSI prefix: {}, {}",report.pusi_prefix_json,report.pusi_prefix_csv);
             println!("Video: {}, {}",report.video_timing_json,report.video_timing_boundaries_csv);
             println!("Audio: {}, {}",report.audio_timing_json,report.audio_timing_csv);
             println!("TrueHD branch: {}, {}",report.truehd_branch_timing_json,report.truehd_branch_timing_csv);
