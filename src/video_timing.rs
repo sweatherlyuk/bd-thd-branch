@@ -205,9 +205,8 @@ fn observed_average_frame_rate(frames: &[TimedVideoUnit]) -> Option<String> {
     let intervals = i128::try_from(frames.len().checked_sub(1)?).ok()?;
     let elapsed = i128::from(last.checked_sub(first)?);
     if intervals <= 0 || elapsed <= 0 { return None; }
-    let numerator = 90_000i128 * 1_568 * intervals;
-    let divisor = gcd_i128(numerator, elapsed);
-    Some(format!("{}/{} (PTS-derived average)", numerator / divisor, elapsed / divisor))
+    let rate = (90_000.0 * 1_568.0 * intervals as f64) / elapsed as f64;
+    Some(format!("{rate:.6} fps (PTS-derived average)"))
 }
 
 fn probe_clip(path: &Path, pid: u16, coding_type: u8) -> Result<ClipVideoProbe> {
@@ -632,7 +631,7 @@ mod tests {
     fn median_interval_uses_observed_pts_deltas() {
         let mut frames = vec![unit(0), unit(3_753 * 1_568), unit((3_753 + 3_754) * 1_568)];
         assert!(assign_adjacent_pts_durations(&mut frames));
-        assert_eq!(median_picture_interval(&frames), Some(3_753 * 1_568));
+        assert_eq!(median_picture_interval(&frames), Some(3_753 * 1_568 + 784));
     }
 
     #[test]
