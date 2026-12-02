@@ -192,16 +192,16 @@ pub fn build(video: &VideoTimingReport, items: &[BuiltPlayItemReport],
             "status": if video_measurable { "measured_offsets" } else { "indeterminate_video_picture_timing_incomplete" },
             "interpretation": "Audio AU edges are compared with the actual adjacent video picture edges. A non-zero offset is not automatically an error because audio AU durations and video frame durations differ.",
             "truehd_outgoing_au_end_minus_video_outgoing_picture_end_90khz_subticks":
-                thd.outgoing_au_end_minus_mpls_boundary_90khz_subticks.zip(out.last_frame_end_playlist_90khz_subticks)
+                thd.outgoing_last_au_end_playlist_90khz_subticks.zip(out.last_frame_end_playlist_90khz_subticks)
                     .map(|(audio,video)| audio.saturating_sub(video)),
             "truehd_incoming_au_start_minus_video_incoming_picture_start_90khz_subticks":
-                thd.incoming_au_start_minus_mpls_boundary_90khz_subticks.zip(inc.first_frame_playlist_90khz_subticks)
+                thd.incoming_first_au_start_playlist_90khz_subticks.zip(inc.first_frame_playlist_90khz_subticks)
                     .map(|(audio,video)| audio.saturating_sub(video)),
             "ac3_outgoing_au_end_minus_video_outgoing_picture_end_90khz_subticks":
-                ac3_track.as_ref().and_then(|v| v.outgoing_au_end_minus_mpls_boundary_90khz_subticks)
+                ac3_track.as_ref().and_then(|v| v.outgoing_last_au_end_playlist_90khz_subticks)
                     .zip(out.last_frame_end_playlist_90khz_subticks).map(|(audio,video)| audio.saturating_sub(video)),
             "ac3_incoming_au_start_minus_video_incoming_picture_start_90khz_subticks":
-                ac3_track.as_ref().and_then(|v| v.incoming_au_start_minus_mpls_boundary_90khz_subticks)
+                ac3_track.as_ref().and_then(|v| v.incoming_first_au_start_playlist_90khz_subticks)
                     .zip(inc.first_frame_playlist_90khz_subticks).map(|(audio,video)| audio.saturating_sub(video))
         });
         AvBoundaryDiagnostic {
