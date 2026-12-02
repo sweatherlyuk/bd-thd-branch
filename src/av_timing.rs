@@ -112,15 +112,22 @@ fn summarize_audio(codec: &str, timelines: &[PlayItemAudioTimeline], plan: &Play
 
 fn boundary_track(timelines: &[PlayItemAudioTimeline], plan: &PlaylistFrameSelectionPlan,
     outgoing_index: usize, incoming_index: usize, outgoing_start: i64, incoming_start: i64) -> AudioBoundaryTrack {
-    let outgoing = timelines.get(outgoing_index).and_then(|t| t.frames.last().map(|f| (t, f)));
-    let incoming = timelines.get(incoming_index).and_then(|t| t.frames.first().map(|f| (t, f)));
+    let outgoing = timelines.get(outgoing_index).and_then(|t| {
+        let indices = plan.play_items.get(outgoing_index)?.selected_frame_indices.as_slice();
+        let index = *indices.last()?;
+        t.frames.get(index).map(|f| (t, f))
+    });
+    let incoming = timelines.get(incoming_index).and_then(|t| {
+        let indices = plan.play_items.get(incoming_index)?.selected_frame_indices.as_slice();
+        let index = *indices.first()?;
+        t.frames.get(index).map(|f| (t, f))
+    });
     let out_start = outgoing.and_then(|(t,f)| playlist_pts(f.pts_90khz_subticks, t.in_time_45khz, outgoing_start));
     let out_end = out_start.zip(outgoing.map(|(_,f)| f.duration_90khz_subticks)).and_then(|(s,d)| s.checked_add(d));
     let in_start = incoming.and_then(|(t,f)| playlist_pts(f.pts_90khz_subticks, t.in_time_45khz, incoming_start));
     let in_end = in_start.zip(incoming.map(|(_,f)| f.duration_90khz_subticks)).and_then(|(s,d)| s.checked_add(d));
     let delta = in_start.zip(out_end).map(|(s,e)| s.saturating_sub(e));
     let status = match delta { Some(0) => "continuous", Some(v) if v > 0 => "gap", Some(_) => "overlap", None => "indeterminate" }.to_owned();
-    let _ = plan;
     AudioBoundaryTrack {
         status,
         outgoing_last_au_start_playlist_90khz_subticks: out_start,
