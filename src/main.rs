@@ -101,6 +101,7 @@ fn run() -> Result<()> {
             ).with_context(|| format!("processing playlist {}", playlist.display()))?;
 
             println!("Audio layout: {}", report.audio_layout);
+            println!("Removed {} PCM-matching duplicate TrueHD AUs.", report.duplicate_truehd_aus_removed);
             if let Some(path) = &report.truehd_output {
                 println!("Wrote TrueHD track: {path}");
             }
