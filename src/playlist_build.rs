@@ -5,7 +5,7 @@
 
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{fs, io::{BufReader, BufWriter, Read, Write}, path::Path, time::{Duration, Instant}};
+use std::{fs, io::{BufReader, BufWriter, Read, Write}, path::Path};
 
 use crate::{
     ac3_timeline_from_frames, assemble_interleaved_track_to_writer, assemble_selected_track_to_writer, demux_pid, find_ac3_candidates,
@@ -974,16 +974,13 @@ pub fn build_playlist_candidates(
     } else {
         Some(TrueHdStreamValidator::new_all_presentations()?)
     };
-    let mut validation_elapsed = Duration::ZERO;
     let truehd_assembly_report = {
         let mut writer = BufWriter::new(truehd_temp.as_file_mut());
         let report = assemble_selected_track_to_writer(
             &truehd_timelines, &truehd_plan, &mut writer,
             |chunk| {
                 if let Some(validator) = validator.as_mut() {
-                    let started = Instant::now();
                     validator.push_bytes(chunk)?;
-                    validation_elapsed += started.elapsed();
                 }
                 Ok(())
             },
@@ -1004,7 +1001,6 @@ pub fn build_playlist_candidates(
             report.parse_errors, report.decode_errors);
     }
     if truehd_validation.as_ref().is_some_and(|report| report.lossless_check_mismatch_count > 0) {
-        let repair_started = Instant::now();
         truehd_repair_summary = Some(
             repair_truehd_file(truehd_temp.path())
                 .context("repairing TrueHD restart-header lossless checks")?
@@ -1027,7 +1023,6 @@ pub fn build_playlist_candidates(
             "repaired TrueHD output still has {} lossless-check mismatches",
             final_report.lossless_check_mismatch_count);
         truehd_validation = Some(final_report);
-        validation_elapsed += repair_started.elapsed();
     }
 
     let truehd_output_validation_performed = truehd_validation.is_some();
