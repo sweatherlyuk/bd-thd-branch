@@ -191,6 +191,8 @@ fn parse_probe_json(value: &Value, expected_pid: u16) -> Result<ClipVideoProbe> 
             .or_else(|| Some(count_for_stream(packet_entries))),
         whole_clip_frame_count: json_i128(stream.get("nb_read_frames")).and_then(|v| u64::try_from(v).ok())
             .or_else(|| Some(count_for_stream(frame_entries))),
+        ts_packet_count: None,
+        pes_count: None,
         packets, frames,
     })
 }
