@@ -17,6 +17,8 @@ pub struct CodecTiming {
     pub frame_duration_90khz_subticks: Option<i64>,
     pub provenance: Option<String>,
     pub fixed_cadence: bool,
+    /// Whether each detected access unit is a complete progressive frame, not a field.
+    pub picture_units_are_frames: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -173,8 +175,20 @@ fn avc_sps_timing(data: &[u8], nal: Nal) -> Option<CodecTiming> {
     if !frame_mbs_only { b.flag()?; }
     b.flag()?;
     if b.flag()? { b.ue()?; b.ue()?; b.ue()?; b.ue()?; }
-    if !frame_mbs_only { return Some(CodecTiming { provenance: Some("AVC_interlaced_or_field_picture_cadence_not_yet_resolved".into()), ..CodecTiming::default() }); }
-    if b.flag()? { avc_vui_timing(&mut b) } else { Some(CodecTiming::default()) }
+    if !frame_mbs_only {
+        return Some(CodecTiming {
+            provenance: Some("AVC_interlaced_or_field_picture_cadence_not_yet_resolved".into()),
+            picture_units_are_frames: Some(false),
+            ..CodecTiming::default()
+        });
+    }
+    if b.flag()? {
+        let mut timing = avc_vui_timing(&mut b)?;
+        timing.picture_units_are_frames = Some(true);
+        Some(timing)
+    } else {
+        Some(CodecTiming { picture_units_are_frames: Some(true), ..CodecTiming::default() })
+    }
 }
 
 fn mpeg2_timing(data: &[u8], nals: &[Nal]) -> Option<CodecTiming> {
@@ -206,7 +220,7 @@ fn mpeg2_timing(data: &[u8], nals: &[Nal]) -> Option<CodecTiming> {
             picture_coding_extensions += 1;
             b.skip(16 + 2)?;
             if b.read(2)? != 3 {
-                return Some(CodecTiming { provenance: Some("MPEG2_field_picture_timing_not_yet_resolved".into()), ..CodecTiming::default() });
+                return Some(CodecTiming { provenance: Some("MPEG2_field_picture_timing_not_yet_resolved".into()), picture_units_are_frames: Some(false), ..CodecTiming::default() });
             }
         }
     }
@@ -216,7 +230,7 @@ fn mpeg2_timing(data: &[u8], nals: &[Nal]) -> Option<CodecTiming> {
     let rate_gcd = gcd(u64::from(num), u64::from(den));
     let duration = (90_000i128 * i128::from(den) * 1_568 + i128::from(num)/2) / i128::from(num);
     Some(CodecTiming { frame_rate: Some(format!("{}/{}",u64::from(num)/rate_gcd,u64::from(den)/rate_gcd)),
-        frame_duration_90khz_subticks: i64::try_from(duration).ok(), provenance: Some("MPEG2_sequence_header_and_extension_frame_rate".into()), fixed_cadence: true })
+        frame_duration_90khz_subticks: i64::try_from(duration).ok(), provenance: Some("MPEG2_sequence_header_and_extension_frame_rate".into()), fixed_cadence: true, picture_units_are_frames: Some(true) })
 }
 
 fn hevc_skip_profile_tier_level(b: &mut Bits, max_sub_layers: usize) -> Option<()> {
@@ -261,20 +275,22 @@ fn hevc_vui_timing(b: &mut Bits) -> Option<CodecTiming> {
     let field_seq = b.flag()?;
     b.flag()?;
     if b.flag()? { for _ in 0..4 { b.ue()?; } }
-    if !b.flag()? { return Some(CodecTiming::default()); }
+    if !b.flag()? {
+        return Some(CodecTiming { picture_units_are_frames: Some(!field_seq), ..CodecTiming::default() });
+    }
     let num_units = b.read(32)? as u32;
     let time_scale = b.read(32)? as u32;
     if field_seq {
-        return Some(CodecTiming { provenance: Some("HEVC_field_sequence_timing_not_yet_resolved".into()), ..CodecTiming::default() });
+        return Some(CodecTiming { provenance: Some("HEVC_field_sequence_timing_not_yet_resolved".into()), picture_units_are_frames: Some(false), ..CodecTiming::default() });
     }
     let poc_proportional = b.flag()?;
     if !poc_proportional {
-        return Some(CodecTiming { provenance: Some("HEVC_VUI_timing_without_POC_proportional_cadence".into()), ..CodecTiming::default() });
+        return Some(CodecTiming { provenance: Some("HEVC_VUI_timing_without_POC_proportional_cadence".into()), picture_units_are_frames: Some(true), ..CodecTiming::default() });
     }
     let ticks = b.ue()?.checked_add(1)?;
     let (rate, duration) = ratio_timing(num_units, time_scale, ticks)?;
     Some(CodecTiming { frame_rate: Some(rate), frame_duration_90khz_subticks: Some(duration),
-        provenance: Some("HEVC_SPS_VUI_POC_proportional_timing".into()), fixed_cadence: true })
+        provenance: Some("HEVC_SPS_VUI_POC_proportional_timing".into()), fixed_cadence: true, picture_units_are_frames: Some(true) })
 }
 fn hevc_sps_timing(data: &[u8], nal: Nal) -> Option<CodecTiming> {
     let mut b = Bits::from_ebsp(&data[nal.payload + 2..nal.end]);
