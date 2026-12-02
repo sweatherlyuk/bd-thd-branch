@@ -11,7 +11,7 @@ use crate::{
     ac3_timeline_from_frames, assemble_interleaved_track_to_writer, assemble_selected_track_to_writer, demux_pid, find_ac3_candidates,
     plan_playlist_frames, repair_truehd_file, scan_disc_folder, split_mixed_clip_for_playitem, TrueHdStreamValidator,
     trim_playitem_timeline, truehd_timeline_from_frames, AssembledTrackReport,
-    DiscScanReport, InterleavedTrackReport, PlaylistFrameSelectionPlan, PlayItemFrameSelection,
+    DiscScanReport, PlaylistFrameSelectionPlan, PlayItemFrameSelection,
     ConnectionPlanEntry, PTS_SUBTICKS_PER_TICK,
 };
 
@@ -315,8 +315,6 @@ pub struct PlaylistBuildReport {
     pub ac3_decode_check: Option<CodecDecodeCheck>,
     pub truehd_timeline_continuity: TimelineContinuityCheck,
     pub ac3_timeline_continuity: Option<TimelineContinuityCheck>,
-    pub truehd_mkvmerge_sync_ms: f64,
-    pub ac3_mkvmerge_sync_ms: Option<f64>,
     pub warning: String,
 }
 
@@ -812,16 +810,6 @@ fn write_truehd_branch_timing_csv(
     fs::write(path, csv).with_context(|| format!("writing {}", path.display()))
 }
 
-fn sync_ms(report: &AssembledTrackReport) -> f64 {
-    report.initial_offset_90khz_subticks as f64
-        / (90.0 * PTS_SUBTICKS_PER_TICK as f64)
-}
-
-fn interleaved_sync_ms(report: &InterleavedTrackReport) -> f64 {
-    report.initial_offset_90khz_subticks as f64
-        / (90.0 * PTS_SUBTICKS_PER_TICK as f64)
-}
-
 /// Remove abandoned temporary work directories from earlier interrupted runs.
 /// Only direct child directories with our private prefix are eligible for removal.
 fn cleanup_stale_work_directories(output_dir: &Path) -> Result<usize> {
@@ -1043,10 +1031,6 @@ pub fn build_playlist_candidates(
     }
 
     let truehd_output_validation_performed = truehd_validation.is_some();
-    let truehd_output_validation_elapsed_ms = truehd_validation.as_ref().map(|_| {
-        u64::try_from(validation_elapsed.as_millis()).unwrap_or(u64::MAX)
-    });
-
     let (ac3_assembly_report, ac3_output_path, ac3_crc_valid, ac3_temp) =
         if let Some(plan) = ac3_plan.as_ref() {
             let path = output_dir.join("playlist.ac3");
@@ -1130,8 +1114,6 @@ pub fn build_playlist_candidates(
         ac3_output_path.as_ref().map(|path| decode_ac3_natively(path))
     } else { None };
 
-    let truehd_sync = sync_ms(&truehd_assembly_report);
-    let ac3_sync = ac3_assembly_report.as_ref().map(sync_ms);
     let truehd_output = write_separate.then(|| truehd_output_path.display().to_string());
     let ac3_output = if write_separate {
         ac3_output_path.as_ref().filter(|_| ac3_assembly_report.is_some())
@@ -1162,8 +1144,6 @@ pub fn build_playlist_candidates(
         ac3_decode_check,
         truehd_timeline_continuity,
         ac3_timeline_continuity,
-        truehd_mkvmerge_sync_ms: truehd_sync,
-        ac3_mkvmerge_sync_ms: ac3_sync,
         warning: "PCM duplicate detection removes only confirmed duplicate TrueHD boundary AUs; retained AU bytes and embedded timing fields are not retimed. Reference-disc and player interoperability have not yet been validated.".to_string(),
     })
 }
