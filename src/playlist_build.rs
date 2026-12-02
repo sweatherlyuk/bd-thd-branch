@@ -461,6 +461,31 @@ fn pcm_duplicate_match(a: &TrueHdPcmFrameEdge, b: &TrueHdPcmFrameEdge) -> bool {
 /// decoded-PCM duplicate detection. Prefer dropping the outgoing copy, as MLP
 /// does, but never remove a major-sync AU. If the outgoing copy is a major sync,
 /// the incoming copy may be removed only when it is not a major sync either.
+fn initial_truehd_selection_plan(
+    timelines: &[crate::PlayItemAudioTimeline],
+) -> Result<PlaylistFrameSelectionPlan> {
+    ensure!(!timelines.is_empty(), "no TrueHD PlayItem timelines supplied");
+    Ok(PlaylistFrameSelectionPlan {
+        play_items: timelines.iter().map(|timeline| PlayItemFrameSelection {
+            clip_id: timeline.clip_id.clone(),
+            play_item_index: timeline.play_item_index,
+            selected_frame_indices: (0..timeline.frames.len()).collect(),
+            dropped_frame_indices: Vec::new(),
+        }).collect(),
+        connections: timelines.windows(2).enumerate().map(|(index, pair)| {
+            Ok(ConnectionPlanEntry {
+                outgoing_play_item: index + 1,
+                incoming_play_item: index + 2,
+                connection_condition: pair[1].connection_condition
+                    .context("incoming PlayItem has no MPLS connection-condition metadata")?,
+                selection: None,
+            })
+        }).collect::<Result<Vec<_>>>()?,
+        total_excess_before_90khz_subticks: 0,
+        total_excess_after_90khz_subticks: 0,
+    })
+}
+
 fn apply_pcm_duplicate_selection(
     timelines: &[crate::PlayItemAudioTimeline],
     edges: &[Vec<TrueHdPcmFrameEdge>],
@@ -936,23 +961,7 @@ pub fn build_playlist_candidates(
 
     // TrueHD selection is exclusively PCM-duplicate based. No duration-excess
     // accumulator or timestamp adjustment participates in these decisions.
-    let mut truehd_plan = PlaylistFrameSelectionPlan {
-        play_items: truehd_timelines.iter().map(|timeline| PlayItemFrameSelection {
-            clip_id: timeline.clip_id.clone(),
-            play_item_index: timeline.play_item_index,
-            selected_frame_indices: (0..timeline.frames.len()).collect(),
-            dropped_frame_indices: Vec::new(),
-        }).collect(),
-        connections: truehd_timelines.windows(2).enumerate().map(|(index, pair)| ConnectionPlanEntry {
-            outgoing_play_item: index + 1,
-            incoming_play_item: index + 2,
-            connection_condition: pair[1].connection_condition
-                .expect("PlayItem connection metadata was populated from MPLS"),
-            selection: None,
-        }).collect(),
-        total_excess_before_90khz_subticks: 0,
-        total_excess_after_90khz_subticks: 0,
-    };
+    let mut truehd_plan = initial_truehd_selection_plan(&truehd_timelines)?;
     let duplicate_truehd_aus_removed = apply_pcm_duplicate_selection(
         &truehd_timelines, &truehd_pcm_edges, &truehd_internal_ranges, &mut truehd_plan,
     )?;
@@ -1322,7 +1331,10 @@ pub fn build_playlist_timing_diagnostics(
         });
     }
 
-    let truehd_plan = plan_playlist_frames(&truehd_timelines, 0)?;
+    let mut truehd_plan = initial_truehd_selection_plan(&truehd_timelines)?;
+    let duplicate_truehd_aus_removed = apply_pcm_duplicate_selection(
+        &truehd_timelines, &truehd_pcm_edges, &truehd_internal_ranges, &mut truehd_plan,
+    )?;
     let ac3_plan = if ac3_presence.unwrap_or(false) {
         Some(plan_playlist_frames(&ac3_timelines, 0)?)
     } else {
