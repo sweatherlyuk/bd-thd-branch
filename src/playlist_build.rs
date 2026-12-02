@@ -505,6 +505,16 @@ fn apply_pcm_duplicate_selection(
 ) -> Result<usize> {
     ensure!(timelines.len() == plan.play_items.len(), "TrueHD timeline/plan counts differ");
     ensure!(source_ranges.len() == timelines.len(), "TrueHD source-range/timeline counts differ");
+    for (index, timeline) in timelines.iter().enumerate() {
+        ensure!(timeline.frames.len() >= 2, "PlayItem {} has fewer than two TrueHD AUs", index + 1);
+        if index > 0 {
+            let condition = timeline.connection_condition
+                .with_context(|| format!("PlayItem {} has no connection-condition metadata", index + 1))?;
+            ensure!(condition == 5 || condition == 6,
+                "PlayItem {} has unsupported/non-seamless connection condition {}; refusing to flatten it",
+                index + 1, condition);
+        }
+    }
     let mut removed = 0usize;
 
     for (selection, timeline) in plan.play_items.iter_mut().zip(timelines) {
@@ -1046,7 +1056,7 @@ pub fn build_playlist_candidates(
         connections: truehd_timelines.windows(2).enumerate().map(|(index, pair)| ConnectionPlanEntry {
             outgoing_play_item: index + 1,
             incoming_play_item: index + 2,
-            connection_condition: pair[1].connection_condition.unwrap_or(0),
+            connection_condition: pair[1].connection_condition.expect("connection metadata validated before planning"),
             selection: None,
         }).collect(),
         total_excess_before_90khz_subticks: 0,
