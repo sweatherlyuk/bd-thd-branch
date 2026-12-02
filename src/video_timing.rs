@@ -433,6 +433,27 @@ pub fn write_boundaries_csv(report: &VideoTimingReport, path: &Path) -> Result<(
     writer.flush().with_context(|| format!("flushing {}", path.display()))?;
     Ok(())
 }
+
+/// Write every source video PES timestamp and its elementary-stream byte range.
+pub fn write_pes_csv(report: &VideoTimingReport, path: &Path) -> Result<()> {
+    use std::io::Write;
+    let file = std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
+    let mut writer = std::io::BufWriter::new(file);
+    writeln!(writer, "play_item_index,clip_id,video_pid,mpls_in_time_45khz,mpls_out_time_45khz,pes_index,elementary_start,elementary_end,pts_90khz,unwrapped_pts_90khz")?;
+    for item in &report.play_items {
+        for pes in &item.video_pes_timestamps {
+            writeln!(writer, "{},{},{},{},{},{},{},{},{},{}",
+                item.play_item_index, item.clip_id, item.video_pid.map(|v| v.to_string()).unwrap_or_default(),
+                item.mpls_in_time_45khz, item.mpls_out_time_45khz, pes.pes_index,
+                pes.elementary_start, pes.elementary_end,
+                pes.pts_90khz.map(|v| v.to_string()).unwrap_or_default(),
+                pes.unwrapped_pts_90khz.map(|v| v.to_string()).unwrap_or_default())?;
+        }
+    }
+    writer.flush().with_context(|| format!("flushing {}", path.display()))?;
+    Ok(())
+}
+
 fn opt<T: std::fmt::Display>(value: Option<T>) -> String {
     value.map(|v| v.to_string()).unwrap_or_default()
 }
