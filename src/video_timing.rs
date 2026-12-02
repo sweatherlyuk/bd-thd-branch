@@ -174,18 +174,42 @@ fn parse_probe_json(value: &Value, expected_pid: u16) -> Result<ClipVideoProbe> 
         packets, frames,
     })
 }
-fn probe_clip(path: &Path, pid: u16) -> Result<ClipVideoProbe> {
-    let output = Command::new("ffprobe")
-        .args(["-v", "error", "-select_streams", "v", "-show_streams", "-show_packets", "-show_frames",
-            "-count_packets", "-count_frames", "-show_entries",
-            "stream=index,id,codec_type,codec_name,r_frame_rate,avg_frame_rate,time_base,nb_read_packets,nb_read_frames:packet=stream_index,pts,duration:frame=stream_index,best_effort_timestamp,pts,pkt_duration",
-            "-of", "json"])
-        .arg(path).output().with_context(|| format!("invoking ffprobe for {}", path.display()))?;
-    anyhow::ensure!(output.status.success(), "ffprobe failed for {}: {}",
-        path.display(), String::from_utf8_lossy(&output.stderr).trim());
-    let value: Value = serde_json::from_slice(&output.stdout)
-        .with_context(|| format!("parsing ffprobe JSON for {}", path.display()))?;
-    parse_probe_json(&value, pid)
+fn probe_clip(path: &Path, pid: u16, coding_type: u8) -> Result<ClipVideoProbe> {
+    use crate::native_video::{access_units, VideoCodec};
+    let codec = match coding_type {
+        0x02 => VideoCodec::Mpeg2,
+        0x1b => VideoCodec::Avc,
+        0x24 => VideoCodec::Hevc,
+        other => anyhow::bail!("unsupported MPLS primary-video coding_type 0x{other:02x}"),
+    };
+    let bytes = std::fs::read(path).with_context(|| format!("reading video clip {}", path.display()))?;
+    let (es, demux) = crate::demux_pid(&bytes, pid, 0)
+        .with_context(|| format!("native TS/PES demux of video PID 0x{pid:04x}"))?;
+    let ranges = access_units(&es, codec);
+    let packets = demux.pes_segments.iter().filter_map(|segment| {
+        let pts = i64::try_from(i128::from(segment.unwrapped_pts_90khz?) * 1_568).ok()?;
+        Some(TimedVideoUnit { pts_subticks: pts, duration_subticks: 0, pts_provenance: "PES_PTS".to_owned() })
+    }).collect::<Vec<_>>();
+    // PES PTS anchors only the first AU beginning in that PES.
+    let mut frames = Vec::new();
+    for segment in &demux.pes_segments {
+        let Some(raw_pts) = segment.unwrapped_pts_90khz else { continue; };
+        if ranges.iter().any(|unit| unit.start as u64 >= segment.elementary_start
+            && (unit.start as u64) < segment.elementary_end) {
+            if let Ok(pts_subticks) = i64::try_from(i128::from(raw_pts) * 1_568) {
+                frames.push(TimedVideoUnit { pts_subticks, duration_subticks: 0,
+                    pts_provenance: "PES_PTS_anchor_for_first_AU_in_PES".to_owned() });
+            }
+        }
+    }
+    frames.sort_by_key(|unit| unit.pts_subticks);
+    Ok(ClipVideoProbe {
+        codec_name: Some(match codec { VideoCodec::Avc => "h264", VideoCodec::Hevc => "hevc", VideoCodec::Mpeg2 => "mpeg2video" }.to_owned()),
+        frame_rate: None, frame_duration_subticks: None,
+        whole_clip_packet_count: Some(demux.pes_packets),
+        whole_clip_frame_count: Some(ranges.len() as u64),
+        packets, frames,
+    })
 }
 fn empty_item(item: &crate::DiscPlayItemReport, pid: Option<u16>, status: &str,
     detail: Option<String>, start: i64) -> VideoPlayItemDiagnostic {
@@ -302,25 +326,30 @@ fn build_boundaries(items: &[VideoPlayItemDiagnostic]) -> Vec<VideoBoundaryDiagn
 
 /// Probe failures are reported but do not abort audio reconstruction. Repeated clips are cached.
 pub fn collect(items: &[crate::DiscPlayItemReport]) -> VideoTimingReport {
-    let mut cache: HashMap<(String, u16), std::result::Result<ClipVideoProbe, String>> = HashMap::new();
+    let mut cache: HashMap<(String, u16, u8), std::result::Result<ClipVideoProbe, String>> = HashMap::new();
     let mut diagnostics = Vec::with_capacity(items.len());
     let mut playlist_start = 0i64;
     let mut mlp_start: Option<i64> = Some(0);
     for item in items {
         let pids = &item.playlist_primary_video_pids;
+        let coding_types = &item.playlist_primary_video_coding_types;
         let diagnostic = if pids.len() != 1 {
             empty_item(item, pids.first().copied(), "primary_video_pid_ambiguous",
                 Some(format!("MPLS STN reports {} primary-video PIDs; expected exactly one", pids.len())), playlist_start)
+        } else if coding_types.len() != 1 {
+            empty_item(item, pids.first().copied(), "primary_video_codec_ambiguous",
+                Some(format!("MPLS STN reports {} primary-video coding types; expected exactly one", coding_types.len())), playlist_start)
         } else {
             let pid = pids[0];
-            let key = (item.stream_path.clone(), pid);
+            let coding_type = coding_types[0];
+            let key = (item.stream_path.clone(), pid, coding_type);
             let result = cache.entry(key).or_insert_with(||
-                probe_clip(Path::new(&item.stream_path), pid).map_err(|error| format!("{error:#}"))
+                probe_clip(Path::new(&item.stream_path), pid, coding_type).map_err(|error| format!("{error:#}"))
             ).clone();
             match result {
                 Ok(probe) => diagnostic_for_item(item, pid, &probe, playlist_start),
                 Err(error) => empty_item(item, Some(pid),
-                    if error.contains("No such file") || error.contains("not found") { "ffprobe_unavailable" } else { "probe_failed" },
+                    if error.contains("No such file") || error.contains("not found") { "video_source_unavailable" } else { "native_video_parse_failed" },
                     Some(error), playlist_start),
             }
         };
@@ -342,8 +371,8 @@ pub fn collect(items: &[crate::DiscPlayItemReport]) -> VideoTimingReport {
     }
     let boundaries = build_boundaries(&diagnostics);
     VideoTimingReport {
-        note: "ffprobe inspects the MPLS primary-video PID. whole_clip_video_packet_count is the full M2TS packet count used for comparison with MLP's packet-count-based timing calculation; selected_video_packet_count and selected_decoded_frame_count are restricted to PTS in the PlayItem [IN, OUT) range. mlp_segment_duration and mlp_segment_start reproduce MLP's whole-clip packet-count times frame-duration accumulation; compare these with MPLS-mapped starts to see how its synthetic timeline differs. First/last frame PTS values are clip-local; provenance distinguishes frame PTS from best-effort inferred timestamps; *_playlist_* values map them through cumulative MPLS durations. Gap/overlap is incoming first-frame PTS minus outgoing last-frame presentation end (positive=gap, negative=overlap). Grid alignment checks the nominal incoming PlayItem start against the first decoded frame's constant-rate grid and is unknown when timing/rates are unavailable or differ. All PTS/duration integers are 1/1568 of a 90 kHz tick. Diagnostic only; audio selection is unchanged.".to_owned(),
-        probe: "ffprobe -show_packets -show_frames -count_packets -count_frames".to_owned(),
+        note: "Native Rust TS/PES demux and codec access-unit boundary scan. whole_clip_video_packet_count reports PES packet count (not TS packets or decoded frames); whole_clip_decoded_frame_count reports parsed coded-picture access units. A PES PTS is a PES-level anchor and is not an independently parsed picture timestamp. Frame rate, picture duration, and frame-grid alignment remain unknown until codec picture-timing syntax is parsed. MPLS IN/OUT values are clip-local 45 kHz ticks; PTS values are in 1/1568 of a 90 kHz tick. Diagnostic only; audio selection is unchanged.".to_owned(),
+        probe: "native Rust TS/PES demux + AVC/HEVC/MPEG-2 access-unit scanner".to_owned(),
         play_items: diagnostics, boundaries,
     }
 }
