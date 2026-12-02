@@ -26,13 +26,13 @@ enum Command {
         #[arg(long)]
         skip_output_file_validation: bool,
     },
-    /// Generate source video, audio, internal-clock and A/V timing reports only.
-    GenerateTimings {
+    /// Diagnose source video, audio, internal-clock and A/V timing.
+    Diagnose {
         /// Root of the extracted Blu-ray disc or BDMV folder.
         disc_root: PathBuf,
         /// Explicit playlist number, MPLS filename, or path.
         playlist: PathBuf,
-        /// Destination for JSON/CSV timing reports.
+        /// Destination for diagnostic JSON/CSV reports.
         #[arg(short, long)]
         output_dir: PathBuf,
     },
@@ -85,10 +85,10 @@ fn run()->Result<()> {
             }
             println!("{}",report.warning);
         }
-        Command::GenerateTimings{disc_root,playlist,output_dir}=>{
+        Command::Diagnose{disc_root,playlist,output_dir}=>{
             let playlist=resolve_playlist_argument(&disc_root,&playlist);
             let report=build_playlist_timing_diagnostics(&disc_root,&playlist,&output_dir)
-                .with_context(||format!("generating timing reports for {}",playlist.display()))?;
+                .with_context(||format!("diagnosing playlist {}",playlist.display()))?;
             println!("Playlist: {}",playlist.display());
             println!("PlayItems: {}",report.play_item_count);
             println!("TrueHD access units: {}",report.truehd_access_unit_count);
@@ -113,7 +113,7 @@ mod tests {
     use super::*;
     #[test] fn only_two_commands_are_exposed(){
         let help=Cli::try_parse_from(["bd-thd-branch","--help"]).unwrap_err().to_string();
-        for word in ["process","generate-timings"] {assert!(help.contains(word));}
+        for word in ["process","diagnose"] {assert!(help.contains(word));}
         for word in ["analyse","split-clip","inspect","demux","validate-plan"] {assert!(!help.contains(word));}
     }
     #[test] fn process_requires_audio_layout(){
@@ -134,7 +134,7 @@ mod tests {
         match c.command {Command::Process{skip_output_file_validation,..}=>assert!(skip_output_file_validation),_=>panic!()}
     }
     #[test] fn timing_command_is_named_generate_timings(){
-        let c=Cli::try_parse_from(["bd-thd-branch","generate-timings","/disc","00800","--output-dir","timings"]).unwrap();
-        assert!(matches!(c.command,Command::GenerateTimings{..}));
+        let c=Cli::try_parse_from(["bd-thd-branch","diagnose","/disc","00800","--output-dir","timings"]).unwrap();
+        assert!(matches!(c.command,Command::Diagnose{..}));
     }
 }
