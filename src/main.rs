@@ -113,6 +113,22 @@ mod cli_tests {
     }
 
     #[test]
+    fn timings_command_accepts_explicit_playlist_and_output_directory() {
+        let cli = Cli::try_parse_from([
+            "bd-thd-branch", "timings", "/disc", "00800", "--output-dir", "timing-output",
+        ]).unwrap();
+        match cli.command {
+            Command::Timings { disc_root, playlist, output_dir, pes_prefix } => {
+                assert_eq!(disc_root, PathBuf::from("/disc"));
+                assert_eq!(playlist, PathBuf::from("00800"));
+                assert_eq!(output_dir, PathBuf::from("timing-output"));
+                assert_eq!(pes_prefix, 0);
+            }
+            _ => panic!("expected timings command"),
+        }
+    }
+
+    #[test]
     fn process_requires_audio_layout() {
         let error = Cli::try_parse_from(process_args()).unwrap_err();
         assert!(error.to_string().contains("--audio-layout"));
