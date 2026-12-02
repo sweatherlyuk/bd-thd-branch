@@ -123,6 +123,11 @@ mod tests {
         let e=Cli::try_parse_from(["bd-thd-branch","process","/disc","00800","--output-dir","out"]).unwrap_err().to_string();
         assert!(e.contains("--audio-layout"));
     }
+    #[test] fn removed_debug_json_and_pes_prefix_flags_are_not_exposed(){
+        let help=Cli::try_parse_from(["bd-thd-branch","process","--help"]).unwrap_err().to_string();
+        assert!(help.contains("--audio-layout"));
+        for flag in ["--debug","--json","--pes-prefix"] { assert!(!help.contains(flag)); }
+    }
     #[test] fn validation_is_enabled_by_default(){
         let c=Cli::try_parse_from(["bd-thd-branch","process","/disc","00800","--output-dir","out","--audio-layout","separate"]).unwrap();
         match c.command {Command::Process{skip_output_file_validation,..}=>assert!(!skip_output_file_validation),_=>panic!()}
