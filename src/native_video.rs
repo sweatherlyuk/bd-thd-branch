@@ -356,7 +356,7 @@ mod tests {
     #[test]
     fn parses_mpeg2_23976_sequence_rate() {
         // Sequence header followed by a frame-picture coding extension (picture_structure=3).
-        let es = [0,0,1,0xb3,0,0,0,1, 0,0,1,0xb5,0x80,0,0,0,0,0,0];
+        let es = [0,0,1,0xb3,0x12,0x34,0x56,0x71, 0,0,1,0xb5,0x80,0,0x03];
         let timing = codec_timing(&es, VideoCodec::Mpeg2);
         assert_eq!(timing.frame_rate.as_deref(), Some("24000/1001"));
         assert_eq!(timing.frame_duration_90khz_subticks, Some(5_885_880));
