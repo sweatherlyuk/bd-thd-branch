@@ -1,7 +1,8 @@
-//! One-command candidate playlist track builder.
+//! Playlist-level TrueHD and AC-3 stream construction.
 //!
-//! Produces separate, interleaved, or both candidate elementary-stream layouts.
-//! It repairs PCM-derived restart-header checks in the unpublished candidate and validates the rewritten output; reference/player correctness remains separate.
+//! TrueHD branch selection is based on decoded PCM duplicate detection. Retained
+//! compressed access units are copied unchanged; lossless-check repair and output
+//! validation run before the candidate elementary stream is published.
 
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -826,7 +827,6 @@ fn cleanup_stale_work_directories(output_dir: &Path) -> Result<usize> {
 
 
 /// Build playlist-level candidate elementary streams for an explicitly selected MPLS.
-/// Intermediate diagnostics are retained only when `debug` is true.
 /// Final assembled-stream validation runs by default; `skip_output_file_validation` opts out.
 pub fn build_playlist_candidates(
     disc_root: &Path,
