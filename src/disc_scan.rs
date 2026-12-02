@@ -442,7 +442,7 @@ pub fn scan_disc_folder(disc_root: &Path, supplied_playlist: &Path) -> Result<Di
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ClpiStcSequence;
+    use crate::{ClpiStcSequence, EpCoarseEntry, EpFineEntry};
 
     fn stc(spn: u32, start: u32, end: u32) -> ClpiStcSequence {
         ClpiStcSequence {
