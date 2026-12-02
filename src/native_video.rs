@@ -114,7 +114,7 @@ mod tests {
     #[test]
     fn counts_avc_first_mb_zero_slices_as_picture_starts() {
         // Annex-B, type-1 slice, first_mb_in_slice=ue(0) then slice_type=ue(0).
-        let es = [0,0,1,0x41,0xC0, 0,0,1,0x41,0x40];
+        let es = [0,0,1,0x41,0xC0, 0,0,1,0x41,0x80];
         assert_eq!(access_units(&es, VideoCodec::Avc).len(), 2);
     }
 
