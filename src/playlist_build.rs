@@ -313,41 +313,6 @@ pub struct PlaylistBuildReport {
 }
 
 
-fn audio_timing_rows(
-    codec: &str,
-    timelines: &[crate::PlayItemAudioTimeline],
-    plan: &PlaylistFrameSelectionPlan,
-) -> Vec<serde_json::Value> {
-    let mut rows = Vec::new();
-    for (item_index, timeline) in timelines.iter().enumerate() {
-        let selected = plan.play_items.get(item_index)
-            .map(|item| item.selected_frame_indices.as_slice()).unwrap_or(&[]);
-        for (frame_index, frame) in timeline.frames.iter().enumerate() {
-            rows.push(serde_json::json!({
-                "codec": codec,
-                "play_item_index": timeline.play_item_index,
-                "clip_id": timeline.clip_id,
-                "mpls_in_time_45khz": timeline.in_time_45khz,
-                "mpls_out_time_45khz": timeline.out_time_45khz,
-                "access_unit_index": frame_index,
-                "source_elementary_offset": frame.source_offset,
-                "byte_length": frame.byte_len,
-                "pts_90khz_subticks": frame.pts_90khz_subticks,
-                "duration_90khz_subticks": frame.duration_90khz_subticks,
-                "containing_pes_pts_90khz": frame.containing_pes_pts_90khz,
-                "containing_pes_unwrapped_pts_90khz": frame.containing_pes_unwrapped_pts_90khz,
-                "pts_provenance": frame.pts_provenance,
-                "pts_anchor_pes_index": frame.pts_anchor_pes_index,
-                "pts_anchor_elementary_offset": frame.pts_anchor_elementary_offset,
-                "pts_anchor_unwrapped_90khz": frame.pts_anchor_unwrapped_90khz,
-                "pts_anchor_frame_delta": frame.pts_anchor_frame_delta,
-                "selected_for_output": selected.contains(&frame_index),
-            }));
-        }
-    }
-    rows
-}
-
 fn csv_field(value: &str) -> String {
     format!("\"{}\"", value.replace('"', "\"\""))
 }
