@@ -285,6 +285,80 @@ pub fn write_boundaries_csv(report: &TrueHdInternalTimingReport, path: &Path) ->
     std::fs::write(path, csv).with_context(|| format!("writing {}", path.display()))
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modular_delta_handles_16_bit_wrap_without_false_backward_jump() {
+        assert_eq!(signed_modular_delta(0x0018, 0xfff0), 40);
+        assert_eq!(signed_modular_delta(0xfff0, 0x0018), -40);
+    }
+
+    #[test]
+    fn major_sync_sample_progression_wraps_expected_output_clock() {
+        let item = DiscPlayItemReport {
+            index: 1,
+            clip_id: "00001".to_owned(),
+            in_time_45khz: 0,
+            out_time_45khz: 100,
+            connection_condition: 5,
+            stream_path: String::new(),
+            stream_exists: true,
+            stream_bytes: None,
+            clpi_path: String::new(),
+            clpi_exists: true,
+            clpi_bytes: None,
+            clpi_program_count: None,
+            playlist_truehd_pids: Vec::new(),
+            clpi_truehd_pids: Vec::new(),
+            matched_truehd_pids: Vec::new(),
+            playlist_primary_video_pids: Vec::new(),
+            playlist_primary_video_coding_types: Vec::new(),
+            atc_start_spn: None,
+            stc_start_spn: None,
+            stc_end_spn: None,
+            stc_presentation_range_45khz: None,
+            ep_map_pids: Vec::new(),
+            ep_map_streams: Vec::new(),
+            truehd_ep_lookups: Vec::new(),
+            ep_map_error: None,
+            clpi_error: None,
+        };
+        let ranges = vec![
+            TrueHdRange {
+                major_sync: true,
+                input_timing_16: Some(0xfff0),
+                decoded_samples: Some(40),
+                restart_output_timings: vec![crate::audio_split::TrueHdRestartTiming {
+                    presentation_index: 0,
+                    block_index: 0,
+                    restart_sync_word: 0x31ea,
+                    output_timing_16: 0xfff8,
+                }],
+                ..Default::default()
+            },
+            TrueHdRange {
+                input_timing_16: Some(0x0018),
+                decoded_samples: Some(40),
+                restart_output_timings: vec![crate::audio_split::TrueHdRestartTiming {
+                    presentation_index: 0,
+                    block_index: 0,
+                    restart_sync_word: 0x31ea,
+                    output_timing_16: 0x0020,
+                }],
+                ..Default::default()
+            },
+        ];
+        let report = build_item(&item, &ranges);
+        assert_eq!(report.access_units[1].input_delta_mod_65536, Some(40));
+        assert_eq!(report.access_units[1].input_delta_minus_expected_samples, Some(0));
+        assert_eq!(report.access_units[1].expected_output_timing_16, Some(0x0020));
+        assert_eq!(report.access_units[1].restart_output_delta_from_expected, vec![Some(0)]);
+        assert!(!report.access_units[1].branch_point_candidate);
+    }
+}
+
 fn opt<T: std::fmt::Display>(value: Option<T>) -> String {
     value.map(|value| value.to_string()).unwrap_or_default()
 }
