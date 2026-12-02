@@ -777,18 +777,11 @@ pub fn build_playlist_candidates(
     // The assembler reads source byte ranges back from disk. Keep temporary
     // elementary payloads alive until every selected track has been assembled,
     // but do not leave them in the user's output directory unless --debug is set.
-    let temporary_working_directory = if debug {
-        None
-    } else {
-        Some(tempfile::Builder::new()
-            .prefix(".bd-thd-branch-work-")
-            .tempdir_in(output_dir)
-            .context("creating temporary processing directory")?)
-    };
-    let working_dir = temporary_working_directory
-        .as_ref()
-        .map(|directory| directory.path())
-        .unwrap_or(output_dir);
+    let temporary_working_directory = tempfile::Builder::new()
+        .prefix(".bd-thd-branch-work-")
+        .tempdir_in(output_dir)
+        .context("creating temporary processing directory")?;
+    let working_dir = temporary_working_directory.path();
 
     let mut truehd_timelines = Vec::with_capacity(scan.items.len());
     let mut ac3_timelines = Vec::with_capacity(scan.items.len());
@@ -822,9 +815,9 @@ pub fn build_playlist_candidates(
 
         let stem = format!("{:03}-clip-{}-pid-{:04x}", item.index, item.clip_id, pid);
         let es_path = working_dir.join(format!("{stem}.es"));
-        let pes_report_path = output_dir.join(format!("{stem}.pes.json"));
-        let item_report_path = output_dir.join(format!("{stem}.item.json"));
-        let split_report_path = output_dir.join(format!("{stem}.split.json"));
+        let pes_report_path = working_dir.join(format!("{stem}.pes.json"));
+        let item_report_path = working_dir.join(format!("{stem}.item.json"));
+        let split_report_path = working_dir.join(format!("{stem}.split.json"));
         fs::write(&es_path, &es)?;
         if debug {
             crate::write_json(&demux_report, &pes_report_path)?;
@@ -843,13 +836,13 @@ pub fn build_playlist_candidates(
         truehd_internal_ranges.push(split.report.truehd_access_units.clone());
         truehd_source_frames.push(split.report.truehd_access_units.iter().map(|f| crate::audio_audit::AuditSourceFrame { offset: f.offset as u64, byte_len: f.length, pts: f.pts_90khz_subticks, duration: f.duration_90khz_subticks }).collect());
         ac3_source_frames.push(split.report.ac3_frames.iter().map(|f| crate::audio_audit::AuditSourceFrame { offset: f.offset as u64, byte_len: f.header.frame_size_bytes, pts: f.pts_90khz_subticks, duration: f.duration_90khz_subticks }).collect());
-        let truehd_clip_path = output_dir.join(format!("{stem}.thd"));
+        let truehd_clip_path = working_dir.join(format!("{stem}.thd"));
         if debug {
             fs::write(&truehd_clip_path, &split.truehd_bytes)?;
         }
         let has_ac3 = !split.ac3_bytes.is_empty();
         let ac3_clip_path = if has_ac3 && debug {
-            let path = output_dir.join(format!("{stem}.ac3"));
+            let path = working_dir.join(format!("{stem}.ac3"));
             fs::write(&path, &split.ac3_bytes)?;
             Some(path)
         } else {
@@ -930,12 +923,12 @@ pub fn build_playlist_candidates(
             clip_id: item.clip_id.clone(),
             connection_condition: item.connection_condition,
             pid,
-            es_path: debug.then(|| es_path.display().to_string()),
-            pes_report_path: debug.then(|| pes_report_path.display().to_string()),
-            item_report_path: debug.then(|| item_report_path.display().to_string()),
-            split_report_path: debug.then(|| split_report_path.display().to_string()),
-            truehd_clip_path: debug.then(|| truehd_clip_path.display().to_string()),
-            ac3_clip_path: ac3_clip_path.map(|path| path.display().to_string()),
+            es_path: debug.then(|| output_dir.join(format!("{stem}.es")).display().to_string()),
+            pes_report_path: debug.then(|| output_dir.join(format!("{stem}.pes.json")).display().to_string()),
+            item_report_path: debug.then(|| output_dir.join(format!("{stem}.item.json")).display().to_string()),
+            split_report_path: debug.then(|| output_dir.join(format!("{stem}.split.json")).display().to_string()),
+            truehd_clip_path: debug.then(|| output_dir.join(format!("{stem}.thd")).display().to_string()),
+            ac3_clip_path: ac3_clip_path.as_ref().map(|_| output_dir.join(format!("{stem}.ac3")).display().to_string()),
             truehd_frames: split.report.truehd_access_units.len(),
             ac3_frames: split.report.ac3_frames.len(),
             truehd_timeline_frames,
@@ -968,6 +961,37 @@ pub fn build_playlist_candidates(
         "connections": &truehd_branch_timing
     }), &truehd_branch_timing_json_path)?;
     write_truehd_branch_timing_csv(&truehd_branch_timing, &truehd_branch_timing_csv_path)?;
+    let audio_timing_json_path = output_dir.join("audio-timing.json");
+    let audio_timing_csv_path = output_dir.join("audio-timing.csv");
+    let av_timing = crate::av_timing::build(&video_timing, &play_item_reports,
+        &truehd_timelines, &truehd_plan,
+        ac3_plan.as_ref().map(|_| ac3_timelines.as_slice()), ac3_plan.as_ref());
+    crate::write_json(&serde_json::json!({
+        "note": "Compact per-PlayItem audio timing summaries. Detailed per-AU timing CSV is emitted only with --debug.",
+        "timebase": av_timing.timebase,
+        "truehd": av_timing.audio_play_items.iter().filter(|row| row.codec == "TrueHD").collect::<Vec<_>>(),
+        "ac3": av_timing.audio_play_items.iter().filter(|row| row.codec == "AC-3").collect::<Vec<_>>()
+    }), &audio_timing_json_path)?;
+    let av_timing_json_path = output_dir.join("av-boundaries.json");
+    crate::write_json(&av_timing, &av_timing_json_path)?;
+    if debug {
+        write_audio_timing_csv(&audio_timing_csv_path, &truehd_timelines, &truehd_plan,
+            ac3_plan.as_ref().map(|_| ac3_timelines.as_slice()), ac3_plan.as_ref())?;
+    }
+    // Publish the optional per-clip debug files only after all timing reports are
+    // complete, so the timing reports appear first in long debug runs.
+    if debug {
+        for entry in fs::read_dir(working_dir)
+            .with_context(|| format!("listing staged debug files in {}", working_dir.display()))?
+        {
+            let entry = entry?;
+            if entry.file_type()?.is_file() {
+                let destination = output_dir.join(entry.file_name());
+                fs::copy(entry.path(), &destination)
+                    .with_context(|| format!("publishing debug file {}", destination.display()))?;
+            }
+        }
+    }
     let write_separate = matches!(audio_layout, "separate" | "both");
     let write_interleaved = matches!(audio_layout, "interleaved" | "both");
     let truehd_output_path = output_dir.join("playlist.thd");
@@ -1173,23 +1197,7 @@ pub fn build_playlist_candidates(
     let audio_audit_csv_path = output_dir.join("audio-audit-changes.csv");
     crate::write_json(&audio_audit, &audio_audit_json_path)?;
     crate::audio_audit::write_changes_csv(&audio_audit, &audio_audit_csv_path)?;
-    let audio_timing_json_path = output_dir.join("audio-timing.json");
-    let audio_timing_csv_path = output_dir.join("audio-timing.csv");
-    let av_timing = crate::av_timing::build(&video_timing, &play_item_reports,
-        &truehd_timelines, &truehd_plan,
-        ac3_plan.as_ref().map(|_| ac3_timelines.as_slice()), ac3_plan.as_ref());
-    crate::write_json(&serde_json::json!({
-        "note": "Compact per-PlayItem audio timing summaries. Detailed per-AU timing CSV is emitted only with --debug.",
-        "timebase": av_timing.timebase,
-        "truehd": av_timing.audio_play_items.iter().filter(|row| row.codec == "TrueHD").collect::<Vec<_>>(),
-        "ac3": av_timing.audio_play_items.iter().filter(|row| row.codec == "AC-3").collect::<Vec<_>>()
-    }), &audio_timing_json_path)?;
-    let av_timing_json_path = output_dir.join("av-boundaries.json");
-    crate::write_json(&av_timing, &av_timing_json_path)?;
-    if debug {
-        write_audio_timing_csv(&audio_timing_csv_path, &truehd_timelines, &truehd_plan,
-            ac3_plan.as_ref().map(|_| ac3_timelines.as_slice()), ac3_plan.as_ref())?;
-    }
+
 
 
     let truehd_output = write_separate.then(|| truehd_output_path.display().to_string());
