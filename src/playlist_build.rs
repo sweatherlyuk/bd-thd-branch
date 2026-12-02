@@ -722,43 +722,29 @@ fn build_truehd_branch_timing_diagnostics(
             .selected_frame_indices.contains(&last_index);
         let incoming_selected = plan.play_items[incoming_index]
             .selected_frame_indices.contains(&0);
-        let selection = connection.selection;
-        let decision = if let Some(value) = selection {
-            format!(
-                "legacy arithmetic fixture: outgoing_last={}, incoming_first={}, accumulated_excess_before={}, after={}",
-                if value.process_outgoing_last { "keep" } else { "drop" },
-                if value.process_incoming_first { "keep" } else { "drop" },
-                value.total_excess_before_90khz_subticks,
-                value.total_excess_after_90khz_subticks
-            )
-        } else {
-            match (outgoing_selected, incoming_selected, connection.connection_condition) {
-                (false, true, 5) => "dropped_outgoing_pcm_duplicate",
-                (true, false, 5) => "dropped_incoming_pcm_duplicate",
-                (true, true, 5) => "retained_both_no_safe_pcm_duplicate_removal",
-                (_, _, _) => "not_a_seamless_connection; retained_boundary_access_units",
-            }.to_string()
-        };
-        let (a_m, b_n, outgoing_excess, incoming_excess) = if let Some(value) = selection {
-            (Some(value.a_m_90khz_subticks), Some(value.b_n_90khz_subticks),
-             Some(value.outgoing_excess_90khz_subticks), Some(value.incoming_excess_90khz_subticks))
-        } else {
-            // Report the raw boundary offsets for diagnostics only. These values
-            // do not feed the PCM duplicate selector or modify AU timestamps.
-            let out_boundary = i128::from(outgoing.out_time_45khz) * 2
-                * i128::from(PTS_SUBTICKS_PER_TICK);
-            let in_boundary = i128::from(incoming.in_time_45khz) * 2
-                * i128::from(PTS_SUBTICKS_PER_TICK);
-            let a = i64::try_from(out_boundary - i128::from(outgoing.frames[last_index].pts_90khz_subticks))
-                .context("outgoing boundary offset exceeds signed 64-bit range")?;
-            let b = i64::try_from(i128::from(incoming.frames[0].pts_90khz_subticks) - in_boundary)
-                .context("incoming boundary offset exceeds signed 64-bit range")?;
-            let outgoing_excess = outgoing.frames[last_index].duration_90khz_subticks
-                .checked_sub(a).context("outgoing excess duration overflow")?;
-            (Some(a), Some(b), Some(outgoing_excess), Some(b))
-        };
-        let excess_before = selection.map(|value| value.total_excess_before_90khz_subticks).unwrap_or(0);
-        let excess_after = selection.map(|value| value.total_excess_after_90khz_subticks).unwrap_or(0);
+        let outgoing_selected = plan.play_items[outgoing_index]
+            .selected_frame_indices.contains(&last_index);
+        let incoming_selected = plan.play_items[incoming_index]
+            .selected_frame_indices.contains(&0);
+        let decision = match (outgoing_selected, incoming_selected, connection.connection_condition) {
+            (false, true, 5) => "dropped_outgoing_pcm_duplicate",
+            (true, false, 5) => "dropped_incoming_pcm_duplicate",
+            (true, true, 5) => "retained_both_no_safe_pcm_duplicate_removal",
+            (_, _, _) => "not_a_seamless_connection; retained_boundary_access_units",
+        }.to_string();
+
+        // Raw source offsets are diagnostic only; they do not drive selection
+        // or alter any AU timestamp.
+        let out_boundary = i128::from(outgoing.out_time_45khz) * 2
+            * i128::from(PTS_SUBTICKS_PER_TICK);
+        let in_boundary = i128::from(incoming.in_time_45khz) * 2
+            * i128::from(PTS_SUBTICKS_PER_TICK);
+        let a_m = i64::try_from(out_boundary - i128::from(outgoing.frames[last_index].pts_90khz_subticks))
+            .context("outgoing boundary offset exceeds signed 64-bit range")?;
+        let b_n = i64::try_from(i128::from(incoming.frames[0].pts_90khz_subticks) - in_boundary)
+            .context("incoming boundary offset exceeds signed 64-bit range")?;
+        let outgoing_excess = outgoing.frames[last_index].duration_90khz_subticks
+            .checked_sub(a_m).context("outgoing excess duration overflow")?;
         diagnostics.push(TrueHdBranchTimingDiagnostic {
             outgoing_play_item: connection.outgoing_play_item,
             incoming_play_item: connection.incoming_play_item,
@@ -1471,73 +1457,6 @@ mod output_validation_tests {
                 selected_frame_indices: indices, dropped_frame_indices: vec![] }],
             connections: vec![], total_excess_before_90khz_subticks: 0, total_excess_after_90khz_subticks: 0,
         }
-    }
-
-    #[test]
-    fn branch_timing_diagnostic_records_four_boundary_access_units_and_patent_arithmetic() {
-        let scale = PTS_SUBTICKS_PER_TICK;
-        let make_item = |clip: &str, in_time: u64, out_time: u64, pts: [i64; 3], index: usize| {
-            crate::PlayItemAudioTimeline {
-                clip_id: clip.into(),
-                play_item_index: Some(index),
-                connection_condition: Some(5),
-                source_path: None,
-                in_time_45khz: in_time,
-                out_time_45khz: out_time,
-                frames: pts.into_iter().enumerate().map(|(i, p)| PlaylistAudioFrame {
-                    source_offset: (i * 100) as u64,
-                    byte_len: 100,
-                    pts_90khz_subticks: p * scale,
-                    duration_90khz_subticks: 75 * scale,
-                    containing_pes_pts_90khz: None,
-                    containing_pes_unwrapped_pts_90khz: None,
-                    pts_provenance: None,
-                    pts_anchor_pes_index: None,
-                    pts_anchor_elementary_offset: None,
-                    pts_anchor_unwrapped_90khz: None,
-                    pts_anchor_frame_delta: None,
-                }).collect(),
-            }
-        };
-        let timelines = vec![
-            make_item("out", 900, 1_000, [1_830, 1_905, 1_980], 1),
-            make_item("in", 1_000, 1_100, [1_990, 2_065, 2_140], 2),
-        ];
-        let selection = crate::select_connection_frames(
-            1_000,
-            crate::AudioFrameTiming { pts_90khz_subticks: 1_980 * scale, duration_90khz_subticks: 75 * scale },
-            1_000,
-            crate::AudioFrameTiming { pts_90khz_subticks: 1_990 * scale, duration_90khz_subticks: 75 * scale },
-            0,
-        ).unwrap();
-        let plan = PlaylistFrameSelectionPlan {
-            play_items: vec![
-                PlayItemFrameSelection { clip_id: "out".into(), play_item_index: Some(1),
-                    selected_frame_indices: vec![0, 1, 2], dropped_frame_indices: vec![] },
-                PlayItemFrameSelection { clip_id: "in".into(), play_item_index: Some(2),
-                    selected_frame_indices: vec![0, 1, 2], dropped_frame_indices: vec![] },
-            ],
-            connections: vec![crate::ConnectionPlanEntry {
-                outgoing_play_item: 1, incoming_play_item: 2, connection_condition: 5,
-                selection: Some(selection),
-            }],
-            total_excess_before_90khz_subticks: 0,
-            total_excess_after_90khz_subticks: selection.total_excess_after_90khz_subticks,
-        };
-        let diagnostics = build_truehd_branch_timing_diagnostics(&timelines, &plan).unwrap();
-        assert_eq!(diagnostics.len(), 1);
-        let boundary = &diagnostics[0];
-        assert_eq!(boundary.outgoing_previous.pts_90khz_subticks, 1_905 * scale);
-        assert_eq!(boundary.outgoing_last.pts_90khz_subticks, 1_980 * scale);
-        assert_eq!(boundary.incoming_first.pts_90khz_subticks, 1_990 * scale);
-        assert_eq!(boundary.incoming_next.pts_90khz_subticks, 2_065 * scale);
-        assert_eq!(boundary.a_m_90khz_subticks, Some(20 * scale));
-        assert_eq!(boundary.b_n_90khz_subticks, Some(10 * scale));
-        assert_eq!(boundary.outgoing_excess_90khz_subticks, Some(55 * scale));
-        assert_eq!(boundary.incoming_excess_90khz_subticks, Some(10 * scale));
-        assert_eq!(boundary.total_excess_after_90khz_subticks, 65 * scale);
-        assert!(boundary.outgoing_last.selected_for_output);
-        assert!(boundary.incoming_first.selected_for_output);
     }
 
     #[test]
