@@ -580,14 +580,14 @@ pub fn build_playlist_candidates(
     ensure!(matches!(audio_layout, "separate" | "interleaved" | "both"),
         "invalid audio layout {audio_layout:?}; expected separate, interleaved, or both");
     let scan = scan_disc_folder(disc_root, playlist)?;
+    fs::create_dir_all(output_dir)
+        .with_context(|| format!("creating output directory {}", output_dir.display()))?;
     // Video inspection is independent of audio selection and cached per unique clip/PID.
     let video_timing = crate::video_timing::collect(&scan.items);
     let video_timing_json_path = output_dir.join("video-timing.json");
     let video_timing_csv_path = output_dir.join("video-timing-boundaries.csv");
     crate::write_json(&video_timing, &video_timing_json_path)?;
     crate::video_timing::write_boundaries_csv(&video_timing, &video_timing_csv_path)?;
-    fs::create_dir_all(output_dir)
-        .with_context(|| format!("creating output directory {}", output_dir.display()))?;
 
     // A previous run may have been interrupted, leaving its temporary directory behind.
     // Clean only our own prefixed work directories; preserve all other user content.
