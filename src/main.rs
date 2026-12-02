@@ -93,6 +93,7 @@ fn run()->Result<()> {
             println!("PlayItems: {}",report.play_item_count);
             println!("TrueHD access units: {}",report.truehd_access_unit_count);
             println!("AC-3 frames: {}",report.ac3_frame_count);
+            println!("PCM-matching duplicate TrueHD AUs selected for removal: {}",report.duplicate_truehd_aus_removed);
             println!("TrueHD extractor/parse/decode errors: {}/{}/{}",
                 report.truehd_extractor_errors,report.truehd_parse_errors,report.truehd_decode_errors);
             println!("Timing reports: {}",output_dir.display());
