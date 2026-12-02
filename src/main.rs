@@ -1,74 +1,134 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use std::{fs, path::PathBuf};
-
-use bd_thd_branch::{require_build_support, BranchPlan};
+use std::path::{Path, PathBuf};
+use bd_thd_branch::{build_playlist_candidates, build_playlist_timing_diagnostics};
 
 #[derive(Debug, Parser)]
-#[command(name = "bd-thd-branch", version, about = "Analyse Blu-ray playlists for TrueHD seamless-branch audio handling")]
-struct Cli {
-    #[command(subcommand)]
-    command: Command,
-}
+#[command(name="bd-thd-branch", version, about="Reconstruct TrueHD and AC-3 audio from Blu-ray seamless-branch playlists")]
+struct Cli { #[command(subcommand)] command: Command }
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Inspect an MPLS playlist (parser integration is not yet implemented).
-    Analyse { playlist: PathBuf },
-    /// Create a branch plan (requires the future MPLS/CLPI/M2TS readers).
-    Plan {
+    /// Produce separate or interleaved playlist-level audio elementary streams.
+    Process {
+        /// Root of the extracted Blu-ray disc or BDMV folder.
+        disc_root: PathBuf,
+        /// Explicit playlist number, MPLS filename, or path.
         playlist: PathBuf,
+        /// Destination for final audio elementary streams.
         #[arg(short, long)]
-        output: PathBuf,
-    },
-    /// Validate plan structure and explicit AU decisions.
-    ValidatePlan { plan: PathBuf },
-    /// Build a corrected TrueHD elementary stream (currently disabled).
-    Build {
-        playlist: PathBuf,
+        output_dir: PathBuf,
+        /// Output layout: separate THD/AC3 tracks, interleaved stream, or both.
+        #[arg(long, value_parser=["separate","interleaved","both"])]
+        audio_layout: String,
+        /// Skip final TrueHD parser/decoder validation and lossless-check repair.
+        /// By default validation runs and safely repairable lossless checks are fixed.
         #[arg(long)]
-        plan: PathBuf,
+        skip_output_file_validation: bool,
+    },
+    /// Generate source video, audio, internal-clock and A/V timing reports only.
+    GenerateTimings {
+        /// Root of the extracted Blu-ray disc or BDMV folder.
+        disc_root: PathBuf,
+        /// Explicit playlist number, MPLS filename, or path.
+        playlist: PathBuf,
+        /// Destination for JSON/CSV timing reports.
         #[arg(short, long)]
-        output: PathBuf,
+        output_dir: PathBuf,
     },
 }
 
-fn main() {
-    if let Err(err) = run() {
-        eprintln!("error: {err:#}");
-        std::process::exit(2);
+fn resolve_playlist_argument(disc_root:&Path, playlist:&Path)->PathBuf {
+    let raw=playlist.to_string_lossy();
+    if !raw.is_empty() && raw.chars().all(|c|c.is_ascii_digit()) {
+        return disc_root.join("BDMV").join("PLAYLIST").join(format!("{raw}.mpls"));
     }
+    if playlist.extension().is_none() { return playlist.with_extension("mpls"); }
+    playlist.to_path_buf()
 }
 
-fn run() -> Result<()> {
+fn main(){ if let Err(error)=run(){ eprintln!("error: {error:#}"); std::process::exit(2); } }
+
+fn run()->Result<()> {
     match Cli::parse().command {
-        Command::Analyse { playlist } => {
-            anyhow::ensure!(playlist.is_file(), "playlist does not exist: {}", playlist.display());
-            anyhow::bail!("MPLS/CLPI parsing is not implemented yet; no playlist analysis was performed");
+        Command::Process{disc_root,playlist,output_dir,audio_layout,skip_output_file_validation}=>{
+            let playlist=resolve_playlist_argument(&disc_root,&playlist);
+            let report=build_playlist_candidates(&disc_root,&playlist,&output_dir,&audio_layout,skip_output_file_validation)
+                .with_context(||format!("processing playlist {}",playlist.display()))?;
+            println!("Playlist: {}",playlist.display());
+            println!("PlayItems: {}",report.disc_scan.play_item_count);
+            println!("Audio layout: {}",report.audio_layout);
+            println!("Removed {} PCM-matching duplicate TrueHD AUs.",report.duplicate_truehd_aus_removed);
+            if let Some(path)=&report.truehd_output {println!("TrueHD output: {path}");}
+            if let Some(path)=&report.ac3_output {println!("AC-3 output: {path}");}
+            if let Some(path)=&report.interleaved_output {println!("Interleaved output: {path}");}
+            if report.output_file_validation_skipped { println!("TrueHD output validation: skipped by request"); }
+            else if report.truehd_inspection_performed {
+                println!("TrueHD parser errors: {}",report.truehd_parse_errors.unwrap_or(0));
+                println!("TrueHD decoder errors: {}",report.truehd_decode_errors.unwrap_or(0));
+                println!("Lossless checks: {} examined; {} mismatches before repair; {} after repair",
+                    report.truehd_lossless_check_count.unwrap_or(0),
+                    report.truehd_lossless_check_mismatches_before_repair.unwrap_or(0),
+                    report.truehd_lossless_check_mismatch_count.unwrap_or(0));
+                println!("Restart headers repaired: {}",report.truehd_restart_headers_repaired.unwrap_or(0));
+            }
+            if let Some(check)=&report.ac3_decode_check {
+                println!("AC-3 decode validation: {}",check.status);
+                if let Some(detail)=&check.detail {println!("{detail}");}
+            }
+            println!("TrueHD timeline: {} frames, {} gaps, {} overlaps",
+                report.truehd_timeline_continuity.frame_count,
+                report.truehd_timeline_continuity.gap_count,
+                report.truehd_timeline_continuity.overlap_count);
+            if let Some(check)=&report.ac3_timeline_continuity {
+                println!("AC-3 timeline: {} frames, {} gaps, {} overlaps",check.frame_count,check.gap_count,check.overlap_count);
+            }
+            println!("{}",report.warning);
         }
-        Command::Plan { playlist, output: _ } => {
-            anyhow::ensure!(playlist.is_file(), "playlist does not exist: {}", playlist.display());
-            anyhow::bail!("plan generation is not implemented until MPLS/CLPI parsing and AU extraction exist; no plan was written");
-        }
-        Command::ValidatePlan { plan } => {
-            let raw = fs::read_to_string(&plan)
-                .with_context(|| format!("reading {}", plan.display()))?;
-            let parsed: BranchPlan = serde_json::from_str(&raw)
-                .with_context(|| format!("parsing plan JSON {}", plan.display()))?;
-            parsed.validate().context("plan validation failed")?;
-            println!("Plan structure valid.");
-            println!("{} PlayItems, {} access units, {} branch boundaries.",
-                parsed.items.len(), parsed.access_units.len(), parsed.branches.len());
-            println!("{} decoded samples retained by explicit Keep decisions.",
-                parsed.retained_sample_count()?);
-            println!("Note: structural validity is not TrueHD conformance or reference-PCM validation.");
-        }
-        Command::Build { playlist, plan, output } => {
-            anyhow::ensure!(playlist.is_file(), "playlist does not exist: {}", playlist.display());
-            anyhow::ensure!(plan.is_file(), "plan does not exist: {}", plan.display());
-            let _ = output;
-            require_build_support()?;
+        Command::GenerateTimings{disc_root,playlist,output_dir}=>{
+            let playlist=resolve_playlist_argument(&disc_root,&playlist);
+            let report=build_playlist_timing_diagnostics(&disc_root,&playlist,&output_dir)
+                .with_context(||format!("generating timing reports for {}",playlist.display()))?;
+            println!("Playlist: {}",playlist.display());
+            println!("PlayItems: {}",report.play_item_count);
+            println!("TrueHD access units: {}",report.truehd_access_unit_count);
+            println!("AC-3 frames: {}",report.ac3_frame_count);
+            println!("TrueHD extractor/parse/decode errors: {}/{}/{}",
+                report.truehd_extractor_errors,report.truehd_parse_errors,report.truehd_decode_errors);
+            println!("Timing reports: {}",output_dir.display());
+            println!("Video: {}, {}",report.video_timing_json,report.video_timing_boundaries_csv);
+            println!("Audio: {}, {}",report.audio_timing_json,report.audio_timing_csv);
+            println!("TrueHD branch: {}, {}",report.truehd_branch_timing_json,report.truehd_branch_timing_csv);
+            println!("TrueHD internal clocks: {}, {}, {}",report.truehd_internal_timing_json,report.truehd_internal_timing_csv,report.truehd_internal_boundaries_csv);
+            println!("TrueHD PCM boundaries: {}",report.truehd_pcm_boundary_json);
+            println!("A/V boundaries: {}",report.av_boundaries_json);
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn only_two_commands_are_exposed(){
+        let help=Cli::try_parse_from(["bd-thd-branch","--help"]).unwrap_err().to_string();
+        for word in ["process","generate-timings"] {assert!(help.contains(word));}
+        for word in ["analyse","split-clip","inspect","demux","validate-plan"] {assert!(!help.contains(word));}
+    }
+    #[test] fn process_requires_audio_layout(){
+        let e=Cli::try_parse_from(["bd-thd-branch","process","/disc","00800","--output-dir","out"]).unwrap_err().to_string();
+        assert!(e.contains("--audio-layout"));
+    }
+    #[test] fn validation_is_enabled_by_default(){
+        let c=Cli::try_parse_from(["bd-thd-branch","process","/disc","00800","--output-dir","out","--audio-layout","separate"]).unwrap();
+        match c.command {Command::Process{skip_output_file_validation,..}=>assert!(!skip_output_file_validation),_=>panic!()}
+    }
+    #[test] fn validation_skip_is_explicit(){
+        let c=Cli::try_parse_from(["bd-thd-branch","process","/disc","00800","--output-dir","out","--audio-layout","both","--skip-output-file-validation"]).unwrap();
+        match c.command {Command::Process{skip_output_file_validation,..}=>assert!(skip_output_file_validation),_=>panic!()}
+    }
+    #[test] fn timing_command_is_named_generate_timings(){
+        let c=Cli::try_parse_from(["bd-thd-branch","generate-timings","/disc","00800","--output-dir","timings"]).unwrap();
+        assert!(matches!(c.command,Command::GenerateTimings{..}));
+    }
 }

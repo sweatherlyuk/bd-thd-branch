@@ -1,8 +1,8 @@
 [package]
 name = "bd-thd-branch"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-description = "Blu-ray MPLS analysis and TrueHD stream diagnostics for seamless-branch investigations"
+description = "Blu-ray seamless-branch TrueHD/AC-3 audio reconstruction"
 license = "MIT"
 readme = "README.md"
 rust-version = "1.88"
@@ -16,7 +16,6 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-truehd = "0.7.2"
-
-[dev-dependencies]
+truehd = "0.7.3"
+filmcraft-ac3 = "0.9.0"
 tempfile = "3"

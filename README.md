@@ -1,69 +1,74 @@
 # bd-thd-branch
 
-A playlist-aware Blu-ray TrueHD branch analysis and reconstruction tool.
+Reconstruct playlist-level TrueHD and AC-3 audio from an explicitly selected playlist in an accessible, extracted Blu-ray BDMV folder.
 
-> **Status: experimental foundation — not yet a TrueHD remuxer.**
->
-> This repository is being bootstrapped. The current implementation provides a safe CLI and a machine-readable branch-plan model. It does **not** yet parse MPLS/CLPI/M2TS, select TrueHD access units, rewrite TrueHD restart headers, or certify Dolby lossless-check conformance. The `build` command deliberately refuses to emit an audio stream until those operations are implemented and tested against reference discs.
+The tool does not decrypt discs or circumvent DRM. It preserves compressed audio payloads, removes repeated TrueHD boundary audio when confirmed by decoded PCM, and repairs dependent TrueHD integrity fields when required.
 
-## Goals
+## Commands
 
-- Interpret Blu-ray playlist PlayItems and their clip in/out points.
-- Extract TrueHD access units while preserving source clip, packet, PTS and AU provenance.
-- Model seamless-branch boundaries and accumulated audio excess explicitly.
-- Produce an auditable selection plan; never silently drop or duplicate decoded samples.
-- Preserve compressed TrueHD without re-encoding.
-- Validate bitstream integrity, decoded PCM continuity, A/V timing and ordinary MKV playback.
-
-## Current commands
-
-```text
-bd-thd-branch analyse <playlist.mpls>
-bd-thd-branch plan <playlist.mpls> --output branch-plan.json
-bd-thd-branch validate-plan <branch-plan.json>
-bd-thd-branch build <playlist.mpls> --plan branch-plan.json --output corrected.thd
-```
-
-At this stage, the CLI validates the plan format and its internal timeline invariants. Disc parsing and stream construction are explicitly reported as not implemented; `build` exits non-zero rather than writing a misleading or potentially damaged stream.
-
-## Build
-
-Requires Rust stable.
+### Process audio
 
 ```sh
-cargo test
+bd-thd-branch process /media/mydisc 00800 --output-dir audio-output --audio-layout separate
+```
+
+The playlist must be supplied explicitly as a numeric identifier, MPLS filename, or path. A numeric identifier is resolved under `BDMV/PLAYLIST`.
+
+The required `--audio-layout` accepts:
+
+- `separate`: write `playlist.thd` and, when present, `playlist.ac3`.
+- `interleaved`: write `playlist.interleaved.thd`, containing selected TrueHD AUs and AC-3 core frames ordered by reconstructed presentation timestamps.
+- `both`: write both layouts.
+
+Processing uses temporary working files internally, which are removed automatically. It does not retain per-PlayItem intermediate clips or timing/debug sidecars.
+
+### Generate timing reports
+
+```sh
+bd-thd-branch generate-timings /media/mydisc 00800 --output-dir timing-output
+```
+
+This command analyses the selected playlist without assembling audio output tracks. It generates video picture/PES timing, TrueHD and AC-3 frame timing, TrueHD branch-boundary and decoded PCM reports, TrueHD internal 16-bit clock reports, and combined audio/video boundary reports. Timing reports are generated only by this command.
+
+## TrueHD duplicate-removal strategy
+
+At each supported seamless PlayItem boundary, the processor compares the complete decoded PCM samples of the outgoing final TrueHD AU with the incoming first AU.
+
+A pair is considered duplicate content only when PCM is available for both AUs, sample rates and channel layouts agree, sample counts match, relative RMS error is below 0.1%, and correlation is above 0.999.
+
+When a duplicate pair is found, one copy is removed:
+1. Prefer dropping the outgoing final AU when it is positively identified as a non-major-sync AU.
+2. If the outgoing AU is a major sync, drop the incoming first AU only when it is positively identified as non-major-sync.
+3. If neither copy can safely be removed, retain both.
+
+Retained AU payloads and embedded timing fields are not retimed or rewritten by duplicate selection. Removing an AU shortens the elementary audio sample sequence by that AU's decoded duration. AC-3 core-frame selection remains a separate per-codec timeline operation.
+
+## TrueHD integrity validation
+
+By default, `process` parses and decodes the assembled TrueHD stream, checks its lossless-check information, repairs affected restart-header lossless-check values and dependent substream integrity fields when necessary, then validates the repaired output again.
+
+Use `--skip-output-file-validation` only to skip the final TrueHD parser/decoder audit, lossless-check repair, and post-repair validation. Transport checks, frame parsing, AC-3 CRC checks, timeline construction and branch selection still run.
+
+## Build and test
+
+Requires Rust 1.88 or later.
+
+```sh
+cargo fmt --all -- --check
+cargo test --all-targets
 cargo build --release
 ```
 
-## Acceptance status
+GitHub Actions runs formatting, tests and release builds on Linux and Windows for pull requests and the default branch.
 
-| Requirement | Status |
-|---|---|
-| MPLS/CLPI interpretation | Not implemented |
-| M2TS/PES TrueHD extraction | Not implemented |
-| AU indexing with clip/PTS provenance | Data model only |
-| Playlist-aware branch AU selection | Not implemented |
-| Accumulated excess accounting | Data model only |
-| TrueHD parity/CRC/restart-header verification | Not implemented |
-| Lossless-check verification with branch exceptions | Not implemented |
-| Corrected TrueHD stream writing | Intentionally disabled |
-| PCM reference comparison | Not implemented |
-| MKV mux and player interoperability tests | Not implemented |
+## Limitations
 
-A passing plan validation is **not** evidence that the resulting audio is Dolby-conformant or that it matches a playlist presentation.
-
-## Safety and verification principles
-
-- Never "fix" a lossless-check byte merely to make a decoder log clean. The check is related to decoded sample state and can span branch boundaries.
-- If a check field is ever changed, its enclosing restart-header integrity field must also be recalculated.
-- Validate the selected presentation by decoding and comparing PCM against a trusted reference, not by checksum success alone.
-- Keep an exception ledger for branch-related check mismatches rather than silently suppressing them.
-- Preserve source provenance for every retained AU and record every omitted AU with a reason.
-
-## Contributing test material
-
-Synthetic fixtures are useful for parsers, but end-to-end acceptance requires legally obtained sample material covering at least one seamless branch, with the playlist, clip information, relevant transport-stream segments, and a known-good reference decode. Do not commit copyrighted disc contents; use small, permission-cleared fixtures or private local test data.
+- PCM duplicate detection uses the decoded matrix channels exposed by the TrueHD decoder dependency; it is not a speaker-remapped perceptual test or a complete independent Dolby decoder.
+- A PCM match is a strong duplicate-content indicator, not a guarantee of player interoperability.
+- Interleaved elementary-stream ordering has not yet been validated against a trusted real-disc reference stream.
+- The tool does not create an MKV. Use MKVToolNix separately to mux the resulting elementary audio with video.
+- Multi-angle alternate-clip resolution and every Blu-ray-specific private PES framing variant are not automated.
 
 ## License
 
-See [LICENSE](LICENSE) once a project license has been selected.
+MIT.
