@@ -133,8 +133,9 @@ mod tests {
         let c=Cli::try_parse_from(["bd-thd-branch","process","/disc","00800","--output-dir","out","--audio-layout","both","--skip-output-file-validation"]).unwrap();
         match c.command {Command::Process{skip_output_file_validation,..}=>assert!(skip_output_file_validation),_=>panic!()}
     }
-    #[test] fn timing_command_is_named_generate_timings(){
-        let c=Cli::try_parse_from(["bd-thd-branch","diagnose","/disc","00800","--output-dir","timings"]).unwrap();
+    #[test] fn diagnose_command_replaces_generate_timings(){
+        let c=Cli::try_parse_from(["bd-thd-branch","diagnose","/disc","00800","--output-dir","diagnostics"]).unwrap();
         assert!(matches!(c.command,Command::Diagnose{..}));
+        assert!(Cli::try_parse_from(["bd-thd-branch","generate-timings","/disc","00800","--output-dir","diagnostics"]).is_err());
     }
 }
