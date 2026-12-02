@@ -1196,6 +1196,7 @@ pub fn build_playlist_candidates(
             timeline.source_path = Some(source_path);
             timeline.play_item_index = Some(item.index);
             timeline.connection_condition = Some(item.connection_condition);
+            ac3_pcm_edges.push(ac3_pcm_edges_for_timeline(&es, &split.report.ac3_frames, &timeline));
             ac3_timelines.push(timeline);
         }
     }
@@ -1207,11 +1208,14 @@ pub fn build_playlist_candidates(
         &truehd_timelines, &truehd_pcm_edges, &truehd_internal_ranges, &mut truehd_plan,
     )?;
 
-    // AC-3 core frames have their own timeline and selection; they are not
-    // compared against TrueHD PCM and are never mixed into the TrueHD selector.
-    let ac3_plan = if ac3_presence.unwrap_or(false) {
-        Some(plan_playlist_frames(&ac3_timelines, 0)?)
-    } else { None };
+    // AC-3 core frames use the same decoded-PCM duplicate test as TrueHD.
+    // Unlike TrueHD, AC-3 has no major-sync restriction, so confirmed duplicates
+    // are removed from the outgoing side and the incoming frame is retained.
+    let (ac3_plan, duplicate_ac3_frames_removed) = if ac3_presence.unwrap_or(false) {
+        let mut plan = initial_pcm_selection_plan(&ac3_timelines)?;
+        let removed = apply_ac3_pcm_duplicate_selection(&ac3_timelines, &ac3_pcm_edges, &mut plan)?;
+        (Some(plan), removed)
+    } else { (None, 0) };
 
     let write_separate = matches!(audio_layout, "separate" | "both");
     let write_interleaved = matches!(audio_layout, "interleaved" | "both");
@@ -1373,6 +1377,7 @@ pub fn build_playlist_candidates(
         ac3_output,
         interleaved_output,
         duplicate_truehd_aus_removed,
+        duplicate_ac3_frames_removed,
         truehd_assembly: truehd_assembly_report,
         ac3_assembly: ac3_assembly_report,
         truehd_inspection_performed: truehd_output_validation_performed,
@@ -1570,6 +1575,7 @@ pub fn build_playlist_timing_diagnostics(
             timeline.play_item_index = Some(item.index);
             timeline.connection_condition = Some(item.connection_condition);
             let count = timeline.frames.len();
+            ac3_pcm_edges.push(ac3_pcm_edges_for_timeline(&es, &split.report.ac3_frames, &timeline));
             ac3_timelines.push(timeline);
             count
         } else {
@@ -1592,11 +1598,14 @@ pub fn build_playlist_timing_diagnostics(
     let duplicate_truehd_aus_removed = apply_pcm_duplicate_selection(
         &truehd_timelines, &truehd_pcm_edges, &truehd_internal_ranges, &mut truehd_plan,
     )?;
-    let ac3_plan = if ac3_presence.unwrap_or(false) {
-        Some(plan_playlist_frames(&ac3_timelines, 0)?)
-    } else {
-        None
-    };
+    let (ac3_plan, duplicate_ac3_frames_removed) = if ac3_presence.unwrap_or(false) {
+        let mut plan = initial_pcm_selection_plan(&ac3_timelines)?;
+        let removed = apply_ac3_pcm_duplicate_selection(&ac3_timelines, &ac3_pcm_edges, &mut plan)?;
+        (Some(plan), removed)
+    } else { (None, 0) };
+    let ac3_pcm_boundary = ac3_plan.as_ref().map(|plan|
+        build_ac3_pcm_boundary_diagnostics(&ac3_timelines, plan, &ac3_pcm_edges)
+    );
     let truehd_branch_timing = build_truehd_branch_timing_diagnostics(&truehd_timelines, &truehd_plan)?;
     let truehd_pcm_boundary = build_truehd_pcm_boundary_diagnostics(
         &truehd_timelines, &truehd_plan, &truehd_pcm_edges,
@@ -1650,6 +1659,15 @@ pub fn build_playlist_timing_diagnostics(
         "connections": &truehd_pcm_boundary
     }), &truehd_pcm_boundary_json_path)?;
 
+    let ac3_pcm_boundary_json_path = output_dir.join("ac3-pcm-boundary.json");
+    if let Some(boundaries) = &ac3_pcm_boundary {
+        crate::write_json(&serde_json::json!({
+            "note": "AC-3 boundary frames are decoded independently with a fresh native decoder for each frame, so comparisons measure frame-coded PCM without preceding-frame overlap history. The duplicate test uses the same relative RMS < 0.001 and Pearson correlation > 0.999 thresholds as TrueHD. On a match the outgoing frame is dropped and the incoming frame retained. The report includes the final two outgoing and first two incoming frames with source offsets, timestamps, selection state, decode errors, and decoded PCM in planar WAV/SMPTE channel order.",
+            "duplicate_ac3_frames_removed": duplicate_ac3_frames_removed,
+            "connections": boundaries
+        }), &ac3_pcm_boundary_json_path)?;
+    }
+
     let truehd_internal_timing_json_path = output_dir.join("truehd-internal-timing.json");
     let truehd_internal_timing_csv_path = output_dir.join("truehd-internal-timing.csv");
     let truehd_internal_boundaries_csv_path = output_dir.join("truehd-internal-boundaries.csv");
@@ -1683,6 +1701,8 @@ pub fn build_playlist_timing_diagnostics(
         truehd_access_unit_count,
         ac3_frame_count,
         duplicate_truehd_aus_removed,
+        duplicate_ac3_frames_removed,
+        ac3_pcm_boundary_json: ac3_plan.as_ref().map(|_| ac3_pcm_boundary_json_path.display().to_string()).unwrap_or_default(),
         truehd_extractor_errors,
         truehd_parse_errors,
         truehd_decode_errors,
