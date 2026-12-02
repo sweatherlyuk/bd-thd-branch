@@ -151,7 +151,7 @@ fn avc_sps_timing(data: &[u8], nal: Nal) -> Option<CodecTiming> {
     let mut b = Bits::from_ebsp(&data[nal.payload + 1..nal.end]);
     let profile = b.read(8)? as u8;
     b.skip(16)?; b.ue()?;
-    if matches!(profile, 100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135) {
+    if matches!(profile, 100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135 | 144) {
         let chroma = b.ue()?;
         if chroma == 3 { b.flag()?; }
         b.ue()?; b.ue()?; b.flag()?;
@@ -199,14 +199,19 @@ fn mpeg2_timing(data: &[u8], nals: &[Nal]) -> Option<CodecTiming> {
     }
     // Picture-coding extensions identify field pictures. Until field pairing is
     // modelled, do not assign a full-frame duration to individual field AUs.
+    let mut picture_coding_extensions = 0usize;
     for ext in nals.iter().filter(|n| n.code == 0xb5 && n.payload < n.end) {
         let mut b = Bits::from_ebsp(&data[ext.payload..ext.end]);
         if b.read(4)? == 8 {
+            picture_coding_extensions += 1;
             b.skip(16 + 2)?;
             if b.read(2)? != 3 {
                 return Some(CodecTiming { provenance: Some("MPEG2_field_picture_timing_not_yet_resolved".into()), ..CodecTiming::default() });
             }
         }
+    }
+    if picture_coding_extensions == 0 {
+        return Some(CodecTiming { provenance: Some("MPEG2_picture_coding_extension_missing".into()), ..CodecTiming::default() });
     }
     let rate_gcd = gcd(u64::from(num), u64::from(den));
     let duration = (90_000i128 * i128::from(den) * 1_568 + i128::from(num)/2) / i128::from(num);
@@ -350,7 +355,8 @@ mod tests {
     }
     #[test]
     fn parses_mpeg2_23976_sequence_rate() {
-        let es = [0,0,1,0xb3,0,0,0,1];
+        // Sequence header followed by a frame-picture coding extension (picture_structure=3).
+        let es = [0,0,1,0xb3,0,0,0,1, 0,0,1,0xb5,0x80,0,0,0,0,0,0];
         let timing = codec_timing(&es, VideoCodec::Mpeg2);
         assert_eq!(timing.frame_rate.as_deref(), Some("24000/1001"));
         assert_eq!(timing.frame_duration_90khz_subticks, Some(5_885_880));
