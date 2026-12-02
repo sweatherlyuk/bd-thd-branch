@@ -1288,6 +1288,243 @@ pub fn build_playlist_candidates(
     })
 }
 
+
+/// Paths and counts produced by the timing-only workflow. No per-clip elementary
+/// stream files or playlist candidate tracks are written.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaylistTimingReport {
+    pub play_item_count: usize,
+    pub truehd_access_unit_count: usize,
+    pub ac3_frame_count: usize,
+    pub video_timing_json: String,
+    pub video_timing_boundaries_csv: String,
+    pub video_timing_pes_csv: String,
+    pub video_timing_access_units_csv: String,
+    pub audio_timing_json: String,
+    pub audio_timing_csv: String,
+    pub truehd_branch_timing_json: String,
+    pub truehd_branch_timing_csv: String,
+    pub truehd_pcm_boundary_json: String,
+    pub truehd_internal_timing_json: String,
+    pub truehd_internal_timing_csv: String,
+    pub truehd_internal_boundaries_csv: String,
+    pub av_boundaries_json: String,
+}
+
+/// Collect all current timing/debug reports directly from the source M2TS clips.
+/// Unlike `process`, this does not materialize per-clip .es/.thd/.ac3 files,
+/// split JSON sidecars, or assemble/validate playlist output tracks.
+pub fn build_playlist_timing_diagnostics(
+    disc_root: &Path,
+    playlist: &Path,
+    output_dir: &Path,
+    pes_prefix: usize,
+) -> Result<PlaylistTimingReport> {
+    let scan = scan_disc_folder(disc_root, playlist)?;
+    fs::create_dir_all(output_dir)
+        .with_context(|| format!("creating timing output directory {}", output_dir.display()))?;
+
+    let video_timing = crate::video_timing::collect(&scan.items);
+    let video_timing_json_path = output_dir.join("video-timing.json");
+    let video_timing_csv_path = output_dir.join("video-timing-boundaries.csv");
+    let video_timing_pes_csv_path = output_dir.join("video-timing-pes.csv");
+    let video_timing_access_units_csv_path = output_dir.join("video-timing-access-units.csv");
+    crate::write_json(&video_timing, &video_timing_json_path)?;
+    crate::video_timing::write_boundaries_csv(&video_timing, &video_timing_csv_path)?;
+    crate::video_timing::write_pes_csv(&video_timing, &video_timing_pes_csv_path)?;
+    crate::video_timing::write_access_units_csv(&video_timing, &video_timing_access_units_csv_path)?;
+
+    let mut truehd_timelines = Vec::with_capacity(scan.items.len());
+    let mut ac3_timelines = Vec::with_capacity(scan.items.len());
+    let mut ac3_presence: Option<bool> = None;
+    let mut play_item_reports = Vec::with_capacity(scan.items.len());
+    let mut truehd_internal_ranges = Vec::with_capacity(scan.items.len());
+    let mut truehd_pcm_edges: Vec<Vec<TrueHdPcmFrameEdge>> = Vec::with_capacity(scan.items.len());
+    let mut truehd_access_unit_count = 0usize;
+    let mut ac3_frame_count = 0usize;
+
+    for item in &scan.items {
+        let video = video_timing.play_items.get(item.index.saturating_sub(1))
+            .cloned().context("video timing diagnostic missing for PlayItem")?;
+        ensure!(item.stream_exists, "PlayItem {} references missing M2TS {}",
+            item.index, item.stream_path);
+        ensure!(item.matched_truehd_pids.len() == 1,
+            "PlayItem {} clip {} has {} corroborated TrueHD PIDs; refusing to guess",
+            item.index, item.clip_id, item.matched_truehd_pids.len());
+        let pid = item.matched_truehd_pids[0];
+        let m2ts = fs::read(&item.stream_path)
+            .with_context(|| format!("reading {}", item.stream_path))?;
+        let (es, demux_report) = demux_pid(&m2ts, pid, pes_prefix)
+            .with_context(|| format!("demuxing PlayItem {} PID 0x{pid:04x}", item.index))?;
+        ensure!(demux_report.pes_packets > 0,
+            "PlayItem {} contains no PES packets for PID 0x{pid:04x}", item.index);
+        ensure!(demux_report.continuity_errors == 0,
+            "PlayItem {} PID 0x{pid:04x} has {} transport continuity errors",
+            item.index, demux_report.continuity_errors);
+        ensure!(demux_report.transport_errors == 0,
+            "PlayItem {} PID 0x{pid:04x} has {} transport error indicators",
+            item.index, demux_report.transport_errors);
+
+        let split = split_mixed_clip_for_playitem(
+            &es, &demux_report.pes_segments, item.in_time_45khz, item.out_time_45khz,
+        ).with_context(|| format!("splitting mixed audio for timing diagnostics on PlayItem {}", item.index))?;
+        truehd_access_unit_count += split.report.truehd_access_units.len();
+        ac3_frame_count += split.report.ac3_frames.len();
+        truehd_internal_ranges.push(split.report.truehd_access_units.clone());
+
+        let has_ac3 = !split.ac3_bytes.is_empty();
+        if let Some(previous) = ac3_presence {
+            ensure!(previous == has_ac3,
+                "AC-3 core presence differs between PlayItems; timing report cannot describe a complete playlist AC-3 track");
+        } else {
+            ac3_presence = Some(has_ac3);
+        }
+
+        let mut truehd_timeline = truehd_timeline_from_frames(
+            &item.clip_id, item.in_time_45khz, item.out_time_45khz,
+            &split.report.truehd_access_units,
+        ).and_then(|timeline| trim_playitem_timeline(&timeline))
+            .with_context(|| format!("building TrueHD timing timeline for PlayItem {}", item.index))?;
+        truehd_timeline.play_item_index = Some(item.index);
+        truehd_timeline.connection_condition = Some(item.connection_condition);
+        let truehd_timeline_frames = truehd_timeline.frames.len();
+
+        let edge_indices = pcm_edge_frame_indices(truehd_timeline.frames.len());
+        let mut item_pcm_edges = Vec::with_capacity(edge_indices.len());
+        for frame_index in edge_indices {
+            let timeline_frame = &truehd_timeline.frames[frame_index];
+            if let Some(au_index) = split.report.truehd_access_units.iter()
+                .position(|au| au.offset as u64 == timeline_frame.source_offset)
+            {
+                let au = &split.report.truehd_access_units[au_index];
+                item_pcm_edges.push(TrueHdPcmFrameEdge {
+                    source_offset: au.offset as u64,
+                    sample_rate_hz: au.sample_rate_hz,
+                    channel_count: au.pcm_channel_count,
+                    first_sample: au.pcm_first_sample,
+                    last_sample: au.pcm_last_sample,
+                    head_local_peak_abs_delta: au.pcm_head_local_peak_abs_delta,
+                    head_local_sum_squares: au.pcm_head_local_sum_squares,
+                    head_local_delta_count: au.pcm_head_local_delta_count,
+                    tail_local_peak_abs_delta: au.pcm_tail_local_peak_abs_delta,
+                    tail_local_sum_squares: au.pcm_tail_local_sum_squares,
+                    tail_local_delta_count: au.pcm_tail_local_delta_count,
+                    pcm_samples: split.truehd_pcm_samples.get(au_index).cloned().flatten(),
+                });
+            }
+        }
+        truehd_pcm_edges.push(item_pcm_edges);
+        truehd_timelines.push(truehd_timeline);
+
+        let ac3_timeline_frames = if has_ac3 {
+            let mut timeline = ac3_timeline_from_frames(
+                &item.clip_id, item.in_time_45khz, item.out_time_45khz,
+                &split.report.ac3_frames,
+            ).and_then(|timeline| trim_playitem_timeline(&timeline))
+                .with_context(|| format!("building AC-3 timing timeline for PlayItem {}", item.index))?;
+            timeline.play_item_index = Some(item.index);
+            timeline.connection_condition = Some(item.connection_condition);
+            let count = timeline.frames.len();
+            ac3_timelines.push(timeline);
+            count
+        } else {
+            0
+        };
+
+        play_item_reports.push(BuiltPlayItemReport {
+            play_item_index: item.index,
+            clip_id: item.clip_id.clone(),
+            connection_condition: item.connection_condition,
+            pid,
+            es_path: None,
+            pes_report_path: None,
+            item_report_path: None,
+            split_report_path: None,
+            truehd_clip_path: None,
+            ac3_clip_path: None,
+            truehd_frames: split.report.truehd_access_units.len(),
+            ac3_frames: split.report.ac3_frames.len(),
+            truehd_timeline_frames,
+            ac3_timeline_frames,
+            video,
+        });
+    }
+
+    let truehd_plan = plan_playlist_frames(&truehd_timelines, 0)?;
+    let ac3_plan = if ac3_presence.unwrap_or(false) {
+        Some(plan_playlist_frames(&ac3_timelines, 0)?)
+    } else {
+        None
+    };
+    let truehd_branch_timing = build_truehd_branch_timing_diagnostics(&truehd_timelines, &truehd_plan)?;
+    let truehd_pcm_boundary = build_truehd_pcm_boundary_diagnostics(
+        &truehd_timelines, &truehd_plan, &truehd_pcm_edges,
+    );
+    let truehd_internal_timing = crate::truehd_internal_timing::build(
+        &scan.items, &truehd_internal_ranges, &truehd_timelines, &truehd_plan,
+    )?;
+
+    let truehd_branch_timing_json_path = output_dir.join("truehd-branch-timing.json");
+    let truehd_branch_timing_csv_path = output_dir.join("truehd-branch-timing.csv");
+    crate::write_json(&serde_json::json!({
+        "note": "PTS values are anchored at exact PES payload-start AU boundaries (or the recognized initial timestamp prefix) and propagated by decoded AU duration; containing-PES PTS alone is not treated as exact AU PTS. Values are integer 1/1568th-of-90kHz subticks.",
+        "connections": &truehd_branch_timing
+    }), &truehd_branch_timing_json_path)?;
+    write_truehd_branch_timing_csv(&truehd_branch_timing, &truehd_branch_timing_csv_path)?;
+
+    let truehd_pcm_boundary_json_path = output_dir.join("truehd-pcm-boundary.json");
+    crate::write_json(&serde_json::json!({
+        "note": "PCM was decoded in source-clip AU order with TrueHD decoder state carried through each clip. For every playlist join, this report includes the complete decoded PCM sample matrices for the final two timeline AUs of the outgoing PlayItem and initial two timeline AUs of the incoming PlayItem, regardless of whether branch selection retained or dropped them. Each AU includes source/timing identity and selected_for_output. The 16-slot matrices are sample-major in decoder channel order and are not speaker-remapped. AUs are intentionally repeated when they participate in adjacent joins. This is a waveform diagnostic, not a perceptual or player-level pass/fail oracle.",
+        "connections": &truehd_pcm_boundary
+    }), &truehd_pcm_boundary_json_path)?;
+
+    let truehd_internal_timing_json_path = output_dir.join("truehd-internal-timing.json");
+    let truehd_internal_timing_csv_path = output_dir.join("truehd-internal-timing.csv");
+    let truehd_internal_boundaries_csv_path = output_dir.join("truehd-internal-boundaries.csv");
+    crate::write_json(&truehd_internal_timing, &truehd_internal_timing_json_path)?;
+    crate::truehd_internal_timing::write_aus_csv(&truehd_internal_timing, &truehd_internal_timing_csv_path)?;
+    crate::truehd_internal_timing::write_boundaries_csv(&truehd_internal_timing, &truehd_internal_boundaries_csv_path)?;
+
+    let av_timing = crate::av_timing::build(
+        &video_timing, &play_item_reports, &truehd_timelines, &truehd_plan,
+        ac3_plan.as_ref().map(|_| ac3_timelines.as_slice()), ac3_plan.as_ref(),
+    );
+    let audio_timing_json_path = output_dir.join("audio-timing.json");
+    let audio_timing_csv_path = output_dir.join("audio-timing.csv");
+    crate::write_json(&serde_json::json!({
+        "note": "Per-PlayItem audio timing summaries. The companion CSV contains one row per trimmed TrueHD/AC-3 AU.",
+        "timebase": av_timing.timebase,
+        "truehd": av_timing.audio_play_items.iter().filter(|row| row.codec == "TrueHD").collect::<Vec<_>>(),
+        "ac3": av_timing.audio_play_items.iter().filter(|row| row.codec == "AC-3").collect::<Vec<_>>()
+    }), &audio_timing_json_path)?;
+    write_audio_timing_csv(
+        &audio_timing_csv_path, &truehd_timelines, &truehd_plan,
+        ac3_plan.as_ref().map(|_| ac3_timelines.as_slice()), ac3_plan.as_ref(),
+    )?;
+    let av_timing_json_path = output_dir.join("av-boundaries.json");
+    crate::write_json(&av_timing, &av_timing_json_path)?;
+
+    Ok(PlaylistTimingReport {
+        play_item_count: scan.items.len(),
+        truehd_access_unit_count,
+        ac3_frame_count,
+        video_timing_json: video_timing_json_path.display().to_string(),
+        video_timing_boundaries_csv: video_timing_csv_path.display().to_string(),
+        video_timing_pes_csv: video_timing_pes_csv_path.display().to_string(),
+        video_timing_access_units_csv: video_timing_access_units_csv_path.display().to_string(),
+        audio_timing_json: audio_timing_json_path.display().to_string(),
+        audio_timing_csv: audio_timing_csv_path.display().to_string(),
+        truehd_branch_timing_json: truehd_branch_timing_json_path.display().to_string(),
+        truehd_branch_timing_csv: truehd_branch_timing_csv_path.display().to_string(),
+        truehd_pcm_boundary_json: truehd_pcm_boundary_json_path.display().to_string(),
+        truehd_internal_timing_json: truehd_internal_timing_json_path.display().to_string(),
+        truehd_internal_timing_csv: truehd_internal_timing_csv_path.display().to_string(),
+        truehd_internal_boundaries_csv: truehd_internal_boundaries_csv_path.display().to_string(),
+        av_boundaries_json: av_timing_json_path.display().to_string(),
+    })
+}
+
+
 #[cfg(test)]
 mod output_validation_tests {
     use super::*;
