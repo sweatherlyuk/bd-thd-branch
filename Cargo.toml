@@ -2,7 +2,7 @@
 name = "bd-thd-branch"
 version = "0.2.0"
 edition = "2021"
-description = "Blu-ray MPLS analysis and TrueHD stream diagnostics for seamless-branch investigations"
+description = "Blu-ray seamless-branch TrueHD/AC-3 audio reconstruction"
 license = "MIT"
 readme = "README.md"
 rust-version = "1.88"
