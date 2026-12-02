@@ -730,12 +730,25 @@ fn build_truehd_branch_timing_diagnostics(
             .selected_frame_indices.contains(&last_index);
         let incoming_selected = plan.play_items[incoming_index]
             .selected_frame_indices.contains(&0);
-        let decision = match (outgoing_selected, incoming_selected, connection.connection_condition) {
-            (false, true, 5) => "dropped_outgoing_pcm_duplicate",
-            (true, false, 5) => "dropped_incoming_pcm_duplicate",
-            (true, true, 5) => "retained_both_no_safe_pcm_duplicate_removal",
-            (_, _, _) => "not_a_seamless_connection; retained_boundary_access_units",
-        }.to_string();
+        let selection = connection.selection;
+        let decision = if let Some(value) = selection {
+            format!(
+                "legacy arithmetic fixture: outgoing_last={}, incoming_first={}, accumulated_excess_before={}, after={}",
+                if value.process_outgoing_last { "keep" } else { "drop" },
+                if value.process_incoming_first { "keep" } else { "drop" },
+                value.total_excess_before_90khz_subticks,
+                value.total_excess_after_90khz_subticks
+            )
+        } else {
+            match (outgoing_selected, incoming_selected, connection.connection_condition) {
+                (false, true, 5) => "dropped_outgoing_pcm_duplicate",
+                (true, false, 5) => "dropped_incoming_pcm_duplicate",
+                (true, true, 5) => "retained_both_no_safe_pcm_duplicate_removal",
+                (_, _, _) => "not_a_seamless_connection; retained_boundary_access_units",
+            }.to_string()
+        };
+        let excess_before = selection.map(|value| value.total_excess_before_90khz_subticks).unwrap_or(0);
+        let excess_after = selection.map(|value| value.total_excess_after_90khz_subticks).unwrap_or(0);
         diagnostics.push(TrueHdBranchTimingDiagnostic {
             outgoing_play_item: connection.outgoing_play_item,
             incoming_play_item: connection.incoming_play_item,
@@ -748,12 +761,12 @@ fn build_truehd_branch_timing_diagnostics(
             outgoing_last: frame(outgoing_index, last_index)?,
             incoming_first: frame(incoming_index, 0)?,
             incoming_next: frame(incoming_index, 1)?,
-            a_m_90khz_subticks: None,
-            b_n_90khz_subticks: None,
-            outgoing_excess_90khz_subticks: None,
-            incoming_excess_90khz_subticks: None,
-            total_excess_before_90khz_subticks: 0,
-            total_excess_after_90khz_subticks: 0,
+            a_m_90khz_subticks: selection.map(|value| value.a_m_90khz_subticks),
+            b_n_90khz_subticks: selection.map(|value| value.b_n_90khz_subticks),
+            outgoing_excess_90khz_subticks: selection.map(|value| value.outgoing_excess_90khz_subticks),
+            incoming_excess_90khz_subticks: selection.map(|value| value.incoming_excess_90khz_subticks),
+            total_excess_before_90khz_subticks: excess_before,
+            total_excess_after_90khz_subticks: excess_after,
             decision,
         });
     }
