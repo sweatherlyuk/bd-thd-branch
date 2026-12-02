@@ -364,7 +364,9 @@ fn build_boundaries(items: &[VideoPlayItemDiagnostic]) -> Vec<VideoBoundaryDiagn
                 .zip(grid_duration).filter(|_| same_rate)
                 .and_then(|(start, duration)| nearest_grid_error(start, duration)).map(|v| v.0),
             frame_duration_90khz_subticks: if same_rate { grid_duration } else { None },
-            status: if delta.is_some() && aligned.is_some() { "measured" } else { "incomplete_video_timing" }.to_owned(),
+            status: if delta.is_some() && aligned.is_some() { "measured_continuity_and_frame_grid" }
+                else if delta.is_some() { "measured_continuity_frame_grid_not_comparable" }
+                else { "incomplete_video_timing" }.to_owned(),
         }
     }).collect()
 }
