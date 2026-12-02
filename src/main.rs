@@ -574,20 +574,17 @@ fn run() -> Result<()> {
             }
             for item in &report.play_items {
                 let video = &item.video;
-                println!("Video PI {:03} clip={} status={} selected_PES_anchors={:?} selected_PES={:?} whole_M2TS_TS_packets={:?} video_PES={:?} video_AUs={:?} rate={:?} first_PES_anchor_pts_subticks={:?} last_PES_anchor_pts_subticks={:?}",
-                    video.play_item_index, video.clip_id, video.status, video.selected_timestamp_anchored_access_unit_count,
-                    video.selected_video_pes_count, video.whole_clip_ts_packet_count,
+                println!("Video PI {:03} clip={} status={} selected_pictures={:?} timestamped_PES={:?} whole_M2TS_TS_packets={:?} video_PES={:?} video_AUs={:?} average_rate={:?} median_picture_interval_subticks={:?} first_picture_pts_subticks={:?} last_picture_pts_subticks={:?}",
+                    video.play_item_index, video.clip_id, video.status, video.selected_picture_count,
+                    video.selected_timestamped_video_pes_count, video.whole_clip_ts_packet_count,
                     video.whole_clip_video_pes_count, video.whole_clip_video_access_unit_count, video.frame_rate,
-                    video.first_frame_pts_90khz_subticks, video.last_frame_pts_90khz_subticks);
-                println!("  MLP-equivalent start={:?} duration={:?} start_minus_MPLS={:?}",
-                    video.mlp_segment_start_playlist_90khz_subticks, video.mlp_segment_duration_90khz_subticks,
-                    video.mlp_start_minus_mpls_start_90khz_subticks);
+                    video.median_picture_interval_90khz_subticks, video.first_picture_pts_clip_90khz_subticks,
+                    video.last_picture_pts_clip_90khz_subticks);
             }
             for boundary in &report.video_timing.boundaries {
-                println!("Video boundary PI {}->{} gap_overlap_subticks={:?} grid_aligned={:?} grid_error_subticks={:?}",
+                println!("Video boundary PI {}->{} natural_picture_gap_overlap_subticks={:?} playlist_OUT_to_incoming_picture_gap_subticks={:?}",
                     boundary.outgoing_play_item, boundary.incoming_play_item,
-                    boundary.gap_overlap_90khz_subticks, boundary.boundary_falls_on_video_frame_grid,
-                    boundary.boundary_grid_error_90khz_subticks);
+                    boundary.gap_overlap_90khz_subticks, boundary.playlist_boundary_gap_90khz_subticks);
             }
             if let Some(path) = &report.truehd_output {
                 println!("Wrote candidate TrueHD track: {path}");
