@@ -495,7 +495,7 @@ fn apply_pcm_duplicate_selection(
     ensure!(timelines.len() == plan.play_items.len(), "TrueHD timeline/plan counts differ");
     ensure!(source_ranges.len() == timelines.len(), "TrueHD source-range/timeline counts differ");
     for (index, timeline) in timelines.iter().enumerate() {
-        ensure!(timeline.frames.len() >= 2, "PlayItem {} has fewer than two TrueHD AUs", index + 1);
+        ensure!(!timeline.frames.is_empty(), "PlayItem {} has no retained TrueHD AUs", index + 1);
         if index > 0 {
             let condition = timeline.connection_condition
                 .with_context(|| format!("PlayItem {} has no connection-condition metadata", index + 1))?;
