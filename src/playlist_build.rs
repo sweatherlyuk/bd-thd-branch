@@ -5,7 +5,7 @@
 
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{fs, io::{BufWriter, Read, Write}, path::Path, process::Command, time::{Duration, Instant}};
+use std::{fs, io::{BufReader, BufWriter, Read, Write}, path::Path, process::Command, time::{Duration, Instant}};
 
 use crate::{
     ac3_timeline_from_frames, assemble_interleaved_track_to_writer, assemble_selected_track_to_writer, demux_pid, find_ac3_candidates,
@@ -180,59 +180,87 @@ fn check_timeline_continuity(
 /// check. One decoder instance is retained across frames so overlap state is
 /// carried correctly through the assembled elementary stream.
 fn decode_ac3_natively(path: &Path) -> CodecDecodeCheck {
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
         Err(err) => return CodecDecodeCheck {
             status: "failed".into(),
             decoder: Some("filmcraft-ac3 (native Rust)".into()),
-            detail: Some(format!("Could not read AC-3 output: {err}")),
+            detail: Some(format!("Could not open AC-3 output: {err}")),
         },
     };
-    if bytes.is_empty() {
-        return CodecDecodeCheck {
-            status: "failed".into(),
-            decoder: Some("filmcraft-ac3 (native Rust)".into()),
-            detail: Some("AC-3 output is empty; no syncframes were decoded.".into()),
-        };
-    }
-
+    let mut reader = BufReader::new(file);
     let mut decoder = filmcraft_ac3::Decoder::new();
-    let mut offset = 0usize;
     let mut frame_count = 0usize;
     let mut decoded_samples_per_channel = 0usize;
-    while offset < bytes.len() {
-        let remaining = &bytes[offset..];
-        let header = match crate::audio_split::parse_ac3_header(remaining) {
+    let mut byte_offset = 0u64;
+
+    loop {
+        // Read just enough to parse syncinfo. Continue a short read rather than
+        // treating a legal short filesystem read as end-of-stream.
+        let mut header_bytes = [0u8; 7];
+        let first_read = match reader.read(&mut header_bytes) {
+            Ok(count) => count,
+            Err(err) => return CodecDecodeCheck {
+                status: "failed".into(),
+                decoder: Some("filmcraft-ac3 (native Rust)".into()),
+                detail: Some(format!("Could not read AC-3 output at byte offset {byte_offset}: {err}")),
+            },
+        };
+        if first_read == 0 {
+            break;
+        }
+        if first_read < header_bytes.len() {
+            if let Err(err) = reader.read_exact(&mut header_bytes[first_read..]) {
+                return CodecDecodeCheck {
+                    status: "failed".into(),
+                    decoder: Some("filmcraft-ac3 (native Rust)".into()),
+                    detail: Some(format!(
+                        "Truncated AC-3 syncframe header at byte offset {byte_offset}: {err}"
+                    )),
+                };
+            }
+        }
+
+        let header = match crate::audio_split::parse_ac3_header(&header_bytes) {
             Ok(header) => header,
             Err(err) => return CodecDecodeCheck {
                 status: "failed".into(),
                 decoder: Some("filmcraft-ac3 (native Rust)".into()),
-                detail: Some(format!("Invalid AC-3 syncframe at byte offset {offset}: {err:#}")),
+                detail: Some(format!("Invalid AC-3 syncframe at byte offset {byte_offset}: {err:#}")),
             },
         };
-        let end = match offset.checked_add(header.frame_size_bytes) {
-            Some(end) if end <= bytes.len() => end,
-            _ => return CodecDecodeCheck {
-                status: "failed".into(),
-                decoder: Some("filmcraft-ac3 (native Rust)".into()),
-                detail: Some(format!(
-                    "Truncated AC-3 syncframe at byte offset {offset}: expected {} bytes, only {} remain.",
-                    header.frame_size_bytes, remaining.len()
-                )),
-            },
-        };
-
-        if let Err(err) = decoder.decode(&bytes[offset..end]) {
+        let mut frame = vec![0u8; header.frame_size_bytes];
+        frame[..header_bytes.len()].copy_from_slice(&header_bytes);
+        if let Err(err) = reader.read_exact(&mut frame[header_bytes.len()..]) {
             return CodecDecodeCheck {
                 status: "failed".into(),
                 decoder: Some("filmcraft-ac3 (native Rust)".into()),
-                detail: Some(format!("AC-3 decode failed at byte offset {offset}: {err}")),
+                detail: Some(format!(
+                    "Truncated AC-3 syncframe at byte offset {byte_offset}: expected {} bytes: {err}",
+                    header.frame_size_bytes
+                )),
+            };
+        }
+
+        if let Err(err) = decoder.decode(&frame) {
+            return CodecDecodeCheck {
+                status: "failed".into(),
+                decoder: Some("filmcraft-ac3 (native Rust)".into()),
+                detail: Some(format!("AC-3 decode failed at byte offset {byte_offset}: {err}")),
             };
         }
         frame_count += 1;
         decoded_samples_per_channel =
             decoded_samples_per_channel.saturating_add(header.samples_per_frame as usize);
-        offset = end;
+        byte_offset = byte_offset.saturating_add(header.frame_size_bytes as u64);
+    }
+
+    if frame_count == 0 {
+        return CodecDecodeCheck {
+            status: "failed".into(),
+            decoder: Some("filmcraft-ac3 (native Rust)".into()),
+            detail: Some("AC-3 output is empty; no syncframes were decoded.".into()),
+        };
     }
 
     CodecDecodeCheck {
