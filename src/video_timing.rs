@@ -1,13 +1,12 @@
 //! Video-frame timing diagnostics for each MPLS PlayItem.
 //!
-//! ffprobe scans each unique (M2TS path, primary-video PID) once. It reports whole-clip
-//! packet/frame counts (packet count is comparable to MLP's timing basis) and decoded
-//! frame PTS values filtered to the PlayItem IN/OUT. It never influences audio selection.
+//! Native Rust TS/PES demux and AVC/HEVC/MPEG-2 access-unit timing diagnostics.
+//! PES timestamps are kept distinct from picture timestamps; no FFmpeg tools are invoked.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::HashMap, path::Path, process::Command};
+use std::{collections::HashMap, path::Path};
 
 const SUBTICKS_PER_SECOND: i128 = 90_000 * 1_568;
 const PTS_WRAP_SUBTICKS: i128 = (1i128 << 33) * 1_568;
@@ -47,7 +46,7 @@ pub struct VideoPlayItemDiagnostic {
     pub codec_name: Option<String>,
     pub frame_rate: Option<String>,
     pub frame_duration_90khz_subticks: Option<i64>,
-    /// Whole-M2TS packet count, matching the basis used by MLP's generate_timings.
+    /// Legacy field name: native diagnostics currently store video PES count here; not TS packets or AUs.
     pub whole_clip_video_packet_count: Option<u64>,
     pub whole_clip_decoded_frame_count: Option<u64>,
     pub video_pes_timestamps: Vec<VideoPesTimestamp>,
@@ -180,6 +179,7 @@ fn parse_probe_json(value: &Value, expected_pid: u16) -> Result<ClipVideoProbe> 
     let frames = parse_units(frame_entries, stream_index, time_base, frame_duration_subticks, true);
     Ok(ClipVideoProbe {
         codec_name: stream.get("codec_name").and_then(Value::as_str).map(str::to_owned),
+        pes_timestamps: Vec::new(),
         frame_rate, frame_duration_subticks,
         whole_clip_packet_count: json_i128(stream.get("nb_read_packets")).and_then(|v| u64::try_from(v).ok())
             .or_else(|| Some(count_for_stream(packet_entries))),
