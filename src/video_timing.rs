@@ -8,7 +8,6 @@ use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, path::Path};
 
 const PTS_WRAP_SUBTICKS: i128 = (1i128 << 33) * 1_568;
-const GRID_TOLERANCE_SUBTICKS: i64 = 1_568;
 
 #[derive(Debug, Clone)]
 struct TimedVideoUnit {
@@ -192,11 +191,6 @@ fn median_picture_interval(frames: &[TimedVideoUnit]) -> Option<i64> {
     else {
         i64::try_from((i128::from(intervals[middle - 1]) + i128::from(intervals[middle])) / 2).ok()
     }
-}
-
-fn gcd_i128(mut a: i128, mut b: i128) -> i128 {
-    while b != 0 { let r = a % b; a = b; b = r; }
-    a.abs()
 }
 
 fn observed_average_frame_rate(frames: &[TimedVideoUnit]) -> Option<String> {
