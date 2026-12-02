@@ -14,7 +14,7 @@ const PTS_WRAP_SUBTICKS: i128 = (1i128 << 33) * 1_568;
 const GRID_TOLERANCE_SUBTICKS: i64 = 1_568;
 
 #[derive(Debug, Clone)]
-struct TimedVideoUnit { pts_subticks: i64, duration_subticks: i64 }
+struct TimedVideoUnit { pts_subticks: i64, duration_subticks: i64, pts_provenance: String }
 
 #[derive(Debug, Clone)]
 struct ClipVideoProbe {
@@ -45,6 +45,8 @@ pub struct VideoPlayItemDiagnostic {
     /// Clip-local PTS values in 1/1568 of a 90 kHz tick.
     pub first_frame_pts_90khz_subticks: Option<i64>,
     pub last_frame_pts_90khz_subticks: Option<i64>,
+    pub first_frame_pts_provenance: Option<String>,
+    pub last_frame_pts_provenance: Option<String>,
     pub last_frame_duration_90khz_subticks: Option<i64>,
     pub segment_start_playlist_90khz_subticks: i64,
     pub first_frame_playlist_90khz_subticks: Option<i64>,
@@ -111,14 +113,15 @@ fn parse_units(entries: Option<&Vec<Value>>, stream_index: u64, time_base: (i128
     fallback_duration: Option<i64>, frame: bool) -> Vec<TimedVideoUnit> {
     let mut units = entries.into_iter().flatten().filter_map(|entry| {
         if entry.get("stream_index").and_then(Value::as_u64) != Some(stream_index) { return None; }
-        let pts_value = if frame {
-            json_i128(entry.get("best_effort_timestamp")).or_else(|| json_i128(entry.get("pts")))
-        } else { json_i128(entry.get("pts")) }?;
+        let (pts_value, pts_provenance) = if frame {
+            if let Some(pts) = json_i128(entry.get("pts")) { (pts, "frame_pts") }
+            else { (json_i128(entry.get("best_effort_timestamp"))?, "best_effort_timestamp") }
+        } else { (json_i128(entry.get("pts"))?, "packet_pts") };
         let pts_subticks = to_subticks(pts_value, time_base)?;
         let duration_value = if frame { json_i128(entry.get("pkt_duration")) } else { json_i128(entry.get("duration")) };
         let duration_subticks = duration_value.and_then(|v| to_subticks(v, time_base))
             .filter(|v| *v > 0).or(fallback_duration).unwrap_or(0);
-        Some(TimedVideoUnit { pts_subticks, duration_subticks })
+        Some(TimedVideoUnit { pts_subticks, duration_subticks, pts_provenance: pts_provenance.to_owned() })
     }).collect::<Vec<_>>();
     units.sort_by_key(|unit| unit.pts_subticks);
     units
@@ -171,7 +174,8 @@ fn empty_item(item: &crate::DiscPlayItemReport, pid: Option<u16>, status: &str,
         frame_duration_90khz_subticks: None, whole_clip_video_packet_count: None,
         whole_clip_decoded_frame_count: None, selected_video_packet_count: None,
         selected_decoded_frame_count: None, first_frame_pts_90khz_subticks: None,
-        last_frame_pts_90khz_subticks: None, last_frame_duration_90khz_subticks: None,
+        last_frame_pts_90khz_subticks: None, first_frame_pts_provenance: None,
+        last_frame_pts_provenance: None, last_frame_duration_90khz_subticks: None,
         segment_start_playlist_90khz_subticks: start, first_frame_playlist_90khz_subticks: None,
         last_frame_end_playlist_90khz_subticks: None,
     }
@@ -181,6 +185,7 @@ fn select_range(units: &[TimedVideoUnit], input: i64, output: i64) -> Vec<TimedV
         let pts = unwrap_near(unit.pts_subticks, input);
         (pts >= input && pts < output).then_some(TimedVideoUnit {
             pts_subticks: pts, duration_subticks: unit.duration_subticks,
+            pts_provenance: unit.pts_provenance.clone(),
         })
     }).collect::<Vec<_>>();
     selected.sort_by_key(|unit| unit.pts_subticks);
@@ -207,6 +212,8 @@ fn diagnostic_for_item(item: &crate::DiscPlayItemReport, pid: u16, probe: &ClipV
         selected_video_packet_count: Some(packets.len()), selected_decoded_frame_count: Some(frames.len()),
         first_frame_pts_90khz_subticks: first.map(|f| f.pts_subticks),
         last_frame_pts_90khz_subticks: last.map(|f| f.pts_subticks),
+        first_frame_pts_provenance: first.map(|f| f.pts_provenance.clone()),
+        last_frame_pts_provenance: last.map(|f| f.pts_provenance.clone()),
         last_frame_duration_90khz_subticks: last.map(|f| f.duration_subticks),
         segment_start_playlist_90khz_subticks: start,
         first_frame_playlist_90khz_subticks: first_playlist,
@@ -283,7 +290,7 @@ pub fn collect(items: &[crate::DiscPlayItemReport]) -> VideoTimingReport {
     }
     let boundaries = build_boundaries(&diagnostics);
     VideoTimingReport {
-        note: "ffprobe inspects the MPLS primary-video PID. whole_clip_video_packet_count is the full M2TS packet count used for comparison with MLP's packet-count-based timing calculation; selected_video_packet_count and selected_decoded_frame_count are restricted to PTS in the PlayItem [IN, OUT) range. First/last frame PTS values are clip-local; *_playlist_* values map them through cumulative MPLS durations. Gap/overlap is incoming first-frame PTS minus outgoing last-frame presentation end (positive=gap, negative=overlap). Grid alignment checks the nominal incoming PlayItem start against the first decoded frame's constant-rate grid and is unknown when timing/rates are unavailable or differ. All PTS/duration integers are 1/1568 of a 90 kHz tick. Diagnostic only; audio selection is unchanged.".to_owned(),
+        note: "ffprobe inspects the MPLS primary-video PID. whole_clip_video_packet_count is the full M2TS packet count used for comparison with MLP's packet-count-based timing calculation; selected_video_packet_count and selected_decoded_frame_count are restricted to PTS in the PlayItem [IN, OUT) range. First/last frame PTS values are clip-local; provenance distinguishes frame PTS from best-effort inferred timestamps; *_playlist_* values map them through cumulative MPLS durations. Gap/overlap is incoming first-frame PTS minus outgoing last-frame presentation end (positive=gap, negative=overlap). Grid alignment checks the nominal incoming PlayItem start against the first decoded frame's constant-rate grid and is unknown when timing/rates are unavailable or differ. All PTS/duration integers are 1/1568 of a 90 kHz tick. Diagnostic only; audio selection is unchanged.".to_owned(),
         probe: "ffprobe -show_packets -show_frames -count_packets -count_frames".to_owned(),
         play_items: diagnostics, boundaries,
     }
