@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::{fs, path::PathBuf};
 
-use bd_thd_branch::{demux_pid, inspect_file, inspect_mixed_payload, inspect_mixed_payload_with_pts, load_mpls, scan_disc_folder, split_mixed_clip, plan_playlist_frames, truehd_timeline_from_frames, ac3_timeline_from_frames, trim_playitem_timeline, assemble_selected_track, find_ac3_candidates, inspect_truehd, build_playlist_candidates, PlaylistFrameSelectionPlan, PlayItemAudioTimeline, PesSegment, write_json};
+use bd_thd_branch::{demux_pid, inspect_file, inspect_mixed_payload, inspect_mixed_payload_with_pts, load_mpls, scan_disc_folder, split_mixed_clip, plan_playlist_frames, truehd_timeline_from_frames, ac3_timeline_from_frames, trim_playitem_timeline, assemble_selected_track, find_ac3_candidates, inspect_truehd, build_playlist_candidates, build_playlist_timing_diagnostics, PlaylistFrameSelectionPlan, PlayItemAudioTimeline, PesSegment, write_json};
 
 #[derive(Debug, Parser)]
 #[command(name = "bd-thd-branch", version, about = "Reconstruct playlist-level TrueHD/AC-3 audio from Blu-ray seamless branching")]
@@ -32,6 +32,21 @@ enum Command {
     /// This writes per-PlayItem elementary payloads; it does not trim to MPLS times or join branches.
     Extract { disc_root: PathBuf, playlist: PathBuf, #[arg(short, long)] output_dir: PathBuf,
         #[arg(long, default_value_t = 0)] pes_prefix: usize, #[arg(long)] json: Option<PathBuf> },
+    /// Collect video, audio AU, TrueHD internal-clock, PCM-boundary and AV timing reports only.
+    /// No per-clip elementary streams or playlist candidate tracks are written.
+    /// Example: bd-thd-branch timings DISC 00800 --output-dir timing-output
+    Timings {
+        /// Root of the extracted BDMV folder/disc.
+        disc_root: PathBuf,
+        /// Explicit playlist number, MPLS filename, or path.
+        playlist: PathBuf,
+        /// Destination for timing JSON/CSV reports.
+        #[arg(short, long)]
+        output_dir: PathBuf,
+        /// Strip N bytes at the start of each PES payload only when independently identified.
+        #[arg(long, default_value_t = 0, help = "Known private PES payload prefix length (default: 0; never guessed)")]
+        pes_prefix: usize,
+    },
     /// Reconstruct playlist-level audio from an explicitly selected MPLS playlist.
     ///
     /// By default, final TrueHD parser/decoder validation runs. AC-3 frame headers and CRCs
@@ -543,6 +558,26 @@ fn run() -> Result<()> {
             }
             if let Some(path) = json { write_json(&extracted, &path)?; }
         }
+        Command::Timings { disc_root, playlist, output_dir, pes_prefix } => {
+            let playlist = resolve_playlist_argument(&disc_root, &playlist);
+            let report = build_playlist_timing_diagnostics(&disc_root, &playlist, &output_dir, pes_prefix)?;
+            println!("Timing diagnostics complete: {} PlayItems, {} TrueHD AUs, {} AC-3 frames.",
+                report.play_item_count, report.truehd_access_unit_count, report.ac3_frame_count);
+            println!("Video timing JSON: {}", report.video_timing_json);
+            println!("Video boundary CSV: {}", report.video_timing_boundaries_csv);
+            println!("Video PES timing CSV: {}", report.video_timing_pes_csv);
+            println!("Video access-unit timing CSV: {}", report.video_timing_access_units_csv);
+            println!("Audio timing JSON: {}", report.audio_timing_json);
+            println!("Audio timing CSV: {}", report.audio_timing_csv);
+            println!("TrueHD branch timing JSON: {}", report.truehd_branch_timing_json);
+            println!("TrueHD branch timing CSV: {}", report.truehd_branch_timing_csv);
+            println!("TrueHD PCM boundary JSON: {}", report.truehd_pcm_boundary_json);
+            println!("TrueHD internal timing JSON: {}", report.truehd_internal_timing_json);
+            println!("TrueHD internal timing CSV: {}", report.truehd_internal_timing_csv);
+            println!("TrueHD internal boundary CSV: {}", report.truehd_internal_boundaries_csv);
+            println!("AV boundary JSON: {}", report.av_boundaries_json);
+            println!("No per-clip .es/.thd/.ac3 files or playlist output tracks were created.");
+        }
         Command::Process { disc_root, playlist, output_dir, audio_layout, debug, skip_output_file_validation, pes_prefix, json } => {
             let playlist = resolve_playlist_argument(&disc_root, &playlist);
             let report = build_playlist_candidates(
@@ -559,6 +594,9 @@ fn run() -> Result<()> {
             println!("Audio AU timing diagnostics (CSV): {}", report.audio_timing_csv);
             println!("TrueHD branch timing audit (JSON): {}", report.truehd_branch_timing_json);
             println!("TrueHD branch timing audit (CSV): {}", report.truehd_branch_timing_csv);
+            println!("TrueHD internal timing (JSON): {}", report.truehd_internal_timing_json);
+            println!("TrueHD internal timing (CSV): {}", report.truehd_internal_timing_csv);
+            println!("TrueHD internal boundary timing (CSV): {}", report.truehd_internal_boundaries_csv);
             println!("Video timing audit (JSON): {}", report.video_timing_json);
             println!("Video boundary audit (CSV): {}", report.video_timing_csv);
             println!("Video PES timing audit (CSV): {}", report.video_timing_pes_csv);
