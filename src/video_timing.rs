@@ -728,8 +728,8 @@ mod tests {
             unit(0),
             unit(3_753 * tick),
             unit((3_753 + 3_754) * tick),
-            unit((2 * 3_753 + 2 * 3_754) * tick),
-            unit((3 * 3_753 + 3 * 3_754) * tick),
+            unit((3_753 + 2 * 3_754) * tick),
+            unit((3_753 + 3 * 3_754) * tick),
         ];
         assert!(assign_adjacent_pts_durations(&mut frames));
         let inferred = infer_final_picture_duration(&mut frames).unwrap();
