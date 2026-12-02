@@ -103,6 +103,9 @@ fn run()->Result<()> {
             println!("TrueHD internal clocks: {}, {}, {}",report.truehd_internal_timing_json,report.truehd_internal_timing_csv,report.truehd_internal_boundaries_csv);
             println!("TrueHD PCM boundaries: {}",report.truehd_pcm_boundary_json);
             println!("A/V boundaries: {}",report.av_boundaries_json);
+            println!("TrueHD Matroska v2 timecodes: {} (sync {:.3} ms)",report.truehd_timecodes,report.truehd_initial_sync_ms);
+            if let (Some(path),Some(sync))=(&report.ac3_timecodes,report.ac3_initial_sync_ms) { println!("AC-3 Matroska v2 timecodes: {path} (sync {sync:.3} ms)"); }
+            if let (Some(path),Some(sync))=(&report.interleaved_timecodes,report.interleaved_initial_sync_ms) { println!("Interleaved Matroska v2 timecodes: {path} (sync {sync:.3} ms)"); }
         }
     }
     Ok(())
