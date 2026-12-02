@@ -856,11 +856,11 @@ pub fn build_playlist_candidates(
     disc_root: &Path,
     playlist: &Path,
     output_dir: &Path,
-    pes_prefix: usize,
     audio_layout: &str,
-    debug: bool,
     skip_output_file_validation: bool,
 ) -> Result<PlaylistBuildReport> {
+    // Process never retains diagnostic/intermediate files; use generate-timings instead.
+    let debug = false;
     ensure!(matches!(audio_layout, "separate" | "interleaved" | "both"),
         "invalid audio layout {audio_layout:?}; expected separate, interleaved, or both");
     let scan = scan_disc_folder(disc_root, playlist)?;
@@ -912,7 +912,7 @@ pub fn build_playlist_candidates(
         let pid = item.matched_truehd_pids[0];
         let m2ts = fs::read(&item.stream_path)
             .with_context(|| format!("reading {}", item.stream_path))?;
-        let (es, demux_report) = demux_pid(&m2ts, pid, pes_prefix)
+        let (es, demux_report) = demux_pid(&m2ts, pid, 0)
             .with_context(|| format!("demuxing PlayItem {} PID 0x{pid:04x}", item.index))?;
         ensure!(demux_report.pes_packets > 0, "PlayItem {} contains no PES packets for PID 0x{pid:04x}", item.index);
         ensure!(demux_report.continuity_errors == 0,
@@ -1477,7 +1477,6 @@ pub fn build_playlist_timing_diagnostics(
     disc_root: &Path,
     playlist: &Path,
     output_dir: &Path,
-    pes_prefix: usize,
 ) -> Result<PlaylistTimingReport> {
     let scan = scan_disc_folder(disc_root, playlist)?;
     fs::create_dir_all(output_dir)
@@ -1516,7 +1515,7 @@ pub fn build_playlist_timing_diagnostics(
         let pid = item.matched_truehd_pids[0];
         let m2ts = fs::read(&item.stream_path)
             .with_context(|| format!("reading {}", item.stream_path))?;
-        let (es, demux_report) = demux_pid(&m2ts, pid, pes_prefix)
+        let (es, demux_report) = demux_pid(&m2ts, pid, 0)
             .with_context(|| format!("demuxing PlayItem {} PID 0x{pid:04x}", item.index))?;
         ensure!(demux_report.pes_packets > 0,
             "PlayItem {} contains no PES packets for PID 0x{pid:04x}", item.index);
