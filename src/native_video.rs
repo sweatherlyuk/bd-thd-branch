@@ -179,7 +179,9 @@ fn avc_sps_timing(data: &[u8], nal: Nal) -> Option<CodecTiming> {
 
 fn mpeg2_timing(data: &[u8], nals: &[Nal]) -> Option<CodecTiming> {
     const RATES: [(u32,u32); 9] = [(0,0),(24_000,1_001),(24,1),(25,1),(30_000,1_001),(30,1),(50,1),(60_000,1_001),(60,1)];
-    let sequence = nals.iter().find(|n| n.code == 0xb3 && n.payload + 4 <= n.end)?;
+    let sequences = nals.iter().filter(|n| n.code == 0xb3 && n.payload + 4 <= n.end).collect::<Vec<_>>();
+    if sequences.len() != 1 { return Some(CodecTiming { provenance: Some("MPEG2_multiple_or_missing_sequence_headers".into()), ..CodecTiming::default() }); }
+    let sequence = sequences[0];
     let code = data[sequence.payload + 3] & 0x0f;
     let (mut num, mut den) = *RATES.get(code as usize)?;
     if num == 0 { return None; }
@@ -298,10 +300,34 @@ fn hevc_sps_timing(data: &[u8], nal: Nal) -> Option<CodecTiming> {
 pub fn codec_timing(data: &[u8], codec: VideoCodec) -> CodecTiming {
     let nals = start_codes(data);
     match codec {
-        VideoCodec::Mpeg2 => mpeg2_timing(data, &nals),
-        VideoCodec::Avc => nals.iter().filter(|n| n.code & 0x1f == 7).find_map(|n| avc_sps_timing(data, *n)),
-        VideoCodec::Hevc => nals.iter().filter(|n| (n.code >> 1) & 0x3f == 33).find_map(|n| hevc_sps_timing(data, *n)),
-    }.unwrap_or_default()
+        VideoCodec::Mpeg2 => mpeg2_timing(data, &nals).unwrap_or_default(),
+        VideoCodec::Avc | VideoCodec::Hevc => {
+            let mut timings = Vec::new();
+            for nal in &nals {
+                let is_sps = match codec {
+                    VideoCodec::Avc => nal.code & 0x1f == 7,
+                    VideoCodec::Hevc => (nal.code >> 1) & 0x3f == 33,
+                    VideoCodec::Mpeg2 => false,
+                };
+                if !is_sps { continue; }
+                let parsed = match codec {
+                    VideoCodec::Avc => avc_sps_timing(data, *nal),
+                    VideoCodec::Hevc => hevc_sps_timing(data, *nal),
+                    VideoCodec::Mpeg2 => None,
+                };
+                match parsed {
+                    Some(timing) => timings.push(timing),
+                    None => return CodecTiming { provenance: Some("codec_SPS_timing_parse_incomplete".into()), ..CodecTiming::default() },
+                }
+            }
+            if timings.is_empty() { return CodecTiming::default(); }
+            let first = timings[0].clone();
+            if timings.iter().any(|timing| timing != &first) {
+                return CodecTiming { provenance: Some("multiple_SPS_timing_parameters_disagree".into()), ..CodecTiming::default() };
+            }
+            first
+        }
+    }
 }
 
 #[cfg(test)]
