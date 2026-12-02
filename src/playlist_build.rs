@@ -5,7 +5,7 @@
 
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{fs, io::{BufReader, BufWriter, Read, Write}, path::Path, process::Command, time::{Duration, Instant}};
+use std::{fs, io::{BufReader, BufWriter, Read, Write}, path::Path, time::{Duration, Instant}};
 
 use crate::{
     ac3_timeline_from_frames, assemble_interleaved_track_to_writer, assemble_selected_track_to_writer, demux_pid, find_ac3_candidates,
