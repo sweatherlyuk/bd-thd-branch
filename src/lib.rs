@@ -793,6 +793,16 @@ pub struct DemuxReport {
     pub elementary_bytes: u64,
     pub continuity_errors: u64,
     pub transport_errors: u64,
+    /// Bytes at the very start of the selected PID carried by PUSI=0 packets
+    /// before the first PES start. These are retained as unanchored ES bytes.
+    #[serde(default)]
+    pub leading_unanchored_bytes: usize,
+    #[serde(default)]
+    pub leading_unanchored_packets: usize,
+    #[serde(default)]
+    pub leading_unanchored_elementary_start: Option<u64>,
+    #[serde(default)]
+    pub leading_unanchored_elementary_end: Option<u64>,
     pub pts_90khz: Vec<u64>,
     /// PTS values unwrapped across the 33-bit MPEG clock rollover.
     #[serde(default)]
@@ -819,8 +829,14 @@ pub fn demux_pid(data: &[u8], pid: u16, pes_payload_prefix: usize) -> Result<(Ve
     let mut current_pts = None;
     let mut report = DemuxReport {
         pid, packet_size, pes_packets: 0, elementary_bytes: 0,
-        continuity_errors: 0, transport_errors: 0, pts_90khz: Vec::new(), unwrapped_pts_90khz: Vec::new(), pes_segments: Vec::new(),
+        continuity_errors: 0, transport_errors: 0,
+        leading_unanchored_bytes: 0, leading_unanchored_packets: 0,
+        leading_unanchored_elementary_start: None, leading_unanchored_elementary_end: None,
+        pts_90khz: Vec::new(), unwrapped_pts_90khz: Vec::new(), pes_segments: Vec::new(),
     };
+    let mut leading_unanchored = Vec::new();
+    let mut leading_unanchored_packets = 0usize;
+    let mut seen_pusi = false;
     let mut last_cc: Option<u8> = None;
 
     let flush = |pes: &mut Vec<u8>, out: &mut Vec<u8>, rep: &mut DemuxReport,
@@ -874,6 +890,23 @@ pub fn demux_pid(data: &[u8], pid: u16, pes_payload_prefix: usize) -> Result<(Ve
         let payload = &ts[payload_pos..];
 
         if pusi {
+            // A clip may begin in the middle of a PES packet. Its first TS
+            // packets then legitimately have PUSI=0, but their payload bytes
+            // still belong to the elementary stream. Preserve them without
+            // pretending that they have a PES header or an associated PTS.
+            if !seen_pusi {
+                if !leading_unanchored.is_empty() {
+                    let start = elementary.len() as u64;
+                    elementary.extend_from_slice(&leading_unanchored);
+                    let end = elementary.len() as u64;
+                    report.leading_unanchored_bytes = leading_unanchored.len();
+                    report.leading_unanchored_packets = leading_unanchored_packets;
+                    report.leading_unanchored_elementary_start = Some(start);
+                    report.leading_unanchored_elementary_end = Some(end);
+                }
+                leading_unanchored.clear();
+                seen_pusi = true;
+            }
             flush(&mut current_pes, &mut elementary, &mut report, pes_payload_prefix, &mut current_pts)?;
             ensure!(payload.len() >= 9 && payload[0..3] == [0, 0, 1],
                 "PID 0x{:04x} payload-unit-start is not a PES header", pid);
@@ -889,6 +922,11 @@ pub fn demux_pid(data: &[u8], pid: u16, pes_payload_prefix: usize) -> Result<(Ve
                     | ((p[4] as u64 >> 1) & 0x7f);
                 current_pts = Some(pts);
             }
+        } else if !seen_pusi {
+            // Leading continuation payload has no recoverable PES header/PTS,
+            // but must remain in byte order for codec-level resynchronisation.
+            leading_unanchored.extend_from_slice(payload);
+            leading_unanchored_packets += 1;
         } else if !current_pes.is_empty() {
             current_pes.extend_from_slice(payload);
         }
@@ -939,6 +977,63 @@ mod tests {
         assert_eq!(report.pes_segments[0].elementary_start, 0);
         assert_eq!(report.pes_segments[0].elementary_end, audio.len() as u64);
         assert_eq!(report.pes_segments[0].pts_90khz, None);
+    }
+
+    fn make_test_ts_packet(pid: u16, continuity_counter: u8, pusi: bool, payload: &[u8]) -> Vec<u8> {
+        assert!(payload.len() <= 184);
+        let mut packet = vec![0xff; 188];
+        packet[0] = 0x47;
+        packet[1] = (((pid >> 8) as u8) & 0x1f) | if pusi { 0x40 } else { 0 };
+        packet[2] = pid as u8;
+        if payload.len() == 184 {
+            packet[3] = 0x10 | (continuity_counter & 0x0f);
+            packet[4..].copy_from_slice(payload);
+        } else {
+            packet[3] = 0x30 | (continuity_counter & 0x0f);
+            let adaptation_len = 183 - payload.len();
+            packet[4] = adaptation_len as u8;
+            if adaptation_len > 0 {
+                packet[5] = 0;
+            }
+            let payload_at = 5 + adaptation_len;
+            packet[payload_at..payload_at + payload.len()].copy_from_slice(payload);
+        }
+        packet
+    }
+
+    #[test]
+    fn preserves_initial_pusi_zero_payload_and_recovers_truehd_access_units() {
+        let pid = 0x1100;
+        let fixture = truehd::process::EXAMPLE_DATA;
+        let expected = inspect_truehd(fixture, "fixture", 0).unwrap();
+        assert!(!expected.access_units.is_empty());
+
+        let mut transport_stream = Vec::new();
+        let mut continuity_counter = 0u8;
+        for chunk in fixture.chunks(184) {
+            transport_stream.extend_from_slice(&make_test_ts_packet(
+                pid, continuity_counter, false, chunk,
+            ));
+            continuity_counter = continuity_counter.wrapping_add(1);
+        }
+
+        // The first actual PES start follows the unanchored prefix. An empty
+        // PES payload is sufficient to close the transport-stream fixture.
+        let pes_header = [0, 0, 1, 0xbd, 0, 3, 0x80, 0, 0];
+        transport_stream.extend_from_slice(&make_test_ts_packet(
+            pid, continuity_counter, true, &pes_header,
+        ));
+
+        let (elementary, report) = demux_pid(&transport_stream, pid, 0).unwrap();
+        assert!(elementary.starts_with(fixture));
+        assert_eq!(report.leading_unanchored_bytes, fixture.len());
+        assert_eq!(report.leading_unanchored_packets, fixture.chunks(184).count());
+        assert_eq!(report.leading_unanchored_elementary_start, Some(0));
+        assert_eq!(report.leading_unanchored_elementary_end, Some(fixture.len() as u64));
+
+        let recovered = inspect_truehd(&elementary, "demuxed-fixture", 0).unwrap();
+        assert_eq!(recovered.access_units.len(), expected.access_units.len());
+        assert_eq!(recovered.parse_errors, expected.parse_errors);
     }
 
     #[test]
