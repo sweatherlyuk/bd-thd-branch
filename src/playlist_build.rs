@@ -539,10 +539,14 @@ fn apply_pcm_duplicate_selection(
         let out_major = source_ranges.get(out_index).and_then(|ranges|
             ranges.iter().find(|range| range.offset as u64 == out_frame.source_offset))
             .map(|range| range.major_sync);
-        // Preserve the incoming AU (and any restart point it carries). Only
-        // remove the outgoing duplicate when it is positively known to be minor.
-        let drop_location = match out_major {
-            Some(false) => Some((out_index, out_frame_index)),
+        let in_major = source_ranges.get(in_index).and_then(|ranges|
+            ranges.iter().find(|range| range.offset as u64 == in_frame.source_offset))
+            .map(|range| range.major_sync);
+        // Preserve whichever copy is a major-sync AU. Prefer dropping the outgoing
+        // minor AU; if it is a major sync, drop the incoming minor copy instead.
+        let drop_location = match (out_major, in_major) {
+            (Some(false), _) => Some((out_index, out_frame_index)),
+            (Some(true), Some(false)) => Some((in_index, 0)),
             _ => None,
         };
         if let Some((item_index, frame_index)) = drop_location {
@@ -1869,5 +1873,144 @@ mod pcm_edge_diagnostic_tests {
         assert_eq!(pcm_edge_frame_indices(2), vec![0, 1]);
         assert_eq!(pcm_edge_frame_indices(3), vec![0, 1, 2]);
         assert_eq!(pcm_edge_frame_indices(8), vec![0, 1, 6, 7]);
+    }
+}
+
+
+#[cfg(test)]
+mod pcm_duplicate_selection_tests {
+    use super::*;
+    use crate::{PlaylistAudioFrame, PlayItemAudioTimeline, PlayItemFrameSelection};
+
+    fn timeline(clip: &str, item: usize, offsets: [u64; 2]) -> PlayItemAudioTimeline {
+        PlayItemAudioTimeline {
+            clip_id: clip.into(),
+            play_item_index: Some(item),
+            connection_condition: Some(5),
+            source_path: None,
+            in_time_45khz: 0,
+            out_time_45khz: 100,
+            frames: offsets.into_iter().enumerate().map(|(index, offset)| PlaylistAudioFrame {
+                source_offset: offset,
+                byte_len: 16,
+                pts_90khz_subticks: index as i64 * 75 * PTS_SUBTICKS_PER_TICK,
+                duration_90khz_subticks: 75 * PTS_SUBTICKS_PER_TICK,
+                containing_pes_pts_90khz: None,
+                containing_pes_unwrapped_pts_90khz: None,
+                pts_provenance: None,
+                pts_anchor_pes_index: None,
+                pts_anchor_elementary_offset: None,
+                pts_anchor_unwrapped_90khz: None,
+                pts_anchor_frame_delta: None,
+            }).collect(),
+        }
+    }
+
+    fn matching_samples() -> Vec<[i32; 16]> {
+        (0..40).map(|index| {
+            let mut sample = [0; 16];
+            sample[0] = 10_000 + index;
+            sample[1] = -5_000 + index * 2;
+            sample
+        }).collect()
+    }
+
+    fn edge(offset: u64, samples: Vec<[i32; 16]>) -> TrueHdPcmFrameEdge {
+        TrueHdPcmFrameEdge {
+            source_offset: offset,
+            sample_rate_hz: Some(48_000),
+            channel_count: Some(2),
+            first_sample: samples.first().copied(),
+            last_sample: samples.last().copied(),
+            head_local_peak_abs_delta: None,
+            head_local_sum_squares: None,
+            head_local_delta_count: 0,
+            tail_local_peak_abs_delta: None,
+            tail_local_sum_squares: None,
+            tail_local_delta_count: 0,
+            pcm_samples: Some(samples),
+        }
+    }
+
+    fn selection_plan() -> PlaylistFrameSelectionPlan {
+        PlaylistFrameSelectionPlan {
+            play_items: vec![
+                PlayItemFrameSelection {
+                    clip_id: "out".into(), play_item_index: Some(1),
+                    selected_frame_indices: vec![0, 1], dropped_frame_indices: vec![],
+                },
+                PlayItemFrameSelection {
+                    clip_id: "in".into(), play_item_index: Some(2),
+                    selected_frame_indices: vec![0, 1], dropped_frame_indices: vec![],
+                },
+            ],
+            connections: vec![ConnectionPlanEntry {
+                outgoing_play_item: 1, incoming_play_item: 2,
+                connection_condition: 5, selection: None,
+            }],
+            total_excess_before_90khz_subticks: 0,
+            total_excess_after_90khz_subticks: 0,
+        }
+    }
+
+    fn source_ranges(out_major: bool, in_major: bool) -> Vec<Vec<crate::audio_split::TrueHdRange>> {
+        vec![
+            vec![crate::audio_split::TrueHdRange {
+                offset: 20, major_sync: out_major, ..Default::default()
+            }],
+            vec![crate::audio_split::TrueHdRange {
+                offset: 30, major_sync: in_major, ..Default::default()
+            }],
+        ]
+    }
+
+    fn fixture(out_major: bool, in_major: bool) -> (
+        Vec<PlayItemAudioTimeline>, Vec<Vec<TrueHdPcmFrameEdge>>,
+        Vec<Vec<crate::audio_split::TrueHdRange>>, PlaylistFrameSelectionPlan
+    ) {
+        let samples = matching_samples();
+        (
+            vec![timeline("out", 1, [10, 20]), timeline("in", 2, [30, 40])],
+            vec![vec![edge(20, samples.clone())], vec![edge(30, samples)]],
+            source_ranges(out_major, in_major),
+            selection_plan(),
+        )
+    }
+
+    #[test]
+    fn removes_outgoing_minor_duplicate_and_preserves_incoming_copy() {
+        let (timelines, edges, ranges, mut plan) = fixture(false, false);
+        let removed = apply_pcm_duplicate_selection(&timelines, &edges, &ranges, &mut plan).unwrap();
+        assert_eq!(removed, 1);
+        assert_eq!(plan.play_items[0].selected_frame_indices, vec![0]);
+        assert_eq!(plan.play_items[0].dropped_frame_indices, vec![1]);
+        assert_eq!(plan.play_items[1].selected_frame_indices, vec![0, 1]);
+    }
+
+    #[test]
+    fn removes_incoming_minor_copy_when_outgoing_is_major_sync() {
+        let (timelines, edges, ranges, mut plan) = fixture(true, false);
+        let removed = apply_pcm_duplicate_selection(&timelines, &edges, &ranges, &mut plan).unwrap();
+        assert_eq!(removed, 1);
+        assert_eq!(plan.play_items[0].selected_frame_indices, vec![0, 1]);
+        assert_eq!(plan.play_items[1].selected_frame_indices, vec![1]);
+        assert_eq!(plan.play_items[1].dropped_frame_indices, vec![0]);
+    }
+
+    #[test]
+    fn retains_both_copies_when_both_are_major_syncs() {
+        let (timelines, edges, ranges, mut plan) = fixture(true, true);
+        let removed = apply_pcm_duplicate_selection(&timelines, &edges, &ranges, &mut plan).unwrap();
+        assert_eq!(removed, 0);
+        assert_eq!(plan.play_items[0].selected_frame_indices, vec![0, 1]);
+        assert_eq!(plan.play_items[1].selected_frame_indices, vec![0, 1]);
+    }
+
+    #[test]
+    fn does_not_remove_when_full_pcm_is_unavailable() {
+        let (timelines, mut edges, ranges, mut plan) = fixture(false, false);
+        edges[1][0].pcm_samples = None;
+        let removed = apply_pcm_duplicate_selection(&timelines, &edges, &ranges, &mut plan).unwrap();
+        assert_eq!(removed, 0);
     }
 }
