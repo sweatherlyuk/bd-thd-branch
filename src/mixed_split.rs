@@ -690,9 +690,10 @@ mod tests {
         let split = split_mixed_clip(clipped, &segments).unwrap();
         assert!(!split.report.truehd_access_units.is_empty());
         assert!(split.report.truehd_access_units[0].offset > 0);
+        let first = &split.report.truehd_access_units[0];
         assert_eq!(
-            split.report.truehd_access_units.len(),
-            split.truehd_bytes.len().checked_sub(0).map(|_| split.report.truehd_access_units.len()).unwrap()
+            &split.truehd_bytes[..first.length],
+            &clipped[first.offset..first.offset + first.length]
         );
     }
 
