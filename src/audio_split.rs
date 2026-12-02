@@ -167,10 +167,24 @@ pub fn find_ac3_candidates(data: &[u8], truehd_ranges: &[(usize, usize)]) -> Vec
 
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrueHdRestartTiming {
+    pub presentation_index: usize,
+    pub block_index: usize,
+    pub restart_sync_word: u16,
+    pub output_timing_16: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrueHdRange {
     pub offset: usize,
     pub length: usize,
     pub major_sync: bool,
+    /// 16-bit TrueHD AU input clock, read directly from the AU header.
+    #[serde(default)]
+    pub input_timing_16: Option<u16>,
+    /// Parsed output-clock values carried by restart headers in this AU.
+    #[serde(default)]
+    pub restart_output_timings: Vec<TrueHdRestartTiming>,
     /// PTS of the PES payload containing the AU's first byte; not an AU-level PTS.
     pub containing_pes_pts_90khz: Option<u64>,
     pub containing_pes_unwrapped_pts_90khz: Option<i64>,
