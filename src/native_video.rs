@@ -147,7 +147,7 @@ fn avc_vui_timing(bits: &mut Bits) -> Option<CodecTiming> {
     if !fixed { return Some(CodecTiming { provenance: Some("AVC_VUI_timing_non_fixed_cadence".into()), ..CodecTiming::default() }); }
     let (rate, duration) = ratio_timing(num_units, time_scale, 2)?;
     Some(CodecTiming { frame_rate: Some(rate), frame_duration_90khz_subticks: Some(duration),
-        provenance: Some("AVC_SPS_VUI_fixed_frame_rate".into()), fixed_cadence: true })
+        provenance: Some("AVC_SPS_VUI_fixed_frame_rate".into()), fixed_cadence: true, picture_units_are_frames: Some(true) })
 }
 fn avc_sps_timing(data: &[u8], nal: Nal) -> Option<CodecTiming> {
     let mut b = Bits::from_ebsp(&data[nal.payload + 1..nal.end]);
