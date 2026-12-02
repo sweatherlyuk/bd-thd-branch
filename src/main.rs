@@ -563,6 +563,8 @@ fn run() -> Result<()> {
             let report = build_playlist_timing_diagnostics(&disc_root, &playlist, &output_dir, pes_prefix)?;
             println!("Timing diagnostics complete: {} PlayItems, {} TrueHD AUs, {} AC-3 frames.",
                 report.play_item_count, report.truehd_access_unit_count, report.ac3_frame_count);
+            println!("TrueHD extractor errors: {}; parser errors: {}; decoder errors: {}.",
+                report.truehd_extractor_errors, report.truehd_parse_errors, report.truehd_decode_errors);
             println!("Video timing JSON: {}", report.video_timing_json);
             println!("Video boundary CSV: {}", report.video_timing_boundaries_csv);
             println!("Video PES timing CSV: {}", report.video_timing_pes_csv);
