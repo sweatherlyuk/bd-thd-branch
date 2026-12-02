@@ -45,6 +45,17 @@ Retained AU payloads and embedded timing fields are not retimed or rewritten by 
 
 AC-3 core frames are selected independently using the existing per-codec duration/overlap planner; the TrueHD PCM matcher is not applied to compressed AC-3 frames. This distinction is also reflected in the timing reports.
 
+### Interpreting TrueHD boundary timing fields
+
+The truehd-branch-timing.json and CSV diagnostics deliberately report two different outgoing-boundary quantities:
+
+- **a_m_90khz_subticks (A_m)** is the raw boundary offset: OUT_TIME - PTS[m]. It measures from the outgoing final AU's PTS to the MPLS OUT boundary.
+- **outgoing_excess_90khz_subticks** is the complementary outgoing duration contribution: duration[m] - A_m. This is the quantity added to the patent-style accumulated-excess calculation when the outgoing AU is retained. It is **not** the raw A_m offset.
+
+For example, with a 75-tick AU and A_m = 60 ticks, the outgoing excess is 75 - 60 = 15 ticks. The two values are complements within the AU duration; they must not be used interchangeably.
+
+The report's timing_definitions metadata repeats these definitions for JSON consumers. All fields suffixed _90khz_subticks are measured in 1/1568th of a 90 kHz tick. These are timing diagnostics; the current PCM-based TrueHD duplicate selector does not use A_m, B_n, or the patent-style accumulated excess to decide which AU to remove.
+
 ## TrueHD integrity validation
 
 By default, `process` parses and decodes the assembled TrueHD stream, checks its lossless-check information, repairs affected restart-header lossless-check values and dependent substream integrity fields when necessary, then validates the repaired output again.
