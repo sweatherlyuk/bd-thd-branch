@@ -403,6 +403,9 @@ fn split_mixed_clip_internal(
         );
 
         let (pts, unwrapped_pts) = pes_timing(pes_segments, source_start);
+        let mut input_timing_16 = frame.data.get(2..4)
+            .map(|bytes| u16::from_be_bytes([bytes[0], bytes[1]]));
+        let mut restart_output_timings = Vec::new();
         let mut decoded_samples = None;
         let mut sample_rate_hz = None;
         let mut presentation_sample_start = None;
@@ -417,7 +420,21 @@ fn split_mixed_clip_internal(
         let mut pcm_channel_count = None;
         let mut pcm_samples = None;
         match parser.parse_recovering(&frame) {
-            Some(au) => match decoder.decode_presentation(&au, 0) {
+            Some(au) => {
+                input_timing_16 = Some(au.input_timing);
+                for (presentation_index, segment) in au.substream_segment.iter().enumerate() {
+                    for (block_index, block) in segment.block.iter().enumerate() {
+                        if let Some(header) = &block.restart_header {
+                            restart_output_timings.push(crate::audio_split::TrueHdRestartTiming {
+                                presentation_index,
+                                block_index,
+                                restart_sync_word: u16::from(header.restart_sync_word),
+                                output_timing_16: header.output_timing,
+                            });
+                        }
+                    }
+                }
+                match decoder.decode_presentation(&au, 0) {
                 Ok(decoded) => {
                     decoded_samples = Some(decoded.sample_length);
                     sample_rate_hz = Some(decoded.sampling_frequency);
@@ -442,7 +459,8 @@ fn split_mixed_clip_internal(
                     sample_cursor = sample_cursor.saturating_add(decoded.sample_length as u64);
                 }
                 Err(_) => truehd_decode_errors += 1,
-            },
+                }
+            }
             None => {
                 truehd_parse_errors += 1;
                 decoder.reset_for_next_major_sync();
@@ -499,6 +517,8 @@ fn split_mixed_clip_internal(
             offset: source_start,
             length: frame.data.len(),
             major_sync: frame.is_major_sync(),
+            input_timing_16,
+            restart_output_timings,
             containing_pes_pts_90khz: pts,
             containing_pes_unwrapped_pts_90khz: unwrapped_pts,
             decoded_samples,
