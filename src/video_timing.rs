@@ -252,6 +252,11 @@ fn nearest_grid_error(offset: i64, duration: i64) -> Option<(i64, i64)> {
     let index = (i128::from(offset) - i128::from(error)) / i128::from(duration);
     Some((error, i64::try_from(index).ok()?))
 }
+fn mlp_segment_duration(packet_count: Option<u64>, frame_duration: Option<i64>) -> Option<i64> {
+    let (count, duration) = (packet_count?, frame_duration?);
+    i64::try_from(i128::from(count).checked_mul(i128::from(duration))?).ok()
+}
+
 fn build_boundaries(items: &[VideoPlayItemDiagnostic]) -> Vec<VideoBoundaryDiagnostic> {
     let origin = items.iter().find_map(|item| item.first_frame_playlist_90khz_subticks);
     let grid_duration = items.iter().find_map(|item| item.frame_duration_90khz_subticks);
@@ -320,11 +325,9 @@ pub fn collect(items: &[crate::DiscPlayItemReport]) -> VideoTimingReport {
             }
         };
         let mut diagnostic = diagnostic;
-        let mlp_duration = diagnostic.whole_clip_video_packet_count
-            .zip(diagnostic.frame_duration_90khz_subticks)
-            .and_then(|(count, frame_duration)| {
-                i64::try_from(i128::from(count).checked_mul(i128::from(frame_duration))?).ok()
-            });
+        let mlp_duration = mlp_segment_duration(
+            diagnostic.whole_clip_video_packet_count, diagnostic.frame_duration_90khz_subticks,
+        );
         diagnostic.mlp_segment_duration_90khz_subticks = mlp_duration;
         diagnostic.mlp_segment_start_playlist_90khz_subticks = mlp_start;
         diagnostic.mlp_segment_end_playlist_90khz_subticks = mlp_start.zip(mlp_duration)
@@ -373,6 +376,13 @@ mod tests {
     #[test]
     fn converts_23976_frame_period_to_exact_subticks() {
         assert_eq!(round_ratio(SUBTICKS_PER_SECOND * 1_001, 24_000), Some(5_885_880));
+    }
+    #[test]
+    fn mlp_segment_duration_uses_full_clip_packet_count() {
+        // 23.976 fps: 10,000 video packets correspond to 417.083333... seconds.
+        let duration = mlp_segment_duration(Some(10_000), Some(5_885_880)).unwrap();
+        assert_eq!(duration, 58_858_800_000);
+        assert!((duration as f64 / (90_000.0 * 1_568.0) - 417.0833333333).abs() < 0.000001);
     }
     #[test]
     fn finds_signed_nearest_grid_error() {
