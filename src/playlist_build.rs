@@ -1300,6 +1300,9 @@ pub struct PlaylistTimingReport {
     pub play_item_count: usize,
     pub truehd_access_unit_count: usize,
     pub ac3_frame_count: usize,
+    pub truehd_extractor_errors: usize,
+    pub truehd_parse_errors: usize,
+    pub truehd_decode_errors: usize,
     pub video_timing_json: String,
     pub video_timing_boundaries_csv: String,
     pub video_timing_pes_csv: String,
@@ -1346,6 +1349,9 @@ pub fn build_playlist_timing_diagnostics(
     let mut truehd_pcm_edges: Vec<Vec<TrueHdPcmFrameEdge>> = Vec::with_capacity(scan.items.len());
     let mut truehd_access_unit_count = 0usize;
     let mut ac3_frame_count = 0usize;
+    let mut truehd_extractor_errors = 0usize;
+    let mut truehd_parse_errors = 0usize;
+    let mut truehd_decode_errors = 0usize;
 
     for item in &scan.items {
         let video = video_timing.play_items.get(item.index.saturating_sub(1))
@@ -1374,6 +1380,9 @@ pub fn build_playlist_timing_diagnostics(
         ).with_context(|| format!("splitting mixed audio for timing diagnostics on PlayItem {}", item.index))?;
         truehd_access_unit_count += split.report.truehd_access_units.len();
         ac3_frame_count += split.report.ac3_frames.len();
+        truehd_extractor_errors += split.report.extractor_errors;
+        truehd_parse_errors += split.report.truehd_parse_errors;
+        truehd_decode_errors += split.report.truehd_decode_errors;
         truehd_internal_ranges.push(split.report.truehd_access_units.clone());
 
         let has_ac3 = !split.ac3_bytes.is_empty();
@@ -1512,6 +1521,9 @@ pub fn build_playlist_timing_diagnostics(
         play_item_count: scan.items.len(),
         truehd_access_unit_count,
         ac3_frame_count,
+        truehd_extractor_errors,
+        truehd_parse_errors,
+        truehd_decode_errors,
         video_timing_json: video_timing_json_path.display().to_string(),
         video_timing_boundaries_csv: video_timing_csv_path.display().to_string(),
         video_timing_pes_csv: video_timing_pes_csv_path.display().to_string(),
