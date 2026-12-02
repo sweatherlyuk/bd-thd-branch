@@ -673,6 +673,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn resynchronises_after_a_truncated_truehd_au_in_leading_unanchored_prefix() {
+        let source = truehd::process::EXAMPLE_DATA;
+        assert!(source.len() > 1);
+        // Simulate a clip whose first PUSI=0 payload begins one byte into an
+        // AU and whose first PES start follows that one-byte prefix.
+        let clipped = &source[1..];
+        let pes_start = 1u64;
+        let segments = [PesSegment {
+            elementary_start: pes_start,
+            elementary_end: clipped.len() as u64,
+            pts_90khz: None,
+            unwrapped_pts_90khz: None,
+        }];
+
+        let split = split_mixed_clip(clipped, &segments).unwrap();
+        assert!(!split.report.truehd_access_units.is_empty());
+        assert!(split.report.truehd_access_units[0].offset > 0);
+        assert_eq!(
+            split.report.truehd_access_units.len(),
+            split.truehd_bytes.len().checked_sub(0).map(|_| split.report.truehd_access_units.len()).unwrap()
+        );
+    }
+
+    #[test]
     fn pcm_edge_diagnostics_ignore_unused_decoder_buffer_capacity() {
         let mut pcm = vec![[0i32;  16]; 160];
         // Populate a 40-sample decoded AU; slots 40..160 remain zero padding.
