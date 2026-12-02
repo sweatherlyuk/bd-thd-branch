@@ -85,7 +85,7 @@ impl Bits {
         let mut rbsp = Vec::with_capacity(data.len());
         let mut zeros = 0;
         for &b in data {
-            if zeros >= 2 && b == 3 { zeros = 0; continue; }
+            if zeros >= 2 && b == 3 { continue; }
             rbsp.push(b);
             if b == 0 { zeros += 1; } else { zeros = 0; }
         }
@@ -173,22 +173,43 @@ fn avc_sps_timing(data: &[u8], nal: Nal) -> Option<CodecTiming> {
     if !frame_mbs_only { b.flag()?; }
     b.flag()?;
     if b.flag()? { b.ue()?; b.ue()?; b.ue()?; b.ue()?; }
+    if !frame_mbs_only { return Some(CodecTiming { provenance: Some("AVC_interlaced_or_field_picture_cadence_not_yet_resolved".into()), ..CodecTiming::default() }); }
     if b.flag()? { avc_vui_timing(&mut b) } else { Some(CodecTiming::default()) }
 }
 
 fn mpeg2_timing(data: &[u8], nals: &[Nal]) -> Option<CodecTiming> {
     const RATES: [(u32,u32); 9] = [(0,0),(24_000,1_001),(24,1),(25,1),(30_000,1_001),(30,1),(50,1),(60_000,1_001),(60,1)];
-    for n in nals.iter().filter(|n| n.code == 0xb3) {
-        if n.payload + 4 > n.end { continue; }
-        let code = data[n.payload + 3] & 0x0f;
-        let (num, den) = *RATES.get(code as usize)?;
-        if num == 0 { continue; }
-        let rate_gcd = gcd(u64::from(num), u64::from(den));
-        let duration = (90_000i128 * i128::from(den) * 1_568 + i128::from(num)/2) / i128::from(num);
-        return Some(CodecTiming { frame_rate: Some(format!("{}/{}",u64::from(num)/rate_gcd,u64::from(den)/rate_gcd)),
-            frame_duration_90khz_subticks: i64::try_from(duration).ok(), provenance: Some("MPEG2_sequence_header_frame_rate_code".into()), fixed_cadence: true });
+    let sequence = nals.iter().find(|n| n.code == 0xb3 && n.payload + 4 <= n.end)?;
+    let code = data[sequence.payload + 3] & 0x0f;
+    let (mut num, mut den) = *RATES.get(code as usize)?;
+    if num == 0 { return None; }
+    // MPEG-2 sequence_extension may refine the base sequence-header rate.
+    for ext in nals.iter().filter(|n| n.code == 0xb5 && n.payload < n.end) {
+        let mut b = Bits::from_ebsp(&data[ext.payload..ext.end]);
+        if b.read(4)? == 1 {
+            b.skip(8 + 1 + 2 + 2 + 12 + 1 + 8 + 1)?;
+            let n = b.read(2)? as u32;
+            let d = b.read(5)? as u32;
+            num = num.checked_mul(n + 1)?;
+            den = den.checked_mul(d + 1)?;
+            break;
+        }
     }
-    None
+    // Picture-coding extensions identify field pictures. Until field pairing is
+    // modelled, do not assign a full-frame duration to individual field AUs.
+    for ext in nals.iter().filter(|n| n.code == 0xb5 && n.payload < n.end) {
+        let mut b = Bits::from_ebsp(&data[ext.payload..ext.end]);
+        if b.read(4)? == 8 {
+            b.skip(16 + 2)?;
+            if b.read(2)? != 3 {
+                return Some(CodecTiming { provenance: Some("MPEG2_field_picture_timing_not_yet_resolved".into()), ..CodecTiming::default() });
+            }
+        }
+    }
+    let rate_gcd = gcd(u64::from(num), u64::from(den));
+    let duration = (90_000i128 * i128::from(den) * 1_568 + i128::from(num)/2) / i128::from(num);
+    Some(CodecTiming { frame_rate: Some(format!("{}/{}",u64::from(num)/rate_gcd,u64::from(den)/rate_gcd)),
+        frame_duration_90khz_subticks: i64::try_from(duration).ok(), provenance: Some("MPEG2_sequence_header_and_extension_frame_rate".into()), fixed_cadence: true })
 }
 
 fn hevc_skip_profile_tier_level(b: &mut Bits, max_sub_layers: usize) -> Option<()> {
@@ -229,11 +250,16 @@ fn hevc_vui_timing(b: &mut Bits) -> Option<CodecTiming> {
     if b.flag()? {}
     if b.flag()? { b.skip(3)?; if b.flag()? { b.skip(24)?; } }
     if b.flag()? { b.ue()?; b.ue()?; }
-    b.flag()?; b.flag()?; b.flag()?;
+    b.flag()?;
+    let field_seq = b.flag()?;
+    b.flag()?;
     if b.flag()? { for _ in 0..4 { b.ue()?; } }
     if !b.flag()? { return Some(CodecTiming::default()); }
     let num_units = b.read(32)? as u32;
     let time_scale = b.read(32)? as u32;
+    if field_seq {
+        return Some(CodecTiming { provenance: Some("HEVC_field_sequence_timing_not_yet_resolved".into()), ..CodecTiming::default() });
+    }
     let poc_proportional = b.flag()?;
     if !poc_proportional {
         return Some(CodecTiming { provenance: Some("HEVC_VUI_timing_without_POC_proportional_cadence".into()), ..CodecTiming::default() });
