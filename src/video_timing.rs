@@ -544,7 +544,7 @@ pub fn write_boundaries_csv(report: &VideoTimingReport, path: &Path) -> Result<(
 }
 
 /// Write every source video PES timestamp and its elementary-stream byte range.
-pub fn write_pes_csv(pub fn write_pes_csv(report: &VideoTimingReport, path: &Path) -> Result<()> {
+pub fn write_pes_csv(report: &VideoTimingReport, path: &Path) -> Result<()> {
     use std::io::Write;
     let file = std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
     let mut writer = std::io::BufWriter::new(file);
