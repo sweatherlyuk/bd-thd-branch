@@ -22,10 +22,10 @@ The required `--audio-layout` accepts:
 
 Processing uses temporary working files internally, which are removed automatically. It does not retain per-PlayItem intermediate clips or timing/debug sidecars.
 
-### Generate timing reports
+### Diagnose playlist timing and continuity
 
 ```sh
-bd-thd-branch generate-timings /media/mydisc 00800 --output-dir timing-output
+bd-thd-branch diagnose /media/mydisc 00800 --output-dir timing-output
 ```
 
 This command analyses the selected playlist without assembling audio output tracks. It generates diagnostic reports only: video picture/PES timing, TrueHD and AC-3 frame timing, TrueHD branch-boundary and decoded PCM reports, TrueHD internal 16-bit clock reports, and combined audio/video boundary reports. It does not create audio streams or Matroska v2 timecode sidecars. The same PCM duplicate-removal decision is used by `process` and reported here.
