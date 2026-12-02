@@ -172,6 +172,14 @@ pub fn build(video: &VideoTimingReport, items: &[BuiltPlayItemReport],
         let video_measurable = out.picture_timing_complete && inc.picture_timing_complete
             && out.last_frame_end_playlist_90khz_subticks.is_some()
             && inc.first_frame_playlist_90khz_subticks.is_some();
+        let truehd_av_edges_available = thd.outgoing_last_au_end_playlist_90khz_subticks.is_some()
+            && thd.incoming_first_au_start_playlist_90khz_subticks.is_some();
+        let ac3_av_edges_available = ac3_track.as_ref().map(|track|
+            track.outgoing_last_au_end_playlist_90khz_subticks.is_some()
+                && track.incoming_first_au_start_playlist_90khz_subticks.is_some()).unwrap_or(true);
+        let av_alignment_status = if !video_measurable { "indeterminate_video_picture_timing_incomplete" }
+            else if truehd_av_edges_available && ac3_av_edges_available { "measured_offsets" }
+            else { "partial_audio_edge_data" };
         let video_value = serde_json::json!({
             "status": if video_measurable { "measurable" } else { "indeterminate_picture_pts_or_fixed_cadence_incomplete" },
             "continuity": if video_measurable {
@@ -197,7 +205,9 @@ pub fn build(video: &VideoTimingReport, items: &[BuiltPlayItemReport],
             "picture_pts_and_fixed_duration_available": video_measurable
         });
         let av_value = serde_json::json!({
-            "status": if video_measurable { "measured_offsets" } else { "indeterminate_video_picture_timing_incomplete" },
+            "status": av_alignment_status,
+            "truehd_edge_offsets_available": truehd_av_edges_available,
+            "ac3_edge_offsets_available": ac3_av_edges_available,
             "interpretation": "Audio AU edges are compared with the actual adjacent video picture edges. A non-zero offset is not automatically an error because audio AU durations and video frame durations differ.",
             "truehd_outgoing_au_end_minus_video_outgoing_picture_end_90khz_subticks":
                 thd.outgoing_last_au_end_playlist_90khz_subticks.zip(out.last_frame_end_playlist_90khz_subticks)
