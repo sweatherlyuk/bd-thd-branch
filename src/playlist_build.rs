@@ -300,6 +300,7 @@ pub struct PlaylistBuildReport {
     pub video_timing: crate::video_timing::VideoTimingReport,
     pub video_timing_json: String,
     pub video_timing_csv: String,
+    pub video_timing_pes_csv: String,
     pub truehd_output: Option<String>,
     pub ac3_output: Option<String>,
     pub interleaved_output: Option<String>,
@@ -754,8 +755,10 @@ pub fn build_playlist_candidates(
     let video_timing = crate::video_timing::collect(&scan.items);
     let video_timing_json_path = output_dir.join("video-timing.json");
     let video_timing_csv_path = output_dir.join("video-timing-boundaries.csv");
+    let video_timing_pes_csv_path = output_dir.join("video-timing-pes.csv");
     crate::write_json(&video_timing, &video_timing_json_path)?;
     crate::video_timing::write_boundaries_csv(&video_timing, &video_timing_csv_path)?;
+    crate::video_timing::write_pes_csv(&video_timing, &video_timing_pes_csv_path)?;
 
     // A previous run may have been interrupted, leaving its temporary directory behind.
     // Clean only our own prefixed work directories; preserve all other user content.
@@ -1202,6 +1205,7 @@ pub fn build_playlist_candidates(
         video_timing,
         video_timing_json: video_timing_json_path.display().to_string(),
         video_timing_csv: video_timing_csv_path.display().to_string(),
+        video_timing_pes_csv: video_timing_pes_csv_path.display().to_string(),
         truehd_output,
         ac3_output,
         interleaved_output,
