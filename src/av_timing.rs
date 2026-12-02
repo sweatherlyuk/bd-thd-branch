@@ -182,7 +182,7 @@ pub fn build(video: &VideoTimingReport, items: &[BuiltPlayItemReport],
         let video_value = serde_json::json!({
             "status": if video_measurable { "measurable" } else { "indeterminate_picture_pts_or_picture_structure_incomplete" },
             "continuity": if video_measurable {
-                out.last_frame_end_playlist_90khz_subticks.zip(inc.first_frame_playlist_90khz_subticks)
+                out.last_picture_end_playlist_90khz_subticks.zip(inc.first_picture_start_playlist_90khz_subticks)
                     .map(|(end,start)| if start == end { "continuous" } else if start > end { "gap" } else { "overlap" })
             } else { None },
             "outgoing_last_picture_pts_clip_90khz_subticks": out.last_picture_pts_clip_90khz_subticks,
@@ -199,27 +199,27 @@ pub fn build(video: &VideoTimingReport, items: &[BuiltPlayItemReport],
             "incoming_median_picture_interval_90khz_subticks": inc.median_picture_interval_90khz_subticks,
             "outgoing_picture_duration_provenance": out.frame_timing_provenance,
             "incoming_picture_duration_provenance": inc.frame_timing_provenance,
-            "outgoing_last_picture_end_playlist_90khz_subticks": out.last_frame_end_playlist_90khz_subticks,
-            "incoming_first_picture_start_playlist_90khz_subticks": inc.first_frame_playlist_90khz_subticks,
+            "outgoing_last_picture_end_playlist_90khz_subticks": out.last_picture_end_playlist_90khz_subticks,
+            "incoming_first_picture_start_playlist_90khz_subticks": inc.first_picture_start_playlist_90khz_subticks,
             "picture_pts_and_adjacent_duration_available": video_measurable
         });
         let av_value = serde_json::json!({
             "status": av_alignment_status,
             "truehd_edge_offsets_available": truehd_av_edges_available,
             "ac3_edge_offsets_available": ac3_av_edges_available,
-            "interpretation": "Audio AU edges are compared with the actual adjacent video picture edges. A non-zero offset is not automatically an error because audio AU durations and video frame durations differ.",
+            "interpretation": "Audio AU edges are compared with the effective selected video picture edges (the outgoing picture end is clipped at MPLS OUT). A non-zero offset is not automatically an error because audio AU durations and picture durations differ.",
             "truehd_outgoing_au_end_minus_video_outgoing_picture_end_90khz_subticks":
-                thd.outgoing_last_au_end_playlist_90khz_subticks.zip(out.last_frame_end_playlist_90khz_subticks)
+                thd.outgoing_last_au_end_playlist_90khz_subticks.zip(out.last_picture_end_playlist_90khz_subticks)
                     .map(|(audio,video)| audio.saturating_sub(video)),
             "truehd_incoming_au_start_minus_video_incoming_picture_start_90khz_subticks":
-                thd.incoming_first_au_start_playlist_90khz_subticks.zip(inc.first_frame_playlist_90khz_subticks)
+                thd.incoming_first_au_start_playlist_90khz_subticks.zip(inc.first_picture_start_playlist_90khz_subticks)
                     .map(|(audio,video)| audio.saturating_sub(video)),
             "ac3_outgoing_au_end_minus_video_outgoing_picture_end_90khz_subticks":
                 ac3_track.as_ref().and_then(|v| v.outgoing_last_au_end_playlist_90khz_subticks)
-                    .zip(out.last_frame_end_playlist_90khz_subticks).map(|(audio,video)| audio.saturating_sub(video)),
+                    .zip(out.last_picture_end_playlist_90khz_subticks).map(|(audio,video)| audio.saturating_sub(video)),
             "ac3_incoming_au_start_minus_video_incoming_picture_start_90khz_subticks":
                 ac3_track.as_ref().and_then(|v| v.incoming_first_au_start_playlist_90khz_subticks)
-                    .zip(inc.first_frame_playlist_90khz_subticks).map(|(audio,video)| audio.saturating_sub(video))
+                    .zip(inc.first_picture_start_playlist_90khz_subticks).map(|(audio,video)| audio.saturating_sub(video))
         });
         AvBoundaryDiagnostic {
             outgoing_play_item: out.play_item_index, incoming_play_item: inc.play_item_index,
