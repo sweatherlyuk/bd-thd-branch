@@ -65,9 +65,14 @@ pub struct TrueHdBranchTimingDiagnostic {
     pub outgoing_last: BranchBoundaryFrameDiagnostic,
     pub incoming_first: BranchBoundaryFrameDiagnostic,
     pub incoming_next: BranchBoundaryFrameDiagnostic,
+    /// Raw outgoing boundary offset: A_m = OUT_TIME - PTS[m].
+    /// This is not the outgoing excess duration.
     pub a_m_90khz_subticks: Option<i64>,
+    /// Raw incoming boundary offset: B_n = PTS[n] - IN_TIME.
     pub b_n_90khz_subticks: Option<i64>,
+    /// Complementary outgoing duration contribution: duration[m] - A_m.
     pub outgoing_excess_90khz_subticks: Option<i64>,
+    /// Incoming duration contribution, equal to B_n when the incoming AU is considered.
     pub incoming_excess_90khz_subticks: Option<i64>,
     pub total_excess_before_90khz_subticks: i64,
     pub total_excess_after_90khz_subticks: i64,
@@ -700,6 +705,8 @@ fn build_truehd_branch_timing_diagnostics(
             * i128::from(PTS_SUBTICKS_PER_TICK);
         let in_boundary = i128::from(incoming.in_time_45khz) * 2
             * i128::from(PTS_SUBTICKS_PER_TICK);
+        // Keep the raw patent boundary offset A_m distinct from the
+        // complementary duration contribution (duration[m] - A_m).
         let a_m = i64::try_from(out_boundary - i128::from(outgoing.frames[last_index].pts_90khz_subticks))
             .context("outgoing boundary offset exceeds signed 64-bit range")?;
         let b_n = i64::try_from(i128::from(incoming.frames[0].pts_90khz_subticks) - in_boundary)
@@ -1312,7 +1319,13 @@ pub fn build_playlist_timing_diagnostics(
     let truehd_branch_timing_json_path = output_dir.join("truehd-branch-timing.json");
     let truehd_branch_timing_csv_path = output_dir.join("truehd-branch-timing.csv");
     crate::write_json(&serde_json::json!({
-        "note": "PTS values are anchored at exact PES payload-start AU boundaries (or the recognized initial timestamp prefix) and propagated by decoded AU duration; containing-PES PTS alone is not treated as exact AU PTS. Values are integer 1/1568th-of-90kHz subticks.",
+        "note": "PTS values are anchored at exact PES payload-start AU boundaries (or the recognized initial timestamp prefix) and propagated by decoded AU duration; containing-PES PTS alone is not treated as exact AU PTS. All *_90khz_subticks values are integer 1/1568th-of-90kHz subticks.",
+        "timing_definitions": {
+            "a_m_90khz_subticks": "Raw outgoing boundary offset A_m = OUT_TIME - PTS[m]. This is the distance from the outgoing final AU PTS to the MPLS OUT boundary; it is not the outgoing excess duration.",
+            "outgoing_excess_90khz_subticks": "Complementary outgoing duration contribution = duration[m] - A_m. Do not label or interpret this value as A_m.",
+            "b_n_90khz_subticks": "Raw incoming boundary offset B_n = PTS[n] - IN_TIME.",
+            "incoming_excess_90khz_subticks": "Incoming contribution B_n when the incoming first AU is included by the patent-style calculation."
+        },
         "connections": &truehd_branch_timing
     }), &truehd_branch_timing_json_path)?;
     write_truehd_branch_timing_csv(&truehd_branch_timing, &truehd_branch_timing_csv_path)?;
