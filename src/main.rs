@@ -557,6 +557,22 @@ fn run() -> Result<()> {
             println!("Audio change audit (CSV): {}", report.audio_audit_csv);
             println!("TrueHD branch timing audit (JSON): {}", report.truehd_branch_timing_json);
             println!("TrueHD branch timing audit (CSV): {}", report.truehd_branch_timing_csv);
+            println!("Video timing audit (JSON): {}", report.video_timing_json);
+            println!("Video boundary audit (CSV): {}", report.video_timing_csv);
+            for item in &report.play_items {
+                let video = &item.video;
+                println!("Video PI {:03} clip={} status={} selected_frames={:?} selected_packets={:?} whole_clip_packets={:?} decoded_frames={:?} rate={:?} first_pts_subticks={:?} last_pts_subticks={:?}",
+                    video.play_item_index, video.clip_id, video.status, video.selected_decoded_frame_count,
+                    video.selected_video_packet_count, video.whole_clip_video_packet_count,
+                    video.whole_clip_decoded_frame_count, video.frame_rate,
+                    video.first_frame_pts_90khz_subticks, video.last_frame_pts_90khz_subticks);
+            }
+            for boundary in &report.video_timing.boundaries {
+                println!("Video boundary PI {}->{} gap_overlap_subticks={:?} grid_aligned={:?} grid_error_subticks={:?}",
+                    boundary.outgoing_play_item, boundary.incoming_play_item,
+                    boundary.gap_overlap_90khz_subticks, boundary.boundary_falls_on_video_frame_grid,
+                    boundary.boundary_grid_error_90khz_subticks);
+            }
             if let Some(path) = &report.truehd_output {
                 println!("Wrote candidate TrueHD track: {path}");
             }

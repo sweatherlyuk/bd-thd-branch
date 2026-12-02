@@ -1,0 +1,343 @@
+//! Video-frame timing diagnostics for each MPLS PlayItem.
+//!
+//! ffprobe scans each unique (M2TS path, primary-video PID) once. It reports whole-clip
+//! packet/frame counts (packet count is comparable to MLP's timing basis) and decoded
+//! frame PTS values filtered to the PlayItem IN/OUT. It never influences audio selection.
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{collections::HashMap, path::Path, process::Command};
+
+const SUBTICKS_PER_SECOND: i128 = 90_000 * 1_568;
+const PTS_WRAP_SUBTICKS: i128 = (1i128 << 33) * 1_568;
+const GRID_TOLERANCE_SUBTICKS: i64 = 1_568;
+
+#[derive(Debug, Clone)]
+struct TimedVideoUnit { pts_subticks: i64, duration_subticks: i64 }
+
+#[derive(Debug, Clone)]
+struct ClipVideoProbe {
+    codec_name: Option<String>,
+    frame_rate: Option<String>,
+    frame_duration_subticks: Option<i64>,
+    whole_clip_packet_count: Option<u64>,
+    whole_clip_frame_count: Option<u64>,
+    packets: Vec<TimedVideoUnit>,
+    frames: Vec<TimedVideoUnit>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VideoPlayItemDiagnostic {
+    pub play_item_index: usize,
+    pub clip_id: String,
+    pub video_pid: Option<u16>,
+    pub status: String,
+    pub detail: Option<String>,
+    pub codec_name: Option<String>,
+    pub frame_rate: Option<String>,
+    pub frame_duration_90khz_subticks: Option<i64>,
+    /// Whole-M2TS packet count, matching the basis used by MLP's generate_timings.
+    pub whole_clip_video_packet_count: Option<u64>,
+    pub whole_clip_decoded_frame_count: Option<u64>,
+    pub selected_video_packet_count: Option<usize>,
+    pub selected_decoded_frame_count: Option<usize>,
+    /// Clip-local PTS values in 1/1568 of a 90 kHz tick.
+    pub first_frame_pts_90khz_subticks: Option<i64>,
+    pub last_frame_pts_90khz_subticks: Option<i64>,
+    pub last_frame_duration_90khz_subticks: Option<i64>,
+    pub segment_start_playlist_90khz_subticks: i64,
+    pub first_frame_playlist_90khz_subticks: Option<i64>,
+    pub last_frame_end_playlist_90khz_subticks: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VideoBoundaryDiagnostic {
+    pub outgoing_play_item: usize,
+    pub incoming_play_item: usize,
+    pub outgoing_clip_id: String,
+    pub incoming_clip_id: String,
+    /// Positive means a presentation gap; negative means the outgoing frame overlaps the incoming start.
+    pub gap_overlap_90khz_subticks: Option<i64>,
+    pub outgoing_last_frame_end_playlist_90khz_subticks: Option<i64>,
+    pub incoming_first_frame_playlist_90khz_subticks: Option<i64>,
+    pub incoming_first_frame_offset_from_segment_start_90khz_subticks: Option<i64>,
+    pub boundary_falls_on_video_frame_grid: Option<bool>,
+    pub boundary_grid_error_90khz_subticks: Option<i64>,
+    pub boundary_grid_index: Option<i64>,
+    pub frame_duration_90khz_subticks: Option<i64>,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VideoTimingReport {
+    pub note: String,
+    pub probe: String,
+    pub play_items: Vec<VideoPlayItemDiagnostic>,
+    pub boundaries: Vec<VideoBoundaryDiagnostic>,
+}
+
+fn rational(value: Option<&str>) -> Option<(i128, i128)> {
+    let (n, d) = value?.split_once('/')?;
+    let n = n.parse::<i128>().ok()?;
+    let d = d.parse::<i128>().ok()?;
+    (n > 0 && d > 0).then_some((n, d))
+}
+fn round_ratio(n: i128, d: i128) -> Option<i128> {
+    if d <= 0 { return None; }
+    Some(if n >= 0 { (n + d / 2) / d } else { -((-n + d / 2) / d) })
+}
+fn to_subticks(value: i128, time_base: (i128, i128)) -> Option<i64> {
+    let n = value.checked_mul(time_base.0)?.checked_mul(SUBTICKS_PER_SECOND)?;
+    i64::try_from(round_ratio(n, time_base.1)?).ok()
+}
+fn json_i128(value: Option<&Value>) -> Option<i128> {
+    let v = value?;
+    v.as_i64().map(i128::from)
+        .or_else(|| v.as_u64().map(i128::from))
+        .or_else(|| v.as_str().and_then(|s| s.parse::<i128>().ok()))
+}
+fn parse_pid_id(value: Option<&Value>) -> Option<u16> {
+    let s = value?.as_str()?;
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u16::from_str_radix(hex, 16).ok()
+    } else { s.parse().ok() }
+}
+fn unwrap_near(value: i64, expected: i64) -> i64 {
+    let wraps = round_ratio(i128::from(expected) - i128::from(value), PTS_WRAP_SUBTICKS).unwrap_or(0);
+    i64::try_from(i128::from(value) + wraps * PTS_WRAP_SUBTICKS).unwrap_or(value)
+}
+fn parse_units(entries: Option<&Vec<Value>>, stream_index: u64, time_base: (i128, i128),
+    fallback_duration: Option<i64>, frame: bool) -> Vec<TimedVideoUnit> {
+    let mut units = entries.into_iter().flatten().filter_map(|entry| {
+        if entry.get("stream_index").and_then(Value::as_u64) != Some(stream_index) { return None; }
+        let pts_value = if frame {
+            json_i128(entry.get("best_effort_timestamp")).or_else(|| json_i128(entry.get("pts")))
+        } else { json_i128(entry.get("pts")) }?;
+        let pts_subticks = to_subticks(pts_value, time_base)?;
+        let duration_value = if frame { json_i128(entry.get("pkt_duration")) } else { json_i128(entry.get("duration")) };
+        let duration_subticks = duration_value.and_then(|v| to_subticks(v, time_base))
+            .filter(|v| *v > 0).or(fallback_duration).unwrap_or(0);
+        Some(TimedVideoUnit { pts_subticks, duration_subticks })
+    }).collect::<Vec<_>>();
+    units.sort_by_key(|unit| unit.pts_subticks);
+    units
+}
+fn parse_probe_json(value: &Value, expected_pid: u16) -> Result<ClipVideoProbe> {
+    let streams = value.get("streams").and_then(Value::as_array).context("ffprobe JSON has no streams array")?;
+    let matching = streams.iter().filter(|stream|
+        stream.get("codec_type").and_then(Value::as_str) == Some("video")
+            && parse_pid_id(stream.get("id")) == Some(expected_pid)).collect::<Vec<_>>();
+    anyhow::ensure!(matching.len() == 1,
+        "ffprobe found {} video streams matching MPLS primary-video PID 0x{expected_pid:04x}", matching.len());
+    let stream = matching[0];
+    let stream_index = stream.get("index").and_then(Value::as_u64).context("ffprobe video stream has no index")?;
+    let time_base = rational(stream.get("time_base").and_then(Value::as_str))
+        .context("ffprobe video stream has no usable time_base")?;
+    let rate = rational(stream.get("r_frame_rate").and_then(Value::as_str))
+        .or_else(|| rational(stream.get("avg_frame_rate").and_then(Value::as_str)));
+    let frame_rate = stream.get("r_frame_rate").and_then(Value::as_str).filter(|v| *v != "0/0")
+        .or_else(|| stream.get("avg_frame_rate").and_then(Value::as_str)).map(str::to_owned);
+    let frame_duration_subticks = rate.and_then(|(num, den)|
+        round_ratio(SUBTICKS_PER_SECOND.checked_mul(den)?, num)
+            .and_then(|v| i64::try_from(v).ok()).filter(|v| *v > 0));
+    Ok(ClipVideoProbe {
+        codec_name: stream.get("codec_name").and_then(Value::as_str).map(str::to_owned),
+        frame_rate, frame_duration_subticks,
+        whole_clip_packet_count: json_i128(stream.get("nb_read_packets")).and_then(|v| u64::try_from(v).ok()),
+        whole_clip_frame_count: json_i128(stream.get("nb_read_frames")).and_then(|v| u64::try_from(v).ok()),
+        packets: parse_units(value.get("packets").and_then(Value::as_array), stream_index, time_base, frame_duration_subticks, false),
+        frames: parse_units(value.get("frames").and_then(Value::as_array), stream_index, time_base, frame_duration_subticks, true),
+    })
+}
+fn probe_clip(path: &Path, pid: u16) -> Result<ClipVideoProbe> {
+    let output = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v", "-show_streams", "-show_packets", "-show_frames",
+            "-count_packets", "-count_frames", "-show_entries",
+            "stream=index,id,codec_type,codec_name,r_frame_rate,avg_frame_rate,time_base,nb_read_packets,nb_read_frames:packet=stream_index,pts,duration:frame=stream_index,best_effort_timestamp,pts,pkt_duration",
+            "-of", "json"])
+        .arg(path).output().with_context(|| format!("invoking ffprobe for {}", path.display()))?;
+    anyhow::ensure!(output.status.success(), "ffprobe failed for {}: {}",
+        path.display(), String::from_utf8_lossy(&output.stderr).trim());
+    let value: Value = serde_json::from_slice(&output.stdout)
+        .with_context(|| format!("parsing ffprobe JSON for {}", path.display()))?;
+    parse_probe_json(&value, pid)
+}
+fn empty_item(item: &crate::DiscPlayItemReport, pid: Option<u16>, status: &str,
+    detail: Option<String>, start: i64) -> VideoPlayItemDiagnostic {
+    VideoPlayItemDiagnostic {
+        play_item_index: item.index, clip_id: item.clip_id.clone(), video_pid: pid,
+        status: status.to_owned(), detail, codec_name: None, frame_rate: None,
+        frame_duration_90khz_subticks: None, whole_clip_video_packet_count: None,
+        whole_clip_decoded_frame_count: None, selected_video_packet_count: None,
+        selected_decoded_frame_count: None, first_frame_pts_90khz_subticks: None,
+        last_frame_pts_90khz_subticks: None, last_frame_duration_90khz_subticks: None,
+        segment_start_playlist_90khz_subticks: start, first_frame_playlist_90khz_subticks: None,
+        last_frame_end_playlist_90khz_subticks: None,
+    }
+}
+fn select_range(units: &[TimedVideoUnit], input: i64, output: i64) -> Vec<TimedVideoUnit> {
+    let mut selected = units.iter().filter_map(|unit| {
+        let pts = unwrap_near(unit.pts_subticks, input);
+        (pts >= input && pts < output).then_some(TimedVideoUnit {
+            pts_subticks: pts, duration_subticks: unit.duration_subticks,
+        })
+    }).collect::<Vec<_>>();
+    selected.sort_by_key(|unit| unit.pts_subticks);
+    selected
+}
+fn diagnostic_for_item(item: &crate::DiscPlayItemReport, pid: u16, probe: &ClipVideoProbe, start: i64)
+    -> VideoPlayItemDiagnostic {
+    let input = i64::try_from(i128::from(item.in_time_45khz) * 2 * 1_568).unwrap_or(i64::MAX);
+    let output = i64::try_from(i128::from(item.out_time_45khz) * 2 * 1_568).unwrap_or(i64::MAX);
+    let packets = select_range(&probe.packets, input, output);
+    let frames = select_range(&probe.frames, input, output);
+    let first = frames.first();
+    let last = frames.last();
+    let first_playlist = first.map(|f| start.saturating_add(f.pts_subticks.saturating_sub(input)));
+    let last_end_playlist = last.map(|f| start.saturating_add(f.pts_subticks.saturating_sub(input))
+        .saturating_add(f.duration_subticks));
+    VideoPlayItemDiagnostic {
+        play_item_index: item.index, clip_id: item.clip_id.clone(), video_pid: Some(pid),
+        status: if frames.is_empty() { "no_decoded_frames_in_playitem_range" } else { "measured" }.to_owned(),
+        detail: None, codec_name: probe.codec_name.clone(), frame_rate: probe.frame_rate.clone(),
+        frame_duration_90khz_subticks: probe.frame_duration_subticks,
+        whole_clip_video_packet_count: probe.whole_clip_packet_count,
+        whole_clip_decoded_frame_count: probe.whole_clip_frame_count,
+        selected_video_packet_count: Some(packets.len()), selected_decoded_frame_count: Some(frames.len()),
+        first_frame_pts_90khz_subticks: first.map(|f| f.pts_subticks),
+        last_frame_pts_90khz_subticks: last.map(|f| f.pts_subticks),
+        last_frame_duration_90khz_subticks: last.map(|f| f.duration_subticks),
+        segment_start_playlist_90khz_subticks: start,
+        first_frame_playlist_90khz_subticks: first_playlist,
+        last_frame_end_playlist_90khz_subticks: last_end_playlist,
+    }
+}
+fn nearest_grid_error(offset: i64, duration: i64) -> Option<(i64, i64)> {
+    if duration <= 0 { return None; }
+    let remainder = offset.rem_euclid(duration);
+    let error = if remainder > duration / 2 { remainder - duration } else { remainder };
+    let index = (i128::from(offset) - i128::from(error)) / i128::from(duration);
+    Some((error, i64::try_from(index).ok()?))
+}
+fn build_boundaries(items: &[VideoPlayItemDiagnostic]) -> Vec<VideoBoundaryDiagnostic> {
+    let origin = items.iter().find_map(|item| item.first_frame_playlist_90khz_subticks);
+    let grid_duration = items.iter().find_map(|item| item.frame_duration_90khz_subticks);
+    items.windows(2).map(|pair| {
+        let out = &pair[0]; let input = &pair[1];
+        let delta = match (out.last_frame_end_playlist_90khz_subticks, input.first_frame_playlist_90khz_subticks) {
+            (Some(end), Some(start)) => Some(start.saturating_sub(end)), _ => None,
+        };
+        let incoming_offset = input.first_frame_playlist_90khz_subticks
+            .map(|first| first.saturating_sub(input.segment_start_playlist_90khz_subticks));
+        let same_rate = out.frame_duration_90khz_subticks.is_some()
+            && out.frame_duration_90khz_subticks == input.frame_duration_90khz_subticks
+            && input.frame_duration_90khz_subticks == grid_duration;
+        let grid = if same_rate {
+            origin.zip(grid_duration).and_then(|(first, duration)|
+                nearest_grid_error(input.segment_start_playlist_90khz_subticks.saturating_sub(first), duration))
+        } else { None };
+        let aligned = grid.map(|(error, _)| error.abs() <= GRID_TOLERANCE_SUBTICKS);
+        VideoBoundaryDiagnostic {
+            outgoing_play_item: out.play_item_index, incoming_play_item: input.play_item_index,
+            outgoing_clip_id: out.clip_id.clone(), incoming_clip_id: input.clip_id.clone(),
+            gap_overlap_90khz_subticks: delta,
+            outgoing_last_frame_end_playlist_90khz_subticks: out.last_frame_end_playlist_90khz_subticks,
+            incoming_first_frame_playlist_90khz_subticks: input.first_frame_playlist_90khz_subticks,
+            incoming_first_frame_offset_from_segment_start_90khz_subticks: incoming_offset,
+            boundary_falls_on_video_frame_grid: aligned,
+            boundary_grid_error_90khz_subticks: grid.map(|v| v.0),
+            boundary_grid_index: grid.map(|v| v.1),
+            frame_duration_90khz_subticks: if same_rate { grid_duration } else { None },
+            status: if delta.is_some() && aligned.is_some() { "measured" } else { "incomplete_video_timing" }.to_owned(),
+        }
+    }).collect()
+}
+
+/// Probe failures are reported but do not abort audio reconstruction. Repeated clips are cached.
+pub fn collect(items: &[crate::DiscPlayItemReport]) -> VideoTimingReport {
+    let mut cache: HashMap<(String, u16), std::result::Result<ClipVideoProbe, String>> = HashMap::new();
+    let mut diagnostics = Vec::with_capacity(items.len());
+    let mut playlist_start = 0i64;
+    for item in items {
+        let pids = &item.playlist_primary_video_pids;
+        let diagnostic = if pids.len() != 1 {
+            empty_item(item, pids.first().copied(), "primary_video_pid_ambiguous",
+                Some(format!("MPLS STN reports {} primary-video PIDs; expected exactly one", pids.len())), playlist_start)
+        } else {
+            let pid = pids[0];
+            let key = (item.stream_path.clone(), pid);
+            let result = cache.entry(key).or_insert_with(||
+                probe_clip(Path::new(&item.stream_path), pid).map_err(|error| format!("{error:#}"))
+            ).clone();
+            match result {
+                Ok(probe) => diagnostic_for_item(item, pid, &probe, playlist_start),
+                Err(error) => empty_item(item, Some(pid),
+                    if error.contains("No such file") || error.contains("not found") { "ffprobe_unavailable" } else { "probe_failed" },
+                    Some(error), playlist_start),
+            }
+        };
+        diagnostics.push(diagnostic);
+        let duration = i128::from(item.out_time_45khz.saturating_sub(item.in_time_45khz)) * 2 * 1_568;
+        playlist_start = playlist_start.saturating_add(i64::try_from(duration).unwrap_or(i64::MAX));
+    }
+    let boundaries = build_boundaries(&diagnostics);
+    VideoTimingReport {
+        note: "ffprobe inspects the MPLS primary-video PID. whole_clip_video_packet_count is the full M2TS packet count used for comparison with MLP's packet-count-based timing calculation; selected_video_packet_count and selected_decoded_frame_count are restricted to PTS in the PlayItem [IN, OUT) range. First/last frame PTS values are clip-local; *_playlist_* values map them through cumulative MPLS durations. Gap/overlap is incoming first-frame PTS minus outgoing last-frame presentation end (positive=gap, negative=overlap). Grid alignment checks the nominal incoming PlayItem start against the first decoded frame's constant-rate grid and is unknown when timing/rates are unavailable or differ. All PTS/duration integers are 1/1568 of a 90 kHz tick. Diagnostic only; audio selection is unchanged.".to_owned(),
+        probe: "ffprobe -show_packets -show_frames -count_packets -count_frames".to_owned(),
+        play_items: diagnostics, boundaries,
+    }
+}
+
+pub fn write_boundaries_csv(report: &VideoTimingReport, path: &Path) -> Result<()> {
+    use std::io::Write;
+    let file = std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
+    let mut writer = std::io::BufWriter::new(file);
+    writeln!(writer, "outgoing_play_item,incoming_play_item,outgoing_clip_id,incoming_clip_id,gap_overlap_90khz_subticks,outgoing_last_frame_end_playlist_90khz_subticks,incoming_first_frame_playlist_90khz_subticks,incoming_first_frame_offset_from_segment_start_90khz_subticks,boundary_falls_on_video_frame_grid,boundary_grid_error_90khz_subticks,boundary_grid_index,frame_duration_90khz_subticks,status")?;
+    for b in &report.boundaries {
+        writeln!(writer, "{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            b.outgoing_play_item, b.incoming_play_item, b.outgoing_clip_id, b.incoming_clip_id,
+            opt(b.gap_overlap_90khz_subticks), opt(b.outgoing_last_frame_end_playlist_90khz_subticks),
+            opt(b.incoming_first_frame_playlist_90khz_subticks), opt(b.incoming_first_frame_offset_from_segment_start_90khz_subticks),
+            opt(b.boundary_falls_on_video_frame_grid), opt(b.boundary_grid_error_90khz_subticks),
+            opt(b.boundary_grid_index), opt(b.frame_duration_90khz_subticks), b.status)?;
+    }
+    writer.flush().with_context(|| format!("flushing {}", path.display()))?;
+    Ok(())
+}
+fn opt<T: std::fmt::Display>(value: Option<T>) -> String {
+    value.map(|v| v.to_string()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn converts_23976_frame_period_to_exact_subticks() {
+        assert_eq!(round_ratio(SUBTICKS_PER_SECOND * 1_001, 24_000), Some(5_885_880));
+    }
+    #[test]
+    fn finds_signed_nearest_grid_error() {
+        let period = 5_885_880i64;
+        assert_eq!(nearest_grid_error(period * 10 + 100, period), Some((100, 10)));
+        assert_eq!(nearest_grid_error(period * 10 - 100, period), Some((-100, 10)));
+    }
+    #[test]
+    fn parses_video_pid_and_frame_counts() {
+        let json: Value = serde_json::json!({
+            "streams": [{"index":0,"id":"0x1011","codec_type":"video","codec_name":"h264",
+                "r_frame_rate":"24000/1001","avg_frame_rate":"24000/1001","time_base":"1/90000",
+                "nb_read_packets":"4","nb_read_frames":"4"}],
+            "packets":[{"stream_index":0,"pts":9000,"duration":3754},{"stream_index":0,"pts":12754,"duration":3754}],
+            "frames":[{"stream_index":0,"best_effort_timestamp":9000,"pkt_duration":3754},
+                {"stream_index":0,"best_effort_timestamp":12754,"pkt_duration":3754}]
+        });
+        let probe = parse_probe_json(&json, 0x1011).unwrap();
+        assert_eq!(probe.whole_clip_packet_count, Some(4));
+        assert_eq!(probe.whole_clip_frame_count, Some(4));
+        let input = 10_000 * 1_568;
+        let selected = select_range(&probe.frames, input, 20_000 * 1_568);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].pts_subticks, 12_754 * 1_568);
+    }
+}

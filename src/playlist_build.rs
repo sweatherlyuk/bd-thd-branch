@@ -207,6 +207,7 @@ pub struct BuiltPlayItemReport {
     pub ac3_frames: usize,
     pub truehd_timeline_frames: usize,
     pub ac3_timeline_frames: usize,
+    pub video: crate::video_timing::VideoPlayItemDiagnostic,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -215,6 +216,9 @@ pub struct PlaylistBuildReport {
     pub audio_layout: String,
     pub debug_files_retained: bool,
     pub play_items: Vec<BuiltPlayItemReport>,
+    pub video_timing: crate::video_timing::VideoTimingReport,
+    pub video_timing_json: String,
+    pub video_timing_csv: String,
     pub truehd_output: Option<String>,
     pub ac3_output: Option<String>,
     pub interleaved_output: Option<String>,
@@ -576,6 +580,12 @@ pub fn build_playlist_candidates(
     ensure!(matches!(audio_layout, "separate" | "interleaved" | "both"),
         "invalid audio layout {audio_layout:?}; expected separate, interleaved, or both");
     let scan = scan_disc_folder(disc_root, playlist)?;
+    // Video inspection is independent of audio selection and cached per unique clip/PID.
+    let video_timing = crate::video_timing::collect(&scan.items);
+    let video_timing_json_path = output_dir.join("video-timing.json");
+    let video_timing_csv_path = output_dir.join("video-timing-boundaries.csv");
+    crate::write_json(&video_timing, &video_timing_json_path)?;
+    crate::video_timing::write_boundaries_csv(&video_timing, &video_timing_csv_path)?;
     fs::create_dir_all(output_dir)
         .with_context(|| format!("creating output directory {}", output_dir.display()))?;
 
@@ -608,6 +618,8 @@ pub fn build_playlist_candidates(
     let mut ac3_source_frames: Vec<Vec<crate::audio_audit::AuditSourceFrame>> = Vec::with_capacity(scan.items.len());
 
     for item in &scan.items {
+        let video_diagnostic = video_timing.play_items.get(item.index.saturating_sub(1))
+            .cloned().context("video timing diagnostic missing for PlayItem")?;
         ensure!(item.stream_exists, "PlayItem {} references missing M2TS {}",
             item.index, item.stream_path);
         ensure!(item.matched_truehd_pids.len() == 1,
@@ -745,6 +757,7 @@ pub fn build_playlist_candidates(
             ac3_frames: split.report.ac3_frames.len(),
             truehd_timeline_frames,
             ac3_timeline_frames,
+            video: video_diagnostic,
         });
     }
 
@@ -1005,6 +1018,9 @@ pub fn build_playlist_candidates(
         debug_files_retained: debug,
         output_file_validation_skipped: skip_output_file_validation,
         play_items: play_item_reports,
+        video_timing,
+        video_timing_json: video_timing_json_path.display().to_string(),
+        video_timing_csv: video_timing_csv_path.display().to_string(),
         truehd_output,
         ac3_output,
         interleaved_output,

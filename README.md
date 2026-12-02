@@ -86,6 +86,7 @@ Every `process` run writes:
 
 - `audio-audit.json` and `audio-audit-changes.csv`: source frames omitted by PlayItem IN/OUT trimming or branch selection. Retained frames are not listed.
 - `truehd-branch-timing.json` and `truehd-branch-timing.csv`: branch-boundary AUs, their source/PES PTS provenance, selection decisions, and accumulated-excess arithmetic.
+- `video-timing.json` and `video-timing-boundaries.csv`: whole-clip video packet/frame counts (for comparison with MLP), decoded frame counts and first/last frame PTS within each PlayItem IN/OUT range, playlist-mapped frame presentation times, per-join video gap/overlap, and whether the nominal segment start falls on the constant-rate video-frame grid. Requires `ffprobe`; failures are recorded without aborting audio processing. Unique M2TS clips are probed once and reused for repeated PlayItems.
 - `truehd-pcm-boundary.json`: complete decoded PCM sample matrices for the final two timeline AUs of every outgoing PlayItem and first two timeline AUs of every incoming PlayItem, including AUs dropped by branch selection, plus compact seam summaries. Each AU includes source/timing identity and its selection status. This is a waveform diagnostic, not a perceptual or player-level pass/fail test.
 - The MKVToolNix v2 timestamp sidecars described above.
 
@@ -97,6 +98,7 @@ The final assembled TrueHD parser/decoder and lossless-check validation runs by 
 
 - A passing parser, CRC, or lossless-check audit is necessary but does not prove that the selected frames are the correct ones for a real disc.
 - The PCM boundary report is diagnostic only; it does not establish perceptual continuity.
+- Video timing uses FFprobe packet counts and decoded-frame timestamps from the selected MPLS primary-video PID. Whole-clip packet counts are the MLP-comparable metric; IN/OUT-filtered decoded frame counts and PTS-derived boundary measurements are separate. These diagnostics do not establish Blu-ray player behaviour or alter audio frame selection.
 - The separate TrueHD and AC-3 timeline checks use playlist-mapped timestamps. The mixed/interleaved TrueHD+AC-3 output is not assigned a single gap/overlap continuity score because its two frame families are parallel representations, not one sequential audio timeline.
 - Interleaved elementary-stream ordering and MKV packetization have not yet been validated against a trusted reference stream.
 - Reference-disc comparison, independent PCM equivalence, and Blu-ray player interoperability remain outstanding acceptance tests.
