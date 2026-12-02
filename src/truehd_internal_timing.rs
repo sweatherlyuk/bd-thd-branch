@@ -255,7 +255,7 @@ pub fn build(
 }
 
 pub fn write_aus_csv(report: &TrueHdInternalTimingReport, path: &Path) -> Result<()> {
-    let mut csv = String::from("play_item_index,clip_id,access_unit_index,source_offset,byte_length,major_sync,input_timing_16,input_delta_mod_65536,expected_input_delta_samples,input_delta_minus_expected_samples,decoded_samples,sample_rate_hz,major_sync_output_timing_16,samples_since_major_sync,expected_output_timing_16,expected_output_minus_input_mod_65536,restart_output_timing_16,restart_output_delta_from_expected,branch_point_candidate\n");
+    let mut csv = String::from("play_item_index,clip_id,access_unit_index,source_offset,byte_length,major_sync,input_timing_16,input_delta_mod_65536,expected_input_delta_samples,input_delta_minus_expected_samples,decoded_samples,sample_rate_hz,major_sync_output_timing_16,samples_since_major_sync,expected_output_timing_16,expected_output_minus_input_mod_65536,restart_output_timing_16,restart_output_delta_mod_65536,restart_output_delta_signed_from_expected,branch_point_candidate\n");
     for item in &report.play_items {
         for au in &item.access_units {
             if au.restart_output_timings.is_empty() {
@@ -268,7 +268,7 @@ pub fn write_aus_csv(report: &TrueHdInternalTimingReport, path: &Path) -> Result
                     opt(au.expected_output_minus_input_mod_65536), au.branch_point_candidate));
             } else {
                 for ((header, delta_mod), delta) in au.restart_output_timings.iter().zip(&au.restart_output_delta_mod_65536).zip(&au.restart_output_delta_from_expected) {
-                    csv.push_str(&format!("{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+                    csv.push_str(&format!("{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
                         au.play_item_index, au.clip_id, au.access_unit_index, au.source_offset, au.byte_length,
                         au.major_sync, opt(au.input_timing_16), opt(au.input_delta_mod_65536),
                         opt(au.expected_input_delta_samples), opt(au.input_delta_minus_expected_samples),
