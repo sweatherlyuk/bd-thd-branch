@@ -1130,12 +1130,6 @@ pub struct PlaylistTimingReport {
     pub truehd_internal_timing_csv: String,
     pub truehd_internal_boundaries_csv: String,
     pub av_boundaries_json: String,
-    pub truehd_timecodes: String,
-    pub ac3_timecodes: Option<String>,
-    pub interleaved_timecodes: Option<String>,
-    pub truehd_initial_sync_ms: f64,
-    pub ac3_initial_sync_ms: Option<f64>,
-    pub interleaved_initial_sync_ms: Option<f64>,
 }
 
 /// Collect timing reports directly from the source M2TS clips.
@@ -1282,32 +1276,6 @@ pub fn build_playlist_timing_diagnostics(
     } else {
         None
     };
-    let truehd_selected_timestamps = crate::mkv_timecodes::selected_timestamps(&truehd_timelines, &truehd_plan)?;
-    let truehd_timecodes_path = output_dir.join("playlist.truehd.timecodes.txt");
-    crate::mkv_timecodes::write_mkv_v2_timecodes(&truehd_selected_timestamps, &truehd_timecodes_path)?;
-    let truehd_initial_sync_ms = truehd_selected_timestamps.first()
-        .map(|value| value.pts_playlist_subticks as f64 / (90.0 * PTS_SUBTICKS_PER_TICK as f64))
-        .context("TrueHD output has no selected timestamps")?;
-
-    let (ac3_timecodes_path, interleaved_timecodes_path, ac3_initial_sync_ms, interleaved_initial_sync_ms) =
-        if let Some(plan) = ac3_plan.as_ref() {
-            let selected = crate::mkv_timecodes::selected_timestamps(&ac3_timelines, plan)?;
-            let ac3_path = output_dir.join("playlist.ac3.timecodes.txt");
-            crate::mkv_timecodes::write_mkv_v2_timecodes(&selected, &ac3_path)?;
-            let ac3_sync = selected.first()
-                .map(|value| value.pts_playlist_subticks as f64 / (90.0 * PTS_SUBTICKS_PER_TICK as f64));
-            let combined = crate::mkv_timecodes::interleaved_timestamps(
-                &truehd_timelines, &truehd_plan, &ac3_timelines, plan,
-            )?;
-            let combined_path = output_dir.join("playlist.interleaved.timecodes.txt");
-            crate::mkv_timecodes::write_mkv_v2_timecodes(&combined, &combined_path)?;
-            let combined_sync = combined.first()
-                .map(|value| value.pts_playlist_subticks as f64 / (90.0 * PTS_SUBTICKS_PER_TICK as f64));
-            (Some(ac3_path), Some(combined_path), ac3_sync, combined_sync)
-        } else {
-            (None, None, None, None)
-        };
-
     let truehd_branch_timing = build_truehd_branch_timing_diagnostics(&truehd_timelines, &truehd_plan)?;
     let truehd_pcm_boundary = build_truehd_pcm_boundary_diagnostics(
         &truehd_timelines, &truehd_plan, &truehd_pcm_edges,
@@ -1385,12 +1353,6 @@ pub fn build_playlist_timing_diagnostics(
         truehd_internal_timing_csv: truehd_internal_timing_csv_path.display().to_string(),
         truehd_internal_boundaries_csv: truehd_internal_boundaries_csv_path.display().to_string(),
         av_boundaries_json: av_timing_json_path.display().to_string(),
-        truehd_timecodes: truehd_timecodes_path.display().to_string(),
-        ac3_timecodes: ac3_timecodes_path.map(|path| path.display().to_string()),
-        interleaved_timecodes: interleaved_timecodes_path.map(|path| path.display().to_string()),
-        truehd_initial_sync_ms,
-        ac3_initial_sync_ms,
-        interleaved_initial_sync_ms,
     })
 }
 
