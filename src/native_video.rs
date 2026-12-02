@@ -135,7 +135,7 @@ fn avc_skip_scaling_list(bits: &mut Bits, size: usize) -> Option<()> {
 fn avc_vui_timing(bits: &mut Bits) -> Option<CodecTiming> {
     if bits.flag()? { let idc = bits.read(8)? as u8; if idc == 255 { bits.skip(32)?; } }
     if bits.flag()? {}
-    if bits.flag()? { bits.skip(3)?; let desc = bits.flag()?; if desc { bits.skip(24)?; } }
+    if bits.flag()? { bits.skip(4)?; let desc = bits.flag()?; if desc { bits.skip(24)?; } }
     if bits.flag()? { bits.ue()?; bits.ue()?; }
     let timing_present = bits.flag()?;
     if !timing_present { return Some(CodecTiming::default()); }
@@ -255,7 +255,7 @@ fn hevc_skip_st_rps(b: &mut Bits, idx: usize, prior: &[usize]) -> Option<usize> 
 fn hevc_vui_timing(b: &mut Bits) -> Option<CodecTiming> {
     if b.flag()? { let idc = b.read(8)?; if idc == 255 { b.skip(32)?; } }
     if b.flag()? {}
-    if b.flag()? { b.skip(3)?; if b.flag()? { b.skip(24)?; } }
+    if b.flag()? { b.skip(4)?; if b.flag()? { b.skip(24)?; } }
     if b.flag()? { b.ue()?; b.ue()?; }
     b.flag()?;
     let field_seq = b.flag()?;
