@@ -291,6 +291,22 @@ pub struct BuiltPlayItemReport {
     pub ac3_timeline_frames: usize,
 }
 
+/// Per-PlayItem evidence for elementary payload recovered before the first PES start.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PusiPrefixPlayItemDiagnostic {
+    pub play_item_index: usize,
+    pub clip_id: String,
+    pub pid: u16,
+    pub leading_unanchored_bytes: usize,
+    pub leading_unanchored_packets: usize,
+    pub elementary_start: Option<u64>,
+    pub elementary_end: Option<u64>,
+    /// Extracted TrueHD AUs whose source byte ranges overlap the unanchored prefix.
+    pub truehd_access_units_overlapping_prefix: usize,
+    pub first_truehd_au_source_offset: Option<usize>,
+    pub last_truehd_au_source_offset: Option<usize>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlaylistBuildReport {
     pub disc_scan: DiscScanReport,
@@ -1117,6 +1133,9 @@ pub struct PlaylistTimingReport {
     pub truehd_extractor_errors: usize,
     pub truehd_parse_errors: usize,
     pub truehd_decode_errors: usize,
+    pub pusi_prefix_play_items: Vec<PusiPrefixPlayItemDiagnostic>,
+    pub pusi_prefix_json: String,
+    pub pusi_prefix_csv: String,
     pub video_timing_json: String,
     pub video_timing_boundaries_csv: String,
     pub video_timing_pes_csv: String,
@@ -1158,6 +1177,7 @@ pub fn build_playlist_timing_diagnostics(
     let mut ac3_timelines = Vec::with_capacity(scan.items.len());
     let mut ac3_presence: Option<bool> = None;
     let mut play_item_reports = Vec::with_capacity(scan.items.len());
+    let mut pusi_prefix_play_items = Vec::with_capacity(scan.items.len());
     let mut truehd_internal_ranges = Vec::with_capacity(scan.items.len());
     let mut truehd_pcm_edges: Vec<Vec<TrueHdPcmFrameEdge>> = Vec::with_capacity(scan.items.len());
     let mut truehd_access_unit_count = 0usize;
@@ -1191,6 +1211,31 @@ pub fn build_playlist_timing_diagnostics(
         ).with_context(|| format!("splitting mixed audio for timing diagnostics on PlayItem {}", item.index))?;
         truehd_access_unit_count += split.report.truehd_access_units.len();
         ac3_frame_count += split.report.ac3_frames.len();
+
+        let prefix_start = demux_report.leading_unanchored_elementary_start;
+        let prefix_end = demux_report.leading_unanchored_elementary_end;
+        let prefix_aus: Vec<_> = match (prefix_start, prefix_end) {
+            (Some(start), Some(end)) if end > start => split.report.truehd_access_units.iter()
+                .filter(|au| {
+                    let au_start = au.offset as u64;
+                    let au_end = au_start.saturating_add(au.length as u64);
+                    au_start < end && au_end > start
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        pusi_prefix_play_items.push(PusiPrefixPlayItemDiagnostic {
+            play_item_index: item.index,
+            clip_id: item.clip_id.clone(),
+            pid,
+            leading_unanchored_bytes: demux_report.leading_unanchored_bytes,
+            leading_unanchored_packets: demux_report.leading_unanchored_packets,
+            elementary_start: prefix_start,
+            elementary_end: prefix_end,
+            truehd_access_units_overlapping_prefix: prefix_aus.len(),
+            first_truehd_au_source_offset: prefix_aus.first().map(|au| au.offset),
+            last_truehd_au_source_offset: prefix_aus.last().map(|au| au.offset),
+        });
         truehd_extractor_errors += split.report.extractor_errors;
         truehd_parse_errors += split.report.truehd_parse_errors;
         truehd_decode_errors += split.report.truehd_decode_errors;
@@ -1284,6 +1329,30 @@ pub fn build_playlist_timing_diagnostics(
         &scan.items, &truehd_internal_ranges, &truehd_timelines, &truehd_plan,
     )?;
 
+    let pusi_prefix_json_path = output_dir.join("pusi-prefix.json");
+    let pusi_prefix_csv_path = output_dir.join("pusi-prefix.csv");
+    crate::write_json(&serde_json::json!({
+        "note": "Leading PUSI=0 TS payload before the first PUSI=1 PES start is retained as unanchored elementary-stream bytes. It has no PES header or directly associated PTS. The AU count includes extracted TrueHD access units whose source byte ranges overlap this prefix; an AU crossing the prefix/PES boundary is counted once.",
+        "play_items": &pusi_prefix_play_items
+    }), &pusi_prefix_json_path)?;
+    let mut pusi_prefix_csv = String::from(
+        "play_item_index,clip_id,pid,leading_unanchored_bytes,leading_unanchored_packets,elementary_start,elementary_end,truehd_access_units_overlapping_prefix,first_truehd_au_source_offset,last_truehd_au_source_offset\n"
+    );
+    for row in &pusi_prefix_play_items {
+        pusi_prefix_csv.push_str(&format!(
+            "{},{},{},{},{},{},{},{},{},{}\n",
+            row.play_item_index, csv_field(&row.clip_id), row.pid,
+            row.leading_unanchored_bytes, row.leading_unanchored_packets,
+            row.elementary_start.map(|v| v.to_string()).unwrap_or_default(),
+            row.elementary_end.map(|v| v.to_string()).unwrap_or_default(),
+            row.truehd_access_units_overlapping_prefix,
+            row.first_truehd_au_source_offset.map(|v| v.to_string()).unwrap_or_default(),
+            row.last_truehd_au_source_offset.map(|v| v.to_string()).unwrap_or_default(),
+        ));
+    }
+    fs::write(&pusi_prefix_csv_path, pusi_prefix_csv)
+        .with_context(|| format!("writing {}", pusi_prefix_csv_path.display()))?;
+
     let truehd_branch_timing_json_path = output_dir.join("truehd-branch-timing.json");
     let truehd_branch_timing_csv_path = output_dir.join("truehd-branch-timing.csv");
     crate::write_json(&serde_json::json!({
@@ -1340,6 +1409,9 @@ pub fn build_playlist_timing_diagnostics(
         truehd_extractor_errors,
         truehd_parse_errors,
         truehd_decode_errors,
+        pusi_prefix_play_items,
+        pusi_prefix_json: pusi_prefix_json_path.display().to_string(),
+        pusi_prefix_csv: pusi_prefix_csv_path.display().to_string(),
         video_timing_json: video_timing_json_path.display().to_string(),
         video_timing_boundaries_csv: video_timing_csv_path.display().to_string(),
         video_timing_pes_csv: video_timing_pes_csv_path.display().to_string(),
