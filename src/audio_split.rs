@@ -185,6 +185,13 @@ pub struct TrueHdRange {
     /// Parsed output-clock values carried by restart headers in this AU.
     #[serde(default)]
     pub restart_output_timings: Vec<TrueHdRestartTiming>,
+    /// Branch point reported by truehdd's own parser, when it identifies one.
+    #[serde(default)]
+    pub parser_branch_advance_samples: Option<usize>,
+    #[serde(default)]
+    pub parser_branch_valid: Option<bool>,
+    #[serde(default)]
+    pub parser_branch_failed_conditions: Vec<String>,
     /// PTS of the PES payload containing the AU's first byte; not an AU-level PTS.
     pub containing_pes_pts_90khz: Option<u64>,
     pub containing_pes_unwrapped_pts_90khz: Option<i64>,
@@ -282,6 +289,9 @@ pub fn inspect_mixed_payload_with_pts(data: &[u8], pes_segments: &[crate::PesSeg
                 input_timing_16: frame.data.get(2..4)
                     .map(|bytes| u16::from_be_bytes([bytes[0], bytes[1]])),
                 restart_output_timings: Vec::new(),
+                parser_branch_advance_samples: None,
+                parser_branch_valid: None,
+                parser_branch_failed_conditions: Vec::new(),
                 containing_pes_pts_90khz: pes_segments.iter().find(|segment|
                     segment.elementary_start <= frame.offset && frame.offset < segment.elementary_end
                 ).and_then(|segment| segment.pts_90khz),
