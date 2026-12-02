@@ -474,7 +474,7 @@ mod tests {
             coarse: vec![EpCoarseEntry {
                 ref_ep_fine_id: 0,
                 pts_ep: 0,
-                spn_ep: 100,
+                spn_ep: 0,
             }],
             fine: [3u16, 4, 5, 6]
                 .into_iter()
@@ -483,7 +483,7 @@ mod tests {
                     angle_change_point: false,
                     i_end_position_offset: 0,
                     pts_ep,
-                    spn_ep: (index as u32) * 10,
+                    spn_ep: 100 + (index as u32) * 10,
                 })
                 .collect(),
         }
