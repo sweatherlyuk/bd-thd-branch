@@ -144,13 +144,23 @@ fn parse_probe_json(value: &Value, expected_pid: u16) -> Result<ClipVideoProbe> 
     let frame_duration_subticks = rate.and_then(|(num, den)|
         round_ratio(SUBTICKS_PER_SECOND.checked_mul(den)?, num)
             .and_then(|v| i64::try_from(v).ok()).filter(|v| *v > 0));
+    let packet_entries = value.get("packets").and_then(Value::as_array);
+    let frame_entries = value.get("frames").and_then(Value::as_array);
+    let count_for_stream = |entries: Option<&Vec<Value>>| -> u64 {
+        entries.into_iter().flatten()
+            .filter(|entry| entry.get("stream_index").and_then(Value::as_u64) == Some(stream_index))
+            .count() as u64
+    };
+    let packets = parse_units(packet_entries, stream_index, time_base, frame_duration_subticks, false);
+    let frames = parse_units(frame_entries, stream_index, time_base, frame_duration_subticks, true);
     Ok(ClipVideoProbe {
         codec_name: stream.get("codec_name").and_then(Value::as_str).map(str::to_owned),
         frame_rate, frame_duration_subticks,
-        whole_clip_packet_count: json_i128(stream.get("nb_read_packets")).and_then(|v| u64::try_from(v).ok()),
-        whole_clip_frame_count: json_i128(stream.get("nb_read_frames")).and_then(|v| u64::try_from(v).ok()),
-        packets: parse_units(value.get("packets").and_then(Value::as_array), stream_index, time_base, frame_duration_subticks, false),
-        frames: parse_units(value.get("frames").and_then(Value::as_array), stream_index, time_base, frame_duration_subticks, true),
+        whole_clip_packet_count: json_i128(stream.get("nb_read_packets")).and_then(|v| u64::try_from(v).ok())
+            .or_else(|| Some(count_for_stream(packet_entries))),
+        whole_clip_frame_count: json_i128(stream.get("nb_read_frames")).and_then(|v| u64::try_from(v).ok())
+            .or_else(|| Some(count_for_stream(frame_entries))),
+        packets, frames,
     })
 }
 fn probe_clip(path: &Path, pid: u16) -> Result<ClipVideoProbe> {
