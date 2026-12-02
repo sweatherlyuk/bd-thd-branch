@@ -302,6 +302,7 @@ pub struct PlaylistBuildReport {
     pub video_timing_csv: String,
     pub video_timing_pes_csv: String,
     pub video_timing_access_units_csv: String,
+    pub av_timing_json: String,
     pub truehd_output: Option<String>,
     pub ac3_output: Option<String>,
     pub interleaved_output: Option<String>,
@@ -760,8 +761,10 @@ pub fn build_playlist_candidates(
     let video_timing_access_units_csv_path = output_dir.join("video-timing-access-units.csv");
     crate::write_json(&video_timing, &video_timing_json_path)?;
     crate::video_timing::write_boundaries_csv(&video_timing, &video_timing_csv_path)?;
-    crate::video_timing::write_pes_csv(&video_timing, &video_timing_pes_csv_path)?;
-    crate::video_timing::write_access_units_csv(&video_timing, &video_timing_access_units_csv_path)?;
+    if debug {
+        crate::video_timing::write_pes_csv(&video_timing, &video_timing_pes_csv_path)?;
+        crate::video_timing::write_access_units_csv(&video_timing, &video_timing_access_units_csv_path)?;
+    }
 
     // A previous run may have been interrupted, leaving its temporary directory behind.
     // Clean only our own prefixed work directories; preserve all other user content.
@@ -1157,16 +1160,21 @@ pub fn build_playlist_candidates(
     crate::audio_audit::write_changes_csv(&audio_audit, &audio_audit_csv_path)?;
     let audio_timing_json_path = output_dir.join("audio-timing.json");
     let audio_timing_csv_path = output_dir.join("audio-timing.csv");
-    let truehd_timing_rows = audio_timing_rows("TrueHD", &truehd_timelines, &truehd_plan);
-    let ac3_timing_rows = ac3_plan.as_ref().map(|plan|
-        audio_timing_rows("AC-3", &ac3_timelines, plan)).unwrap_or_default();
+    let av_timing = crate::av_timing::build(&video_timing, &play_item_reports,
+        &truehd_timelines, &truehd_plan,
+        ac3_plan.as_ref().map(|_| ac3_timelines.as_slice()), ac3_plan.as_ref());
     crate::write_json(&serde_json::json!({
-        "note": "One row per source audio access unit retained in each trimmed PlayItem timeline. PTS is in 1/1568 of a 90 kHz tick; MPLS IN/OUT are in 45 kHz ticks. containing_pes_pts is the source PES timestamp, not necessarily an exact AU timestamp; pts_provenance and anchor fields preserve how AU timing was assigned. selected_for_output reflects the branch planner.",
-        "truehd": truehd_timing_rows,
-        "ac3": ac3_timing_rows
+        "note": "Compact per-PlayItem audio timing summaries. Detailed per-AU timing CSV is emitted only with --debug.",
+        "timebase": av_timing.timebase,
+        "truehd": av_timing.audio_play_items.iter().filter(|row| row.codec == "TrueHD").collect::<Vec<_>>(),
+        "ac3": av_timing.audio_play_items.iter().filter(|row| row.codec == "AC-3").collect::<Vec<_>>()
     }), &audio_timing_json_path)?;
-    write_audio_timing_csv(&audio_timing_csv_path, &truehd_timelines, &truehd_plan,
-        ac3_plan.as_ref().map(|_| ac3_timelines.as_slice()), ac3_plan.as_ref())?;
+    let av_timing_json_path = output_dir.join("av-boundaries.json");
+    crate::write_json(&av_timing, &av_timing_json_path)?;
+    if debug {
+        write_audio_timing_csv(&audio_timing_csv_path, &truehd_timelines, &truehd_plan,
+            ac3_plan.as_ref().map(|_| ac3_timelines.as_slice()), ac3_plan.as_ref())?;
+    }
 
 
     let truehd_output = write_separate.then(|| truehd_output_path.display().to_string());
@@ -1209,7 +1217,8 @@ pub fn build_playlist_candidates(
         video_timing_json: video_timing_json_path.display().to_string(),
         video_timing_csv: video_timing_csv_path.display().to_string(),
         video_timing_pes_csv: video_timing_pes_csv_path.display().to_string(),
-        video_timing_access_units_csv: video_timing_access_units_csv_path.display().to_string(),
+        video_timing_access_units_csv: if debug { video_timing_access_units_csv_path.display().to_string() } else { String::new() },
+        av_timing_json: av_timing_json_path.display().to_string(),
         truehd_output,
         ac3_output,
         interleaved_output,
@@ -1245,7 +1254,7 @@ pub fn build_playlist_candidates(
         audio_audit_json: audio_audit_json_path.display().to_string(),
         audio_audit_csv: audio_audit_csv_path.display().to_string(),
         audio_timing_json: audio_timing_json_path.display().to_string(),
-        audio_timing_csv: audio_timing_csv_path.display().to_string(),
+        audio_timing_csv: if debug { audio_timing_csv_path.display().to_string() } else { String::new() },
         truehd_timecodes,
         ac3_timecodes,
         interleaved_timecodes,
