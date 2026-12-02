@@ -68,7 +68,9 @@ pub struct VideoPlayItemDiagnostic {
     pub whole_clip_video_access_unit_count: Option<u64>,
     /// Legacy decoded-frame field; None because this tool does not decode video.
     pub whole_clip_decoded_frame_count: Option<u64>,
+    #[serde(skip_serializing)]
     pub video_pes_timestamps: Vec<VideoPesTimestamp>,
+    #[serde(skip_serializing)]
     pub video_access_units: Vec<VideoAccessUnitDiagnostic>,
     pub selected_video_packet_count: Option<usize>,
     pub selected_video_pes_count: Option<usize>,
