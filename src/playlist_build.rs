@@ -340,11 +340,98 @@ pub struct PlaylistBuildReport {
     pub warning: String,
     pub audio_audit_json: String,
     pub audio_audit_csv: String,
+    pub audio_timing_json: String,
+    pub audio_timing_csv: String,
     pub truehd_timecodes: Option<String>,
     pub ac3_timecodes: Option<String>,
     pub interleaved_timecodes: Option<String>,
 }
 
+
+
+fn audio_timing_rows(
+    codec: &str,
+    timelines: &[crate::PlayItemAudioTimeline],
+    plan: &PlaylistFrameSelectionPlan,
+) -> Vec<serde_json::Value> {
+    let mut rows = Vec::new();
+    for (item_index, timeline) in timelines.iter().enumerate() {
+        let selected = plan.play_items.get(item_index)
+            .map(|item| item.selected_frame_indices.as_slice()).unwrap_or(&[]);
+        for (frame_index, frame) in timeline.frames.iter().enumerate() {
+            rows.push(serde_json::json!({
+                "codec": codec,
+                "play_item_index": timeline.play_item_index,
+                "clip_id": timeline.clip_id,
+                "mpls_in_time_45khz": timeline.in_time_45khz,
+                "mpls_out_time_45khz": timeline.out_time_45khz,
+                "access_unit_index": frame_index,
+                "source_elementary_offset": frame.source_offset,
+                "byte_length": frame.byte_len,
+                "pts_90khz_subticks": frame.pts_90khz_subticks,
+                "duration_90khz_subticks": frame.duration_90khz_subticks,
+                "containing_pes_pts_90khz": frame.containing_pes_pts_90khz,
+                "containing_pes_unwrapped_pts_90khz": frame.containing_pes_unwrapped_pts_90khz,
+                "pts_provenance": frame.pts_provenance,
+                "pts_anchor_pes_index": frame.pts_anchor_pes_index,
+                "pts_anchor_elementary_offset": frame.pts_anchor_elementary_offset,
+                "pts_anchor_unwrapped_90khz": frame.pts_anchor_unwrapped_90khz,
+                "pts_anchor_frame_delta": frame.pts_anchor_frame_delta,
+                "selected_for_output": selected.contains(&frame_index),
+            }));
+        }
+    }
+    rows
+}
+
+fn csv_field(value: &str) -> String {
+    format!("\\"{}\\"", value.replace('"', "\\"\\""))
+}
+
+fn write_audio_timing_csv(
+    path: &Path,
+    truehd: &[crate::PlayItemAudioTimeline],
+    truehd_plan: &PlaylistFrameSelectionPlan,
+    ac3: Option<&[crate::PlayItemAudioTimeline]>,
+    ac3_plan: Option<&PlaylistFrameSelectionPlan>,
+) -> Result<()> {
+    let file = fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
+    let mut writer = BufWriter::new(file);
+    writeln!(writer, "codec,play_item_index,clip_id,mpls_in_time_45khz,mpls_out_time_45khz,access_unit_index,source_elementary_offset,byte_length,pts_90khz_subticks,duration_90khz_subticks,containing_pes_pts_90khz,containing_pes_unwrapped_pts_90khz,pts_provenance,pts_anchor_pes_index,pts_anchor_elementary_offset,pts_anchor_unwrapped_90khz,pts_anchor_frame_delta,selected_for_output")?;
+    let write_rows = |writer: &mut BufWriter<fs::File>, codec: &str,
+        timelines: &[crate::PlayItemAudioTimeline], plan: &PlaylistFrameSelectionPlan| -> Result<()> {
+        for (item_index, timeline) in timelines.iter().enumerate() {
+            let selected = plan.play_items.get(item_index)
+                .map(|item| item.selected_frame_indices.as_slice()).unwrap_or(&[]);
+            for (frame_index, frame) in timeline.frames.iter().enumerate() {
+                let fields = [
+                    csv_field(codec),
+                    timeline.play_item_index.map(|v| v.to_string()).unwrap_or_default(),
+                    csv_field(&timeline.clip_id),
+                    timeline.in_time_45khz.to_string(), timeline.out_time_45khz.to_string(),
+                    frame_index.to_string(), frame.source_offset.to_string(), frame.byte_len.to_string(),
+                    frame.pts_90khz_subticks.to_string(), frame.duration_90khz_subticks.to_string(),
+                    frame.containing_pes_pts_90khz.map(|v| v.to_string()).unwrap_or_default(),
+                    frame.containing_pes_unwrapped_pts_90khz.map(|v| v.to_string()).unwrap_or_default(),
+                    csv_field(frame.pts_provenance.as_deref().unwrap_or("")),
+                    frame.pts_anchor_pes_index.map(|v| v.to_string()).unwrap_or_default(),
+                    frame.pts_anchor_elementary_offset.map(|v| v.to_string()).unwrap_or_default(),
+                    frame.pts_anchor_unwrapped_90khz.map(|v| v.to_string()).unwrap_or_default(),
+                    frame.pts_anchor_frame_delta.map(|v| v.to_string()).unwrap_or_default(),
+                    selected.contains(&frame_index).to_string(),
+                ];
+                writeln!(writer, "{}", fields.join(","))?;
+            }
+        }
+        Ok(())
+    };
+    write_rows(&mut writer, "TrueHD", truehd, truehd_plan)?;
+    if let (Some(timelines), Some(plan)) = (ac3, ac3_plan) {
+        write_rows(&mut writer, "AC-3", timelines, plan)?;
+    }
+    writer.flush().with_context(|| format!("flushing {}", path.display()))?;
+    Ok(())
+}
 
 fn pcm_edge_for_frame<'a>(
     timelines: &'a [crate::PlayItemAudioTimeline],
@@ -1062,6 +1149,19 @@ pub fn build_playlist_candidates(
     let audio_audit_csv_path = output_dir.join("audio-audit-changes.csv");
     crate::write_json(&audio_audit, &audio_audit_json_path)?;
     crate::audio_audit::write_changes_csv(&audio_audit, &audio_audit_csv_path)?;
+    let audio_timing_json_path = output_dir.join("audio-timing.json");
+    let audio_timing_csv_path = output_dir.join("audio-timing.csv");
+    let truehd_timing_rows = audio_timing_rows("TrueHD", &truehd_timelines, &truehd_plan);
+    let ac3_timing_rows = ac3_plan.as_ref().map(|plan|
+        audio_timing_rows("AC-3", &ac3_timelines, plan)).unwrap_or_default();
+    crate::write_json(&serde_json::json!({
+        "note": "One row per source audio access unit retained in each trimmed PlayItem timeline. PTS is in 1/1568 of a 90 kHz tick; MPLS IN/OUT are in 45 kHz ticks. containing_pes_pts is the source PES timestamp, not necessarily an exact AU timestamp; pts_provenance and anchor fields preserve how AU timing was assigned. selected_for_output reflects the branch planner.",
+        "truehd": truehd_timing_rows,
+        "ac3": ac3_timing_rows
+    }), &audio_timing_json_path)?;
+    write_audio_timing_csv(&audio_timing_csv_path, &truehd_timelines, &truehd_plan,
+        ac3_plan.as_ref().map(|_| ac3_timelines.as_slice()), ac3_plan.as_ref())?;
+
 
     let truehd_output = write_separate.then(|| truehd_output_path.display().to_string());
     let ac3_output = if write_separate {
@@ -1136,6 +1236,8 @@ pub fn build_playlist_candidates(
         warning: "candidate streams only: full decoded PCM for the two AUs on each side of every trimmed PlayItem boundary is exported regardless of selection, alongside seam metrics; this is a waveform diagnostic, not a perceptual/player-level pass/fail oracle; reference-disc and player interoperability have not been validated; interleaved elementary-stream ordering is timestamp-derived and has not yet been validated against a real-disc reference stream".to_string(),
         audio_audit_json: audio_audit_json_path.display().to_string(),
         audio_audit_csv: audio_audit_csv_path.display().to_string(),
+        audio_timing_json: audio_timing_json_path.display().to_string(),
+        audio_timing_csv: audio_timing_csv_path.display().to_string(),
         truehd_timecodes,
         ac3_timecodes,
         interleaved_timecodes,
