@@ -338,6 +338,78 @@ pub fn codec_timing(data: &[u8], codec: VideoCodec) -> CodecTiming {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct BitWriter { bits: Vec<bool> }
+    impl BitWriter {
+        fn write(&mut self, value: u64, width: usize) {
+            for shift in (0..width).rev() { self.bits.push(((value >> shift) & 1) != 0); }
+        }
+        fn ue(&mut self, value: u32) {
+            let code = value + 1;
+            let width = (32 - code.leading_zeros()) as usize;
+            self.write(0, width - 1);
+            self.write(u64::from(code), width);
+        }
+        fn finish(mut self) -> Vec<u8> {
+            self.bits.push(true);
+            while self.bits.len() % 8 != 0 { self.bits.push(false); }
+            self.bits.chunks(8).map(|chunk| {
+                chunk.iter().fold(0u8, |v, bit| (v << 1) | u8::from(*bit))
+            }).collect()
+        }
+    }
+    fn ebsp(rbsp: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut zeros = 0;
+        for &byte in rbsp {
+            if zeros >= 2 && byte <= 3 { out.push(3); zeros = 0; }
+            out.push(byte);
+            if byte == 0 { zeros += 1; } else { zeros = 0; }
+        }
+        out
+    }
+    #[test]
+    fn parses_avc_sps_fixed_vui_cadence() {
+        let mut w = BitWriter::default();
+        w.write(66, 8); w.write(0, 8); w.write(30, 8);
+        w.ue(0); // sps id
+        w.ue(0); // log2_max_frame_num_minus4
+        w.ue(0); w.ue(0); // POC type and log2_max_pic_order_cnt_lsb_minus4
+        w.ue(1); w.write(0, 1); // max refs, gaps flag
+        w.ue(0); w.ue(0); // picture dimensions
+        w.write(1, 1); w.write(1, 1); w.write(0, 1); w.write(1, 1); // frame-only, direct, crop, VUI
+        w.write(0, 1); w.write(0, 1); w.write(0, 1); w.write(0, 1); // VUI aspect/overscan/video/chroma flags
+        w.write(1, 1); // timing info present
+        w.write(1001, 32); w.write(48000, 32); w.write(1, 1);
+        let mut es = vec![0,0,1,0x67];
+        es.extend(ebsp(&w.finish()));
+        let timing = codec_timing(&es, VideoCodec::Avc);
+        assert_eq!(timing.frame_rate.as_deref(), Some("24000/1001"));
+        assert_eq!(timing.frame_duration_90khz_subticks, Some(5_885_880));
+        assert!(timing.fixed_cadence);
+    }
+
+    #[test]
+    fn parses_hevc_vui_poc_proportional_timing() {
+        let mut w = BitWriter::default();
+        w.write(0, 1); // aspect ratio
+        w.write(0, 1); // overscan
+        w.write(0, 1); // video signal
+        w.write(0, 1); // chroma location
+        w.write(0, 1); // neutral chroma
+        w.write(0, 1); // field sequence
+        w.write(0, 1); // frame/field info
+        w.write(0, 1); // default display window
+        w.write(1, 1); // timing info
+        w.write(1001, 32); w.write(48000, 32);
+        w.write(1, 1); w.ue(0); // POC-proportional, one tick per POC
+        let mut bits = Bits::from_ebsp(&w.finish());
+        let timing = hevc_vui_timing(&mut bits).unwrap();
+        assert_eq!(timing.frame_rate.as_deref(), Some("48000/1001"));
+        assert!(timing.fixed_cadence);
+    }
+
     #[test]
     fn counts_mpeg2_picture_start_codes() {
         let es = [0,0,1,0x00,0,0,0,0, 0,0,1,0x00,0,0,0,0];
