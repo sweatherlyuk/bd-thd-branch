@@ -178,8 +178,10 @@ pub fn build(video: &VideoTimingReport, items: &[BuiltPlayItemReport],
                 out.last_frame_end_playlist_90khz_subticks.zip(inc.first_frame_playlist_90khz_subticks)
                     .map(|(end,start)| if start == end { "continuous" } else if start > end { "gap" } else { "overlap" })
             } else { None },
-            "outgoing_last_picture_pts_clip_90khz_subticks": out.last_frame_pts_90khz_subticks,
-            "incoming_first_picture_pts_clip_90khz_subticks": inc.first_frame_pts_90khz_subticks,
+            "outgoing_last_picture_pts_clip_90khz_subticks": out.last_picture_pts_clip_90khz_subticks,
+            "incoming_first_picture_pts_clip_90khz_subticks": inc.first_picture_pts_clip_90khz_subticks,
+            "outgoing_last_pes_pts_anchor_clip_90khz_subticks": out.last_frame_pts_90khz_subticks,
+            "incoming_first_pes_pts_anchor_clip_90khz_subticks": inc.first_frame_pts_90khz_subticks,
             "outgoing_picture_timing_complete": out.picture_timing_complete,
             "incoming_picture_timing_complete": inc.picture_timing_complete,
             "outgoing_picture_timing_status": out.picture_timing_status,
