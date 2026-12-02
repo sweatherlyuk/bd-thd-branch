@@ -76,7 +76,7 @@ fn run() -> Result<()> {
     match Cli::parse().command {
         Command::GenerateTimings { disc_root, playlist, output_dir } => {
             let playlist = resolve_playlist_argument(&disc_root, &playlist);
-            let report = build_playlist_timing_diagnostics(&disc_root, &playlist, &output_dir, 0)
+            let report = build_playlist_timing_diagnostics(&disc_root, &playlist, &output_dir)
                 .with_context(|| format!("generating timing diagnostics for {}", playlist.display()))?;
             println!("Timing diagnostics complete: {} PlayItems, {} TrueHD AUs, {} AC-3 frames.",
                 report.play_item_count, report.truehd_access_unit_count, report.ac3_frame_count);
@@ -96,7 +96,7 @@ fn run() -> Result<()> {
         Command::Process { disc_root, playlist, output_dir, audio_layout, skip_output_file_validation } => {
             let playlist = resolve_playlist_argument(&disc_root, &playlist);
             let report = build_playlist_candidates(
-                &disc_root, &playlist, &output_dir, 0, &audio_layout, false,
+                &disc_root, &playlist, &output_dir, &audio_layout,
                 skip_output_file_validation,
             ).with_context(|| format!("processing playlist {}", playlist.display()))?;
 
