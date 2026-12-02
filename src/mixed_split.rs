@@ -427,9 +427,18 @@ fn split_mixed_clip_internal(
                 input_timing_16 = Some(au.input_timing);
                 if let Some(branch) = parser.branches().last().filter(|branch| branch.au_index as u64 == frame.index) {
                     parser_branch_advance_samples = Some(branch.advance);
-                    parser_branch_valid = Some(branch.conditions.is_valid());
-                    parser_branch_failed_conditions = branch.conditions.failed()
-                        .into_iter().map(str::to_owned).collect();
+                    parser_branch_valid = Some(
+                        branch.conditions.advance_step
+                            && branch.conditions.fifo_duration
+                            && branch.conditions.within_75ms
+                            && branch.conditions.data_rate,
+                    );
+                    parser_branch_failed_conditions = [
+                        (!branch.conditions.advance_step).then_some("advance step"),
+                        (!branch.conditions.fifo_duration).then_some("FIFO duration"),
+                        (!branch.conditions.within_75ms).then_some("75 ms limit"),
+                        (!branch.conditions.data_rate).then_some("peak data rate"),
+                    ].into_iter().flatten().map(str::to_owned).collect();
                 }
                 for (presentation_index, segment) in au.substream_segment.iter().enumerate() {
                     for (block_index, block) in segment.block.iter().enumerate() {
