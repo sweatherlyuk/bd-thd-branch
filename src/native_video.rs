@@ -187,7 +187,7 @@ fn mpeg2_timing(data: &[u8], nals: &[Nal]) -> Option<CodecTiming> {
     for ext in nals.iter().filter(|n| n.code == 0xb5 && n.payload < n.end) {
         let mut b = Bits::from_ebsp(&data[ext.payload..ext.end]);
         if b.read(4)? == 1 {
-            b.skip(8 + 1 + 2 + 2 + 12 + 1 + 8 + 1)?;
+            b.skip(8 + 1 + 2 + 2 + 2 + 12 + 1 + 8 + 1)?;
             let n = b.read(2)? as u32;
             let d = b.read(5)? as u32;
             num = num.checked_mul(n + 1)?;
@@ -280,7 +280,7 @@ fn hevc_sps_timing(data: &[u8], nal: Nal) -> Option<CodecTiming> {
     if b.flag()? { for _ in 0..4 { b.ue()?; } }
     b.ue()?; b.ue()?; let log2_max_poc_lsb_minus4 = b.ue()?;
     let ordering_all = b.flag()?;
-    for _ in if ordering_all { 0 } else { max_sub }..=max_sub { b.ue()?; b.ue()?; b.ue()?; }
+    for _ in (if ordering_all { 0 } else { max_sub })..=max_sub { b.ue()?; b.ue()?; b.ue()?; }
     for _ in 0..6 { b.ue()?; }
     if b.flag()? && b.flag()? { hevc_skip_scaling_list(&mut b)?; }
     b.flag()?; b.flag()?;
