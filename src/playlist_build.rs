@@ -2031,3 +2031,84 @@ mod pcm_duplicate_selection_tests {
         assert_eq!(removed, 0);
     }
 }
+
+#[cfg(test)]
+mod ac3_pcm_duplicate_tests {
+    use super::*;
+    use crate::{PlaylistAudioFrame, PlayItemAudioTimeline, PTS_SUBTICKS_PER_TICK};
+
+    fn timeline(clip: &str, play_item_index: usize, condition: u8, offset: u64) -> PlayItemAudioTimeline {
+        PlayItemAudioTimeline {
+            clip_id: clip.into(),
+            play_item_index: Some(play_item_index),
+            connection_condition: Some(condition),
+            source_path: None,
+            in_time_45khz: 1_000,
+            out_time_45khz: 2_000,
+            frames: vec![
+                PlaylistAudioFrame {
+                    source_offset: offset, byte_len: 128,
+                    pts_90khz_subticks: 1_900 * PTS_SUBTICKS_PER_TICK,
+                    duration_90khz_subticks: 2_880 * PTS_SUBTICKS_PER_TICK,
+                    containing_pes_pts_90khz: None, containing_pes_unwrapped_pts_90khz: None,
+                    pts_provenance: None, pts_anchor_pes_index: None,
+                    pts_anchor_elementary_offset: None, pts_anchor_unwrapped_90khz: None,
+                    pts_anchor_frame_delta: None,
+                },
+                PlaylistAudioFrame {
+                    source_offset: offset + 128, byte_len: 128,
+                    pts_90khz_subticks: 1_975 * PTS_SUBTICKS_PER_TICK,
+                    duration_90khz_subticks: 2_880 * PTS_SUBTICKS_PER_TICK,
+                    containing_pes_pts_90khz: None, containing_pes_unwrapped_pts_90khz: None,
+                    pts_provenance: None, pts_anchor_pes_index: None,
+                    pts_anchor_elementary_offset: None, pts_anchor_unwrapped_90khz: None,
+                    pts_anchor_frame_delta: None,
+                },
+            ],
+        }
+    }
+
+    fn edge(offset: u64, samples: Vec<f32>) -> Ac3PcmFrameEdge {
+        Ac3PcmFrameEdge {
+            source_offset: offset, sample_rate_hz: 48_000, channel_count: 1,
+            pcm_channels: vec![samples], decode_error: None,
+        }
+    }
+
+    #[test]
+    fn drops_outgoing_ac3_frame_only_when_pcm_matches() {
+        let a = timeline("00001", 1, 5, 100);
+        let b = timeline("00002", 2, 5, 500);
+        let samples: Vec<f32> = (0..256).map(|i| ((i as f32) * 0.071).sin()).collect();
+        let edges = vec![
+            vec![edge(228, samples.clone())],
+            vec![edge(500, samples)],
+        ];
+        let mut plan = initial_pcm_selection_plan(&[a.clone(), b.clone()]).unwrap();
+        let removed = apply_ac3_pcm_duplicate_selection(&[a, b], &edges, &mut plan).unwrap();
+        assert_eq!(removed, 1);
+        assert_eq!(plan.play_items[0].dropped_frame_indices, vec![1]);
+        assert!(plan.play_items[1].selected_frame_indices.contains(&0));
+    }
+
+    #[test]
+    fn preserves_ac3_frames_when_pcm_differs_or_connection_is_cc6() {
+        let a = timeline("00001", 1, 5, 100);
+        let mut b = timeline("00002", 2, 5, 500);
+        let left: Vec<f32> = (0..256).map(|i| ((i as f32) * 0.071).sin()).collect();
+        let right: Vec<f32> = (0..256).map(|i| ((i as f32) * 0.113).cos()).collect();
+        let edges = vec![vec![edge(228, left)], vec![edge(500, right)]];
+        let mut plan = initial_pcm_selection_plan(&[a.clone(), b.clone()]).unwrap();
+        assert_eq!(apply_ac3_pcm_duplicate_selection(&[a.clone(), b.clone()], &edges, &mut plan).unwrap(), 0);
+        assert!(plan.play_items[0].dropped_frame_indices.is_empty());
+
+        b.connection_condition = Some(6);
+        let edges = vec![
+            vec![edge(228, vec![0.0, 1.0, 0.0, -1.0])],
+            vec![edge(500, vec![0.0, 1.0, 0.0, -1.0])],
+        ];
+        let mut plan = initial_pcm_selection_plan(&[a.clone(), b.clone()]).unwrap();
+        assert_eq!(apply_ac3_pcm_duplicate_selection(&[a, b], &edges, &mut plan).unwrap(), 0);
+        assert!(plan.play_items[0].dropped_frame_indices.is_empty());
+    }
+}
