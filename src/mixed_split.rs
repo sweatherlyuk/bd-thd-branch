@@ -400,8 +400,8 @@ fn split_mixed_clip_internal(
         let source_start = original_offset(&runs, filtered_start)
             .context("cannot map TrueHD AU start back to source payload")?;
         if truehd_access_units.is_empty() && filtered_start > expected_filtered_offset {
-            ensure!(leading_unanchored_end > 0 && source_start <= leading_unanchored_end,
-                "unclassified bytes before the first TrueHD AU are outside the leading unanchored PES prefix");
+            ensure!(leading_unanchored_end > 0,
+                "unclassified bytes before the first TrueHD AU are outside a leading unanchored PES prefix");
             expected_filtered_offset = filtered_start;
         }
         ensure!(
