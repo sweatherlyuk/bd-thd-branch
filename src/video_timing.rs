@@ -19,6 +19,7 @@ struct TimedVideoUnit { pts_subticks: i64, duration_subticks: i64, pts_provenanc
 struct ClipVideoProbe {
     codec_name: Option<String>,
     pes_timestamps: Vec<VideoPesTimestamp>,
+    access_units: Vec<VideoAccessUnitDiagnostic>,
     frame_rate: Option<String>,
     frame_duration_subticks: Option<i64>,
     whole_clip_packet_count: Option<u64>,
@@ -27,6 +28,17 @@ struct ClipVideoProbe {
     pes_count: Option<u64>,
     packets: Vec<TimedVideoUnit>,
     frames: Vec<TimedVideoUnit>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VideoAccessUnitDiagnostic {
+    pub access_unit_index: usize,
+    pub elementary_start: u64,
+    pub elementary_end: u64,
+    pub containing_pes_index: Option<usize>,
+    pub containing_pes_pts_90khz: Option<u64>,
+    pub containing_pes_unwrapped_pts_90khz: Option<i64>,
+    pub is_pes_timestamp_anchor: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,6 +68,7 @@ pub struct VideoPlayItemDiagnostic {
     pub whole_clip_video_pes_count: Option<u64>,
     pub whole_clip_decoded_frame_count: Option<u64>,
     pub video_pes_timestamps: Vec<VideoPesTimestamp>,
+    pub video_access_units: Vec<VideoAccessUnitDiagnostic>,
     pub selected_video_packet_count: Option<usize>,
     /// Number of coded pictures whose containing PES carries a timestamp anchor in [IN, OUT).
     pub selected_timestamp_anchored_access_unit_count: Option<usize>,
@@ -186,6 +199,7 @@ fn parse_probe_json(value: &Value, expected_pid: u16) -> Result<ClipVideoProbe> 
     Ok(ClipVideoProbe {
         codec_name: stream.get("codec_name").and_then(Value::as_str).map(str::to_owned),
         pes_timestamps: Vec::new(),
+        access_units: Vec::new(),
         frame_rate, frame_duration_subticks,
         whole_clip_packet_count: json_i128(stream.get("nb_read_packets")).and_then(|v| u64::try_from(v).ok())
             .or_else(|| Some(count_for_stream(packet_entries))),
@@ -239,6 +253,24 @@ fn probe_clip(path: &Path, pid: u16, coding_type: u8) -> Result<ClipVideoProbe> 
             pts_90khz: segment.pts_90khz,
             unwrapped_pts_90khz: segment.unwrapped_pts_90khz,
         }).collect(),
+        access_units: ranges.iter().enumerate().map(|(au_index, range)| {
+            let containing = demux.pes_segments.iter().enumerate().find(|(_, segment)|
+                range.start as u64 >= segment.elementary_start && (range.start as u64) < segment.elementary_end);
+            let anchor = containing.map(|(pes_index, segment)| {
+                let first_au = ranges.iter().find(|candidate|
+                    candidate.start as u64 >= segment.elementary_start && (candidate.start as u64) < segment.elementary_end);
+                (pes_index, segment, first_au.map(|unit| unit.start) == Some(range.start))
+            });
+            VideoAccessUnitDiagnostic {
+                access_unit_index: au_index,
+                elementary_start: range.start as u64,
+                elementary_end: range.end as u64,
+                containing_pes_index: anchor.map(|v| v.0),
+                containing_pes_pts_90khz: anchor.and_then(|v| v.1.pts_90khz),
+                containing_pes_unwrapped_pts_90khz: anchor.and_then(|v| v.1.unwrapped_pts_90khz),
+                is_pes_timestamp_anchor: anchor.map(|v| v.2).unwrap_or(false),
+            }
+        }).collect(),
         packets, frames,
     })
 }
@@ -251,6 +283,7 @@ fn empty_item(item: &crate::DiscPlayItemReport, pid: Option<u16>, status: &str,
         frame_duration_90khz_subticks: None, whole_clip_video_packet_count: None,
         whole_clip_ts_packet_count: None, whole_clip_video_pes_count: None,
         whole_clip_decoded_frame_count: None, video_pes_timestamps: Vec::new(),
+        video_access_units: Vec::new(),
         selected_video_packet_count: None, selected_timestamp_anchored_access_unit_count: None,
         selected_decoded_frame_count: None, first_frame_pts_90khz_subticks: None,
         last_frame_pts_90khz_subticks: None, first_frame_pts_provenance: None,
@@ -294,6 +327,7 @@ fn diagnostic_for_item(item: &crate::DiscPlayItemReport, pid: u16, probe: &ClipV
         whole_clip_video_pes_count: probe.pes_count,
         whole_clip_decoded_frame_count: probe.whole_clip_frame_count,
         video_pes_timestamps: probe.pes_timestamps.clone(),
+        video_access_units: probe.access_units.clone(),
         selected_video_packet_count: Some(packets.len()),
         selected_timestamp_anchored_access_unit_count: Some(frames.len()),
         selected_decoded_frame_count: None,
@@ -411,7 +445,7 @@ pub fn collect(items: &[crate::DiscPlayItemReport]) -> VideoTimingReport {
     }
     let boundaries = build_boundaries(&diagnostics);
     VideoTimingReport {
-        note: "Native Rust TS/PES demux and codec access-unit boundary scan. whole_clip_video_packet_count reports PES count (not TS packets or decoded frames); whole_clip_decoded_frame_count reports parsed coded-picture access units. video_pes_timestamps contains every PES byte range and raw/unwrapped PTS. A PES PTS anchors only the first AU beginning in that PES and is not an independently parsed picture timestamp; selected_timestamp_anchored_access_unit_count therefore counts PES-anchored pictures, while selected_decoded_frame_count remains unknown. Frame rate, picture duration, and frame-grid alignment remain unknown until codec picture-timing syntax is parsed. MPLS IN/OUT values are clip-local 45 kHz ticks; PTS values are in 1/1568 of a 90 kHz tick. Diagnostic only; audio selection is unchanged.".to_owned(),
+        note: "Native Rust TS/PES demux and codec access-unit boundary scan. whole_clip_video_packet_count reports PES count (not TS packets or decoded frames); whole_clip_decoded_frame_count reports parsed coded-picture access units. video_pes_timestamps contains every PES byte range and raw/unwrapped PTS; video_access_units contains every parsed coded-picture byte range and its containing PES mapping. A PES PTS anchors only the first AU beginning in that PES and is not an independently parsed picture timestamp; selected_timestamp_anchored_access_unit_count therefore counts PES-anchored pictures, while selected_decoded_frame_count remains unknown. Frame rate, picture duration, and frame-grid alignment remain unknown until codec picture-timing syntax is parsed. MPLS IN/OUT values are clip-local 45 kHz ticks; PTS values are in 1/1568 of a 90 kHz tick. Diagnostic only; audio selection is unchanged.".to_owned(),
         probe: "native Rust TS/PES demux + AVC/HEVC/MPEG-2 access-unit scanner".to_owned(),
         play_items: diagnostics, boundaries,
     }
