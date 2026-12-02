@@ -1681,7 +1681,7 @@ mod pcm_duplicate_selection_tests {
 
     #[test]
     fn removes_outgoing_minor_duplicate_and_preserves_incoming_copy() {
-        let (timelines, edges, ranges, mut plan) = fixture(false, false);
+        let (timelines, edges, ranges, mut plan) = fixture(false, true);
         let removed = apply_pcm_duplicate_selection(&timelines, &edges, &ranges, &mut plan).unwrap();
         assert_eq!(removed, 1);
         assert_eq!(plan.play_items[0].selected_frame_indices, vec![0]);
@@ -1702,6 +1702,16 @@ mod pcm_duplicate_selection_tests {
     #[test]
     fn retains_both_copies_when_both_are_major_syncs() {
         let (timelines, edges, ranges, mut plan) = fixture(true, true);
+        let removed = apply_pcm_duplicate_selection(&timelines, &edges, &ranges, &mut plan).unwrap();
+        assert_eq!(removed, 0);
+        assert_eq!(plan.play_items[0].selected_frame_indices, vec![0, 1]);
+        assert_eq!(plan.play_items[1].selected_frame_indices, vec![0, 1]);
+    }
+
+    #[test]
+    fn does_not_remove_a_near_match_that_exceeds_the_pcm_error_threshold() {
+        let (timelines, mut edges, ranges, mut plan) = fixture(false, false);
+        edges[1][0].pcm_samples.as_mut().unwrap()[0][0] += 1_000;
         let removed = apply_pcm_duplicate_selection(&timelines, &edges, &ranges, &mut plan).unwrap();
         assert_eq!(removed, 0);
         assert_eq!(plan.play_items[0].selected_frame_indices, vec![0, 1]);
