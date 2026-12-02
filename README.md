@@ -41,7 +41,9 @@ When a duplicate pair is found, one copy is removed:
 2. If the outgoing AU is a major sync, drop the incoming first AU only when it is positively identified as non-major-sync.
 3. If neither copy can safely be removed, retain both.
 
-Retained AU payloads and embedded timing fields are not retimed or rewritten by duplicate selection. Removing an AU shortens the elementary audio sample sequence by that AU's decoded duration. AC-3 core-frame selection remains a separate per-codec timeline operation.
+Retained AU payloads and embedded timing fields are not retimed or rewritten by duplicate selection. Removing an AU shortens the elementary audio sample sequence by that AU's decoded duration.
+
+AC-3 core frames are selected independently using the existing per-codec duration/overlap planner; the TrueHD PCM matcher is not applied to compressed AC-3 frames. This distinction is also reflected in the timing reports.
 
 ## TrueHD integrity validation
 
