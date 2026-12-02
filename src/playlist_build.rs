@@ -303,6 +303,8 @@ pub struct PusiPrefixPlayItemDiagnostic {
     pub elementary_end: Option<u64>,
     /// Extracted TrueHD AUs whose source byte ranges overlap the unanchored prefix.
     pub truehd_access_units_overlapping_prefix: usize,
+    /// Prefix bytes before the first extracted complete TrueHD AU, when one exists.
+    pub prefix_bytes_before_first_truehd_au: Option<usize>,
     pub first_truehd_au_source_offset: Option<usize>,
     pub last_truehd_au_source_offset: Option<usize>,
 }
@@ -1233,7 +1235,12 @@ pub fn build_playlist_timing_diagnostics(
             elementary_start: prefix_start,
             elementary_end: prefix_end,
             truehd_access_units_overlapping_prefix: prefix_aus.len(),
-            first_truehd_au_source_offset: prefix_aus.first().map(|au| au.offset),
+            prefix_bytes_before_first_truehd_au: prefix_start.zip(prefix_end)
+                .zip(split.report.truehd_access_units.first())
+                .map(|((start, end), first)| {
+                    (first.offset as u64).saturating_sub(start).min(end.saturating_sub(start)) as usize
+                }),
+            first_truehd_au_source_offset: split.report.truehd_access_units.first().map(|au| au.offset),
             last_truehd_au_source_offset: prefix_aus.last().map(|au| au.offset),
         });
         truehd_extractor_errors += split.report.extractor_errors;
@@ -1336,16 +1343,17 @@ pub fn build_playlist_timing_diagnostics(
         "play_items": &pusi_prefix_play_items
     }), &pusi_prefix_json_path)?;
     let mut pusi_prefix_csv = String::from(
-        "play_item_index,clip_id,pid,leading_unanchored_bytes,leading_unanchored_packets,elementary_start,elementary_end,truehd_access_units_overlapping_prefix,first_truehd_au_source_offset,last_truehd_au_source_offset\n"
+        "play_item_index,clip_id,pid,leading_unanchored_bytes,leading_unanchored_packets,elementary_start,elementary_end,truehd_access_units_overlapping_prefix,prefix_bytes_before_first_truehd_au,first_truehd_au_source_offset,last_truehd_au_source_offset\n"
     );
     for row in &pusi_prefix_play_items {
         pusi_prefix_csv.push_str(&format!(
-            "{},{},{},{},{},{},{},{},{},{}\n",
+            "{},{},{},{},{},{},{},{},{},{},{}\n",
             row.play_item_index, csv_field(&row.clip_id), row.pid,
             row.leading_unanchored_bytes, row.leading_unanchored_packets,
             row.elementary_start.map(|v| v.to_string()).unwrap_or_default(),
             row.elementary_end.map(|v| v.to_string()).unwrap_or_default(),
             row.truehd_access_units_overlapping_prefix,
+            row.prefix_bytes_before_first_truehd_au.map(|v| v.to_string()).unwrap_or_default(),
             row.first_truehd_au_source_offset.map(|v| v.to_string()).unwrap_or_default(),
             row.last_truehd_au_source_offset.map(|v| v.to_string()).unwrap_or_default(),
         ));
