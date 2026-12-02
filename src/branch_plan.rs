@@ -349,6 +349,8 @@ mod tests {
             offset: 12,
             length: 84,
             major_sync: true,
+            input_timing_16: None,
+            restart_output_timings: Vec::new(),
             containing_pes_pts_90khz: Some(90_000),
             containing_pes_unwrapped_pts_90khz: Some(90_000),
             decoded_samples: Some(40),
