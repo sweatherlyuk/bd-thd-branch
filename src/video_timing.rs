@@ -181,7 +181,8 @@ fn probe_clip(path: &Path, pid: u16, coding_type: u8) -> Result<ClipVideoProbe> 
     frames.sort_by_key(|unit| unit.pts_subticks);
     let picture_timing_complete = !ranges.is_empty()
         && frames.len() == ranges.len()
-        && timing.frame_duration_90khz_subticks.is_some();
+        && timing.frame_duration_90khz_subticks.is_some()
+        && timing.fixed_cadence;
     Ok(ClipVideoProbe {
         codec_name: Some(match codec { VideoCodec::Avc => "h264", VideoCodec::Hevc => "hevc", VideoCodec::Mpeg2 => "mpeg2video" }.to_owned()),
         picture_timing_complete, timestamped_picture_count: frames.len(),
