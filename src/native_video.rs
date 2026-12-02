@@ -179,15 +179,15 @@ fn avc_sps_timing(data: &[u8], nal: Nal) -> Option<CodecTiming> {
 
 fn mpeg2_timing(data: &[u8], nals: &[Nal]) -> Option<CodecTiming> {
     const RATES: [(u32,u32); 9] = [(0,0),(24_000,1_001),(24,1),(25,1),(30_000,1_001),(30,1),(50,1),(60_000,1_001),(60,1)];
-    let sequences = nals.iter().filter(|n| n.code == 0xb3 && n.payload + 4 <= n.end).collect::<Vec<_>>();
+    let sequences = nals.iter().filter(|n| n.code == 0xb3 && n.payload + 5 <= n.end).collect::<Vec<_>>();
     if sequences.len() != 1 { return Some(CodecTiming { provenance: Some("MPEG2_multiple_or_missing_sequence_headers".into()), ..CodecTiming::default() }); }
     let sequence = sequences[0];
-    let code = data[sequence.payload + 3] & 0x0f;
+    let code = data[sequence.payload + 4] & 0x0f;
     let (mut num, mut den) = *RATES.get(code as usize)?;
     if num == 0 { return None; }
     // MPEG-2 sequence_extension may refine the base sequence-header rate.
     for ext in nals.iter().filter(|n| n.code == 0xb5 && n.payload < n.end) {
-        let mut b = Bits::from_ebsp(&data[ext.payload..ext.end]);
+        let mut b = Bits::from_ebsp(&data[ext.payload + 1..ext.end]);
         if b.read(4)? == 1 {
             b.skip(8 + 1 + 2 + 2 + 2 + 12 + 1 + 8 + 1)?;
             let n = b.read(2)? as u32;
