@@ -28,33 +28,21 @@ fn start_codes(data: &[u8]) -> Vec<Nal> {
     out
 }
 
-fn rbsp(data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len());
-    let mut zeros = 0;
-    for &b in data {
-        if zeros >= 2 && b == 3 { continue; }
-        out.push(b);
-        if b == 0 { zeros += 1; } else { zeros = 0; }
-    }
-    out
-}
-
 fn first_ue_is_zero(data: &[u8]) -> Option<bool> {
-    let bytes = rbsp(data);
-    let mut zeroes = 0usize;
-    let mut found = false;
-    for byte in bytes {
+    // Only the leading Exp-Golomb code is needed. Decode its prefix directly
+    // from EBSP, skipping emulation-prevention bytes without copying whole slices.
+    let mut leading_zero_bits = 0usize;
+    let mut ebsp_zero_run = 0usize;
+    for &byte in data {
+        if ebsp_zero_run >= 2 && byte == 3 { continue; }
         for bit in (0..8).rev() {
-            let value = (byte >> bit) & 1;
-            if !found {
-                if value == 0 { zeroes += 1; if zeroes > 31 { return None; } }
-                else { found = true; }
-            } else {
-                // For ue(v), codeNum is 2^leadingZeroBits - 1 + suffix.
-                // If leadingZeroBits is zero, the value is zero.
-                return Some(zeroes == 0);
+            if (byte >> bit) & 1 != 0 {
+                return Some(leading_zero_bits == 0);
             }
+            leading_zero_bits += 1;
+            if leading_zero_bits > 31 { return None; }
         }
+        if byte == 0 { ebsp_zero_run += 1; } else { ebsp_zero_run = 0; }
     }
     None
 }
