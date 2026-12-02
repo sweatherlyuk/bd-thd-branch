@@ -471,11 +471,11 @@ fn diagnostic_for_item(item: &crate::DiscPlayItemReport, pid: u16, probe: &ClipV
             Some("stable_adjacent_picture_PTS_cadence_inferred_natural_end_clipped_at_MPLS_OUT".to_owned()),
         (Some(natural), Some(effective)) if natural > output && effective == output =>
             Some("MPLS_OUT_clips_natural_picture_interval".to_owned()),
-        (Some(_), Some(_)) => Some("next_picture_PTS".to_owned()),
         (Some(_), Some(_)) if is_final_source_picture && last
             .and_then(|frame| frame.duration_provenance.as_deref())
             == Some("stable_adjacent_picture_PTS_cadence_mean") =>
             Some("stable_adjacent_picture_PTS_cadence_inferred_final_picture_end".to_owned()),
+        (Some(_), Some(_)) => Some("next_picture_PTS".to_owned()),
         (None, Some(_)) if is_final_source_picture && probe.picture_timing_complete =>
             Some("MPLS_OUT_endpoint_final_source_picture_natural_duration_unknown".to_owned()),
         _ => None,
