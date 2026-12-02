@@ -79,7 +79,9 @@ pub struct VideoPlayItemDiagnostic {
     /// Exact per-picture PTS count; None until codec picture-timing syntax is parsed.
     pub selected_decoded_frame_count: Option<usize>,
     /// Clip-local PTS values in 1/1568 of a 90 kHz tick.
+    #[serde(rename = "first_pes_pts_anchor_clip_90khz_subticks")]
     pub first_frame_pts_90khz_subticks: Option<i64>,
+    #[serde(rename = "last_pes_pts_anchor_clip_90khz_subticks")]
     pub last_frame_pts_90khz_subticks: Option<i64>,
     pub first_frame_pts_provenance: Option<String>,
     pub last_frame_pts_provenance: Option<String>,
@@ -91,7 +93,9 @@ pub struct VideoPlayItemDiagnostic {
     pub mlp_segment_start_playlist_90khz_subticks: Option<i64>,
     pub mlp_segment_end_playlist_90khz_subticks: Option<i64>,
     pub mlp_start_minus_mpls_start_90khz_subticks: Option<i64>,
+    #[serde(rename = "first_pes_pts_anchor_playlist_90khz_subticks")]
     pub first_frame_playlist_90khz_subticks: Option<i64>,
+    #[serde(rename = "last_pes_pts_anchor_end_playlist_90khz_subticks")]
     pub last_frame_end_playlist_90khz_subticks: Option<i64>,
 }
 
