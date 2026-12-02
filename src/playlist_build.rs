@@ -1541,6 +1541,50 @@ mod output_validation_tests {
     }
 
     #[test]
+    fn pcm_selection_reports_raw_offsets_without_accumulator_arithmetic() {
+        let scale = PTS_SUBTICKS_PER_TICK;
+        let make_item = |clip: &str, in_time: u64, out_time: u64, pts: [i64; 3], index: usize| {
+            crate::PlayItemAudioTimeline {
+                clip_id: clip.into(), play_item_index: Some(index), connection_condition: Some(5),
+                source_path: None, in_time_45khz: in_time, out_time_45khz: out_time,
+                frames: pts.into_iter().enumerate().map(|(i, p)| PlaylistAudioFrame {
+                    source_offset: (i * 100) as u64, byte_len: 100,
+                    pts_90khz_subticks: p * scale, duration_90khz_subticks: 75 * scale,
+                    containing_pes_pts_90khz: None, containing_pes_unwrapped_pts_90khz: None,
+                    pts_provenance: None, pts_anchor_pes_index: None,
+                    pts_anchor_elementary_offset: None, pts_anchor_unwrapped_90khz: None,
+                    pts_anchor_frame_delta: None,
+                }).collect(),
+            }
+        };
+        let timelines = vec![
+            make_item("out", 900, 1_000, [1_830, 1_905, 1_980], 1),
+            make_item("in", 1_000, 1_100, [1_990, 2_065, 2_140], 2),
+        ];
+        let plan = PlaylistFrameSelectionPlan {
+            play_items: vec![
+                PlayItemFrameSelection { clip_id: "out".into(), play_item_index: Some(1),
+                    selected_frame_indices: vec![0, 1], dropped_frame_indices: vec![2] },
+                PlayItemFrameSelection { clip_id: "in".into(), play_item_index: Some(2),
+                    selected_frame_indices: vec![0, 1, 2], dropped_frame_indices: vec![] },
+            ],
+            connections: vec![crate::ConnectionPlanEntry {
+                outgoing_play_item: 1, incoming_play_item: 2, connection_condition: 5, selection: None,
+            }],
+            total_excess_before_90khz_subticks: 0, total_excess_after_90khz_subticks: 0,
+        };
+        let diagnostics = build_truehd_branch_timing_diagnostics(&timelines, &plan).unwrap();
+        let boundary = &diagnostics[0];
+        assert_eq!(boundary.a_m_90khz_subticks, Some(20 * scale));
+        assert_eq!(boundary.b_n_90khz_subticks, Some(0));
+        assert_eq!(boundary.outgoing_excess_90khz_subticks, Some(55 * scale));
+        assert_eq!(boundary.incoming_excess_90khz_subticks, Some(0));
+        assert_eq!(boundary.total_excess_before_90khz_subticks, 0);
+        assert_eq!(boundary.total_excess_after_90khz_subticks, 0);
+        assert_eq!(boundary.decision, "dropped_outgoing_pcm_duplicate");
+    }
+
+    #[test]
     fn reports_contiguous_frame_timeline_as_passed() {
         let report = check_timeline_continuity(&[timeline()], &plan(vec![0, 1])).unwrap();
         assert_eq!(report.status, "passed");
