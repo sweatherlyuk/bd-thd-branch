@@ -312,6 +312,10 @@ pub struct PlaylistBuildReport {
     pub truehd_branch_timing: Vec<TrueHdBranchTimingDiagnostic>,
     pub truehd_branch_timing_json: String,
     pub truehd_branch_timing_csv: String,
+    pub truehd_internal_timing: crate::truehd_internal_timing::TrueHdInternalTimingReport,
+    pub truehd_internal_timing_json: String,
+    pub truehd_internal_timing_csv: String,
+    pub truehd_internal_boundaries_csv: String,
     pub truehd_pcm_boundary: Vec<TrueHdPcmBoundaryDiagnostic>,
     pub truehd_pcm_boundary_json: String,
     pub ac3_plan: Option<PlaylistFrameSelectionPlan>,
@@ -791,6 +795,7 @@ pub fn build_playlist_candidates(
     let mut ac3_presence: Option<bool> = None;
     let mut play_item_reports = Vec::with_capacity(scan.items.len());
     let mut truehd_source_frames: Vec<Vec<crate::audio_audit::AuditSourceFrame>> = Vec::with_capacity(scan.items.len());
+    let mut truehd_internal_ranges: Vec<Vec<crate::audio_split::TrueHdRange>> = Vec::with_capacity(scan.items.len());
     let mut truehd_pcm_edges: Vec<Vec<TrueHdPcmFrameEdge>> = Vec::with_capacity(scan.items.len());
     let mut ac3_source_frames: Vec<Vec<crate::audio_audit::AuditSourceFrame>> = Vec::with_capacity(scan.items.len());
 
@@ -835,6 +840,7 @@ pub fn build_playlist_candidates(
         let split = split_mixed_clip_for_playitem(
             &es, &demux_report.pes_segments, item.in_time_45khz, item.out_time_45khz,
         ).with_context(|| format!("splitting mixed audio for PlayItem {}", item.index))?;
+        truehd_internal_ranges.push(split.report.truehd_access_units.clone());
         truehd_source_frames.push(split.report.truehd_access_units.iter().map(|f| crate::audio_audit::AuditSourceFrame { offset: f.offset as u64, byte_len: f.length, pts: f.pts_90khz_subticks, duration: f.duration_90khz_subticks }).collect());
         ac3_source_frames.push(split.report.ac3_frames.iter().map(|f| crate::audio_audit::AuditSourceFrame { offset: f.offset as u64, byte_len: f.header.frame_size_bytes, pts: f.pts_90khz_subticks, duration: f.duration_90khz_subticks }).collect());
         let truehd_clip_path = output_dir.join(format!("{stem}.thd"));
@@ -939,6 +945,15 @@ pub fn build_playlist_candidates(
     }
 
     let truehd_plan = plan_playlist_frames(&truehd_timelines, 0)?;
+    let truehd_internal_timing = crate::truehd_internal_timing::build(
+        &scan.items, &truehd_internal_ranges, &truehd_timelines, &truehd_plan,
+    )?;
+    let truehd_internal_timing_json_path = output_dir.join("truehd-internal-timing.json");
+    let truehd_internal_timing_csv_path = output_dir.join("truehd-internal-timing.csv");
+    let truehd_internal_boundaries_csv_path = output_dir.join("truehd-internal-boundaries.csv");
+    crate::write_json(&truehd_internal_timing, &truehd_internal_timing_json_path)?;
+    crate::truehd_internal_timing::write_aus_csv(&truehd_internal_timing, &truehd_internal_timing_csv_path)?;
+    crate::truehd_internal_timing::write_boundaries_csv(&truehd_internal_timing, &truehd_internal_boundaries_csv_path)?;
     let truehd_branch_timing = build_truehd_branch_timing_diagnostics(&truehd_timelines, &truehd_plan)?;
     let truehd_pcm_boundary = build_truehd_pcm_boundary_diagnostics(&truehd_timelines, &truehd_plan, &truehd_pcm_edges);
     let truehd_pcm_boundary_json_path = output_dir.join("truehd-pcm-boundary.json");
@@ -1228,6 +1243,10 @@ pub fn build_playlist_candidates(
         truehd_branch_timing,
         truehd_branch_timing_json: truehd_branch_timing_json_path.display().to_string(),
         truehd_branch_timing_csv: truehd_branch_timing_csv_path.display().to_string(),
+        truehd_internal_timing,
+        truehd_internal_timing_json: truehd_internal_timing_json_path.display().to_string(),
+        truehd_internal_timing_csv: truehd_internal_timing_csv_path.display().to_string(),
+        truehd_internal_boundaries_csv: truehd_internal_boundaries_csv_path.display().to_string(),
         truehd_pcm_boundary,
         truehd_pcm_boundary_json: truehd_pcm_boundary_json_path.display().to_string(),
         ac3_plan,
