@@ -5,10 +5,8 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::{collections::HashMap, path::Path};
 
-const SUBTICKS_PER_SECOND: i128 = 90_000 * 1_568;
 const PTS_WRAP_SUBTICKS: i128 = (1i128 << 33) * 1_568;
 const GRID_TOLERANCE_SUBTICKS: i64 = 1_568;
 
@@ -122,93 +120,12 @@ pub struct VideoTimingReport {
     pub boundaries: Vec<VideoBoundaryDiagnostic>,
 }
 
-fn rational(value: Option<&str>) -> Option<(i128, i128)> {
-    let (n, d) = value?.split_once('/')?;
-    let n = n.parse::<i128>().ok()?;
-    let d = d.parse::<i128>().ok()?;
-    (n > 0 && d > 0).then_some((n, d))
-}
-fn round_ratio(n: i128, d: i128) -> Option<i128> {
-    if d <= 0 { return None; }
-    Some(if n >= 0 { (n + d / 2) / d } else { -((-n + d / 2) / d) })
-}
-fn to_subticks(value: i128, time_base: (i128, i128)) -> Option<i64> {
-    let n = value.checked_mul(time_base.0)?.checked_mul(SUBTICKS_PER_SECOND)?;
-    i64::try_from(round_ratio(n, time_base.1)?).ok()
-}
-fn json_i128(value: Option<&Value>) -> Option<i128> {
-    let v = value?;
-    v.as_i64().map(i128::from)
-        .or_else(|| v.as_u64().map(i128::from))
-        .or_else(|| v.as_str().and_then(|s| s.parse::<i128>().ok()))
-}
-fn parse_pid_id(value: Option<&Value>) -> Option<u16> {
-    let s = value?.as_str()?;
-    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        u16::from_str_radix(hex, 16).ok()
-    } else { s.parse().ok() }
-}
 fn unwrap_near(value: i64, expected: i64) -> i64 {
-    let wraps = round_ratio(i128::from(expected) - i128::from(value), PTS_WRAP_SUBTICKS).unwrap_or(0);
-    i64::try_from(i128::from(value) + wraps * PTS_WRAP_SUBTICKS).unwrap_or(value)
-}
-fn parse_units(entries: Option<&Vec<Value>>, stream_index: u64, time_base: (i128, i128),
-    fallback_duration: Option<i64>, frame: bool) -> Vec<TimedVideoUnit> {
-    let mut units = entries.into_iter().flatten().filter_map(|entry| {
-        if entry.get("stream_index").and_then(Value::as_u64) != Some(stream_index) { return None; }
-        let (pts_value, pts_provenance) = if frame {
-            if let Some(pts) = json_i128(entry.get("pts")) { (pts, "frame_pts") }
-            else { (json_i128(entry.get("best_effort_timestamp"))?, "best_effort_timestamp") }
-        } else { (json_i128(entry.get("pts"))?, "packet_pts") };
-        let pts_subticks = to_subticks(pts_value, time_base)?;
-        let duration_value = if frame { json_i128(entry.get("pkt_duration")) } else { json_i128(entry.get("duration")) };
-        let duration_subticks = duration_value.and_then(|v| to_subticks(v, time_base))
-            .filter(|v| *v > 0).or(fallback_duration).unwrap_or(0);
-        Some(TimedVideoUnit { pts_subticks, duration_subticks, pts_provenance: pts_provenance.to_owned() })
-    }).collect::<Vec<_>>();
-    units.sort_by_key(|unit| unit.pts_subticks);
-    units
-}
-fn parse_probe_json(value: &Value, expected_pid: u16) -> Result<ClipVideoProbe> {
-    let streams = value.get("streams").and_then(Value::as_array).context("ffprobe JSON has no streams array")?;
-    let matching = streams.iter().filter(|stream|
-        stream.get("codec_type").and_then(Value::as_str) == Some("video")
-            && parse_pid_id(stream.get("id")) == Some(expected_pid)).collect::<Vec<_>>();
-    anyhow::ensure!(matching.len() == 1,
-        "ffprobe found {} video streams matching MPLS primary-video PID 0x{expected_pid:04x}", matching.len());
-    let stream = matching[0];
-    let stream_index = stream.get("index").and_then(Value::as_u64).context("ffprobe video stream has no index")?;
-    let time_base = rational(stream.get("time_base").and_then(Value::as_str))
-        .context("ffprobe video stream has no usable time_base")?;
-    let rate = rational(stream.get("r_frame_rate").and_then(Value::as_str))
-        .or_else(|| rational(stream.get("avg_frame_rate").and_then(Value::as_str)));
-    let frame_rate = stream.get("r_frame_rate").and_then(Value::as_str).filter(|v| *v != "0/0")
-        .or_else(|| stream.get("avg_frame_rate").and_then(Value::as_str)).map(str::to_owned);
-    let frame_duration_subticks = rate.and_then(|(num, den)|
-        round_ratio(SUBTICKS_PER_SECOND.checked_mul(den)?, num)
-            .and_then(|v| i64::try_from(v).ok()).filter(|v| *v > 0));
-    let packet_entries = value.get("packets").and_then(Value::as_array);
-    let frame_entries = value.get("frames").and_then(Value::as_array);
-    let count_for_stream = |entries: Option<&Vec<Value>>| -> u64 {
-        entries.into_iter().flatten()
-            .filter(|entry| entry.get("stream_index").and_then(Value::as_u64) == Some(stream_index))
-            .count() as u64
-    };
-    let packets = parse_units(packet_entries, stream_index, time_base, frame_duration_subticks, false);
-    let frames = parse_units(frame_entries, stream_index, time_base, frame_duration_subticks, true);
-    Ok(ClipVideoProbe {
-        codec_name: stream.get("codec_name").and_then(Value::as_str).map(str::to_owned),
-        pes_timestamps: Vec::new(),
-        access_units: Vec::new(),
-        frame_rate, frame_duration_subticks,
-        whole_clip_packet_count: json_i128(stream.get("nb_read_packets")).and_then(|v| u64::try_from(v).ok())
-            .or_else(|| Some(count_for_stream(packet_entries))),
-        whole_clip_frame_count: json_i128(stream.get("nb_read_frames")).and_then(|v| u64::try_from(v).ok())
-            .or_else(|| Some(count_for_stream(frame_entries))),
-        ts_packet_count: None,
-        pes_count: None,
-        packets, frames,
-    })
+    let delta = i128::from(expected) - i128::from(value);
+    let modulus = PTS_WRAP_SUBTICKS;
+    let wraps = if delta >= 0 { (delta + modulus / 2) / modulus }
+        else { -((-delta + modulus / 2) / modulus) };
+    i64::try_from(i128::from(value) + wraps * modulus).unwrap_or(value)
 }
 fn probe_clip(path: &Path, pid: u16, coding_type: u8) -> Result<ClipVideoProbe> {
     use crate::native_video::{access_units, VideoCodec};
@@ -521,10 +438,6 @@ fn opt<T: std::fmt::Display>(value: Option<T>) -> String {
 mod tests {
     use super::*;
     #[test]
-    fn converts_23976_frame_period_to_exact_subticks() {
-        assert_eq!(round_ratio(SUBTICKS_PER_SECOND * 1_001, 24_000), Some(5_885_880));
-    }
-    #[test]
     fn mlp_segment_duration_uses_full_clip_packet_count() {
         // 23.976 fps: 10,000 video packets correspond to 417.083333... seconds.
         let duration = mlp_segment_duration(Some(10_000), Some(5_885_880)).unwrap();
@@ -536,23 +449,5 @@ mod tests {
         let period = 5_885_880i64;
         assert_eq!(nearest_grid_error(period * 10 + 100, period), Some((100, 10)));
         assert_eq!(nearest_grid_error(period * 10 - 100, period), Some((-100, 10)));
-    }
-    #[test]
-    fn parses_video_pid_and_frame_counts() {
-        let json: Value = serde_json::json!({
-            "streams": [{"index":0,"id":"0x1011","codec_type":"video","codec_name":"h264",
-                "r_frame_rate":"24000/1001","avg_frame_rate":"24000/1001","time_base":"1/90000",
-                "nb_read_packets":"4","nb_read_frames":"4"}],
-            "packets":[{"stream_index":0,"pts":9000,"duration":3754},{"stream_index":0,"pts":12754,"duration":3754}],
-            "frames":[{"stream_index":0,"best_effort_timestamp":9000,"pkt_duration":3754},
-                {"stream_index":0,"best_effort_timestamp":12754,"pkt_duration":3754}]
-        });
-        let probe = parse_probe_json(&json, 0x1011).unwrap();
-        assert_eq!(probe.whole_clip_packet_count, Some(4));
-        assert_eq!(probe.whole_clip_frame_count, Some(4));
-        let input = 10_000 * 1_568;
-        let selected = select_range(&probe.frames, input, 20_000 * 1_568);
-        assert_eq!(selected.len(), 1);
-        assert_eq!(selected[0].pts_subticks, 12_754 * 1_568);
     }
 }
