@@ -449,6 +449,104 @@ fn pcm_edge_for_frame<'a>(
     edges.get(item_index)?.iter().find(|edge| edge.source_offset == source_offset)
 }
 
+
+/// Compare complete decoded AUs. The thresholds intentionally match the dataset
+/// analysis: <0.1% relative RMS error and Pearson correlation >0.999.
+fn pcm_duplicate_match(a: &TrueHdPcmFrameEdge, b: &TrueHdPcmFrameEdge) -> bool {
+    let (Some(rate_a), Some(rate_b), Some(ch_a), Some(ch_b), Some(samples_a), Some(samples_b)) =
+        (a.sample_rate_hz, b.sample_rate_hz, a.channel_count, b.channel_count,
+         a.pcm_samples.as_ref(), b.pcm_samples.as_ref()) else { return false };
+    if rate_a != rate_b || ch_a == 0 || ch_a != ch_b || ch_a > 16
+        || samples_a.len() != samples_b.len() || samples_a.is_empty() {
+        return false;
+    }
+    let mut x = Vec::with_capacity(samples_a.len() * ch_a);
+    let mut y = Vec::with_capacity(samples_b.len() * ch_b);
+    for (left, right) in samples_a.iter().zip(samples_b) {
+        x.extend(left[..ch_a].iter().map(|v| *v as f64));
+        y.extend(right[..ch_b].iter().map(|v| *v as f64));
+    }
+    let n = x.len() as f64;
+    if n == 0.0 { return false; }
+    let mean_x = x.iter().sum::<f64>() / n;
+    let mean_y = y.iter().sum::<f64>() / n;
+    let mut diff_sq = 0.0;
+    let mut energy_x = 0.0;
+    let mut covariance = 0.0;
+    let mut variance_x = 0.0;
+    let mut variance_y = 0.0;
+    for (&vx, &vy) in x.iter().zip(&y) {
+        let dx = vx - vy;
+        let cx = vx - mean_x;
+        let cy = vy - mean_y;
+        diff_sq += dx * dx;
+        energy_x += vx * vx;
+        covariance += cx * cy;
+        variance_x += cx * cx;
+        variance_y += cy * cy;
+    }
+    if energy_x == 0.0 || variance_x == 0.0 || variance_y == 0.0 { return false; }
+    let relative_rms = (diff_sq / n).sqrt() / (energy_x / n).sqrt();
+    let correlation = covariance / (variance_x * variance_y).sqrt();
+    relative_rms < 0.001 && correlation > 0.999
+}
+
+/// Replace the patent duration-accumulator decisions for TrueHD with direct
+/// decoded-PCM duplicate detection. Prefer dropping the outgoing copy, as MLP
+/// does, but never remove a major-sync AU. If the outgoing copy is a major sync,
+/// the incoming copy may be removed only when it is not a major sync either.
+fn apply_pcm_duplicate_selection(
+    timelines: &[crate::PlayItemAudioTimeline],
+    edges: &[Vec<TrueHdPcmFrameEdge>],
+    source_ranges: &[Vec<crate::audio_split::TrueHdRange>],
+    plan: &mut PlaylistFrameSelectionPlan,
+) -> Result<usize> {
+    ensure!(timelines.len() == plan.play_items.len(), "TrueHD timeline/plan counts differ");
+    ensure!(source_ranges.len() == timelines.len(), "TrueHD source-range/timeline counts differ");
+    let mut removed = 0usize;
+
+    for (selection, timeline) in plan.play_items.iter_mut().zip(timelines) {
+        selection.selected_frame_indices = (0..timeline.frames.len()).collect();
+        selection.dropped_frame_indices.clear();
+    }
+    for connection in &mut plan.connections {
+        connection.selection = None;
+        if connection.connection_condition != 5 { continue; }
+        let out_index = connection.outgoing_play_item.saturating_sub(1);
+        let in_index = connection.incoming_play_item.saturating_sub(1);
+        let Some(out_timeline) = timelines.get(out_index) else { continue };
+        let Some(in_timeline) = timelines.get(in_index) else { continue };
+        let Some(out_frame_index) = out_timeline.frames.len().checked_sub(1) else { continue };
+        if in_timeline.frames.is_empty() { continue; }
+        let out_frame = &out_timeline.frames[out_frame_index];
+        let in_frame = &in_timeline.frames[0];
+        let Some(out_edge) = pcm_edge_for_frame(timelines, edges, out_index, out_frame_index) else { continue };
+        let Some(in_edge) = pcm_edge_for_frame(timelines, edges, in_index, 0) else { continue };
+        if !pcm_duplicate_match(out_edge, in_edge) { continue; }
+
+        let out_major = source_ranges.get(out_index).and_then(|ranges|
+            ranges.iter().find(|range| range.offset as u64 == out_frame.source_offset))
+            .map(|range| range.major_sync);
+        let in_major = source_ranges.get(in_index).and_then(|ranges|
+            ranges.iter().find(|range| range.offset as u64 == in_frame.source_offset))
+            .map(|range| range.major_sync);
+        let drop_location = match (out_major, in_major) {
+            (Some(false), _) => Some((out_index, out_frame_index)),
+            (Some(true), Some(false)) => Some((in_index, 0)),
+            _ => None,
+        };
+        if let Some((item_index, frame_index)) = drop_location {
+            let selection = &mut plan.play_items[item_index];
+            selection.selected_frame_indices.retain(|index| *index != frame_index);
+            selection.dropped_frame_indices.push(frame_index);
+            removed += 1;
+        }
+    }
+    plan.total_excess_before_90khz_subticks = 0;
+    plan.total_excess_after_90khz_subticks = 0;
+    Ok(removed)
+}
+
 fn pcm_edge_frame_indices(frame_count: usize) -> Vec<usize> {
     let mut indices: Vec<usize> = (0..frame_count.min(2)).collect();
     for index in frame_count.saturating_sub(2)..frame_count {
@@ -936,7 +1034,10 @@ pub fn build_playlist_candidates(
         });
     }
 
-    let truehd_plan = plan_playlist_frames(&truehd_timelines, 0)?;
+    let mut truehd_plan = plan_playlist_frames(&truehd_timelines, 0)?;
+    let duplicate_truehd_aus_removed = apply_pcm_duplicate_selection(
+        &truehd_timelines, &truehd_pcm_edges, &truehd_internal_ranges, &mut truehd_plan,
+    )?;
     let ac3_plan = if ac3_presence.unwrap_or(false) {
         Some(plan_playlist_frames(&ac3_timelines, 0)?)
     } else {
