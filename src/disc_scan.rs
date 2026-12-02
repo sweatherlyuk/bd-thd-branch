@@ -4,7 +4,7 @@ use std::{collections::HashSet, fs, path::{Path, PathBuf}};
 
 use crate::clpi_cpi::{CpiInfo, EpMap};
 use crate::mpls_stn::PlaylistStream;
-use crate::{discover_truehd_pids, load_mpls, parse_clpi, truehd_pids, AccessPoint, ClpiAtcSequence, EpCoarseEntry, EpFineEntry};
+use crate::{discover_truehd_pids, load_mpls, parse_clpi, truehd_pids, AccessPoint, ClpiAtcSequence};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrueHdEpLookup {
