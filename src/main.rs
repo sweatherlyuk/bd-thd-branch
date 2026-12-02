@@ -562,6 +562,7 @@ fn run() -> Result<()> {
             println!("Video timing audit (JSON): {}", report.video_timing_json);
             println!("Video boundary audit (CSV): {}", report.video_timing_csv);
             println!("Video PES timing audit (CSV): {}", report.video_timing_pes_csv);
+            println!("Video access-unit audit (CSV): {}", report.video_timing_access_units_csv);
             for item in &report.play_items {
                 let video = &item.video;
                 println!("Video PI {:03} clip={} status={} selected_frames={:?} selected_packets={:?} whole_clip_packets={:?} decoded_frames={:?} rate={:?} first_pts_subticks={:?} last_pts_subticks={:?}",
