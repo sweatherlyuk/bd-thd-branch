@@ -28,8 +28,9 @@ pub struct MixedClipSplitReport {
 pub struct MixedClipSplit {
     pub truehd_bytes: Vec<u8>,
     pub ac3_bytes: Vec<u8>,
-    /// PCM retained only for the four AUs surrounding the PlayItem IN/OUT splice.
-    /// Aligned with report.truehd_access_units; all other entries are None.
+    /// PCM retained only for the four AUs surrounding a PlayItem IN/OUT splice.
+    /// In PlayItem-aware splits this is aligned with report.truehd_access_units;
+    /// generic per-clip splits leave the vector empty.
     pub truehd_pcm_samples: Vec<Option<Vec<[i32; 16]>>>,
     pub report: MixedClipSplitReport,
 }
@@ -594,7 +595,7 @@ fn split_mixed_clip_internal(
 
     let truehd_pcm_samples = pcm_capture
         .map(|capture| capture.finish(truehd_access_units.len()))
-        .unwrap_or_else(|| vec![None; truehd_access_units.len()]);
+        .unwrap_or_default();
     Ok(MixedClipSplit {
         truehd_bytes,
         ac3_bytes,
