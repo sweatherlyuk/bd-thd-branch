@@ -2,13 +2,25 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, fs, path::{Path, PathBuf}};
 
-use crate::{discover_truehd_pids, load_mpls, parse_clpi, truehd_pids, AccessPoint, ClpiAtcSequence};
+use crate::clpi_cpi::{CpiInfo, EpMap};
+use crate::mpls_stn::PlaylistStream;
+use crate::{discover_truehd_pids, load_mpls, parse_clpi, truehd_pids, AccessPoint, ClpiAtcSequence, EpCoarseEntry, EpFineEntry};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrueHdEpLookup {
     pub pid: u16,
+    pub ep_stream_type: u8,
     pub in_access_point: Option<AccessPoint>,
     pub out_access_point: Option<AccessPoint>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EpMapStreamReport {
+    pub pid: u16,
+    pub ep_stream_type: u8,
+    pub coarse_entry_count: usize,
+    pub fine_entry_count: usize,
+    pub map_start_offset: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,6 +48,7 @@ pub struct DiscPlayItemReport {
     pub stc_end_spn: Option<u32>,
     pub stc_presentation_range_45khz: Option<(u32, u32)>,
     pub ep_map_pids: Vec<u16>,
+    pub ep_map_streams: Vec<EpMapStreamReport>,
     pub truehd_ep_lookups: Vec<TrueHdEpLookup>,
     pub ep_map_error: Option<String>,
     pub clpi_error: Option<String>,
@@ -130,6 +143,91 @@ fn select_stc_sequence(
     Ok(selected)
 }
 
+/// Blu-ray EP_stream_type values for the two audio STN categories.
+fn expected_ep_stream_type(streams: &[PlaylistStream], pid: u16) -> Result<u8> {
+    let mut candidates = streams
+        .iter()
+        .filter(|stream| {
+            stream.pid == Some(pid)
+                && stream.coding_type == Some(0x83)
+                && matches!(stream.category.as_str(), "primary_audio" | "secondary_audio")
+        })
+        .map(|stream| stream.category.as_str());
+
+    let category = candidates
+        .next()
+        .with_context(|| format!("TrueHD PID 0x{pid:04x} is not present in the selected PlayItem audio STN"))?;
+    ensure!(
+        candidates.next().is_none(),
+        "TrueHD PID 0x{pid:04x} appears in multiple audio STN entries; refusing to guess"
+    );
+
+    match category {
+        "primary_audio" => Ok(3),
+        "secondary_audio" => Ok(4),
+        _ => bail!("unsupported TrueHD audio STN category {category}"),
+    }
+}
+
+/// Select exactly one CPI map for the PID and the STN-derived audio class.
+fn select_ep_map<'a>(cpi: &'a CpiInfo, pid: u16, expected_type: u8) -> Result<&'a EpMap> {
+    let mut matches = cpi.streams.iter().filter(|map| map.pid == pid);
+    let map = matches
+        .next()
+        .with_context(|| format!("TrueHD PID 0x{pid:04x} has no CPI EP_map"))?;
+    ensure!(
+        matches.next().is_none(),
+        "TrueHD PID 0x{pid:04x} has multiple CPI EP_map entries; refusing to guess"
+    );
+    ensure!(
+        map.ep_stream_type == expected_type,
+        "TrueHD PID 0x{pid:04x} CPI EP_stream_type {} does not match STN audio class {}",
+        map.ep_stream_type,
+        expected_type
+    );
+    Ok(map)
+}
+
+/// Keep only access points that belong to the selected STC's packet and time
+/// interval. The caller supplies one already-resolved ATC/STC sequence.
+fn access_points_in_stc(map: &EpMap, selected_stc: SelectedStc) -> Result<Vec<AccessPoint>> {
+    let eligible: Vec<_> = map
+        .access_points()?
+        .into_iter()
+        .filter(|point| {
+            point.spn >= selected_stc.stc_start_spn
+                && selected_stc
+                    .stc_end_spn
+                    .map(|end| point.spn < end)
+                    .unwrap_or(true)
+                && point.pts_45khz >= selected_stc.presentation_start_time as u64
+                && point.pts_45khz <= selected_stc.presentation_end_time as u64
+        })
+        .collect();
+
+    ensure!(
+        !eligible.is_empty(),
+        "TrueHD PID 0x{:04x} has no indexed access points inside the selected STC SPN/time range",
+        map.pid
+    );
+    ensure!(
+        eligible
+            .windows(2)
+            .all(|pair| pair[0].pts_45khz <= pair[1].pts_45khz),
+        "TrueHD PID 0x{:04x} has non-monotonic EP_map PTS values inside the selected STC sequence",
+        map.pid
+    );
+    Ok(eligible)
+}
+
+fn lookup_before(points: &[AccessPoint], time: u64) -> Option<AccessPoint> {
+    points
+        .iter()
+        .filter(|point| point.pts_45khz <= time)
+        .max_by_key(|point| (point.pts_45khz, point.spn))
+        .cloned()
+}
+
 fn resolve_playlist(root: &Path, bdmv: &Path, supplied: &Path) -> Result<PathBuf> {
     if supplied.is_absolute() && supplied.is_file() {
         return Ok(supplied.to_path_buf());
@@ -190,7 +288,7 @@ pub fn scan_disc_folder(disc_root: &Path, supplied_playlist: &Path) -> Result<Di
             .filter_map(|s| s.pid).collect();
         let (clpi_program_count, clpi_truehd_pids, matched_truehd_pids,
             atc_start_spn, stc_start_spn, stc_end_spn, stc_presentation_range_45khz,
-            ep_map_pids, truehd_ep_lookups, ep_map_error, clpi_error) =
+            ep_map_pids, ep_map_streams, truehd_ep_lookups, ep_map_error, clpi_error) =
             if clpi_meta.is_some() {
                 match fs::read(&clpi).with_context(|| format!("reading {}", clpi.display()))
                     .and_then(|bytes| parse_clpi(&bytes)) {
@@ -198,8 +296,18 @@ pub fn scan_disc_folder(disc_root: &Path, supplied_playlist: &Path) -> Result<Di
                         let mut pids: Vec<u16> = truehd_pids(&info).into_iter().map(|s| s.pid).collect();
                         pids.sort_unstable(); pids.dedup();
                         let matched = discover_truehd_pids(&item.streams, &info);
-                        let mut map_pids: Vec<u16> = info.cpi.as_ref().map(|c| c.streams.iter().map(|m| m.pid).collect()).unwrap_or_default();
-                        map_pids.sort_unstable(); map_pids.dedup();
+                        let ep_map_streams: Vec<EpMapStreamReport> = info.cpi.as_ref().map(|c| {
+                            c.streams.iter().map(|map| EpMapStreamReport {
+                                pid: map.pid,
+                                ep_stream_type: map.ep_stream_type,
+                                coarse_entry_count: map.coarse.len(),
+                                fine_entry_count: map.fine.len(),
+                                map_start_offset: map.map_start_offset,
+                            }).collect()
+                        }).unwrap_or_default();
+                        let mut map_pids: Vec<u16> = ep_map_streams.iter().map(|map| map.pid).collect();
+                        map_pids.sort_unstable();
+                        map_pids.dedup();
                         let mut lookups = Vec::new();
                         let mut ep_error = None;
                         let selected_stc = match select_stc_sequence(&info.atc_sequences, item.stc_id) {
@@ -249,67 +357,40 @@ pub fn scan_disc_folder(disc_root: &Path, supplied_playlist: &Path) -> Result<Di
                             (&info.cpi, selected_stc.filter(|_| stc_time_valid))
                         {
                             for pid in &matched {
-                                let maps: Vec<_> = cpi.streams.iter().filter(|map| map.pid == *pid).collect();
-                                if maps.len() != 1 {
-                                    ep_error = Some(format!(
-                                        "TrueHD PID 0x{pid:04x} has {} CPI EP_map entries; refusing to guess",
-                                        maps.len()
-                                    ));
-                                    continue;
-                                }
-                                match maps[0].access_points() {
-                                    Ok(points) => {
-                                        let eligible: Vec<_> = points
-                                            .into_iter()
-                                            .filter(|point| {
-                                                point.spn >= selected_stc.stc_start_spn
-                                                    && selected_stc.stc_end_spn
-                                                        .map(|end| point.spn < end)
-                                                        .unwrap_or(true)
-                                                    && point.pts_45khz >= selected_stc.presentation_start_time as u64
-                                                    && point.pts_45khz <= selected_stc.presentation_end_time as u64
-                                            })
-                                            .collect();
-
-                                        if eligible.is_empty() {
-                                            ep_error = Some(format!(
-                                                "TrueHD PID 0x{pid:04x} has no indexed access points inside the selected STC SPN/time range"
-                                            ));
-                                            continue;
-                                        }
-                                        if eligible.windows(2).any(|pair| {
-                                            pair[0].pts_45khz > pair[1].pts_45khz
-                                        }) {
-                                            ep_error = Some(format!(
-                                                "TrueHD PID 0x{pid:04x} has non-monotonic EP_map PTS values inside the selected STC sequence"
-                                            ));
-                                            continue;
-                                        }
-
-                                        let before = |time: u64| {
-                                            eligible
-                                                .iter()
-                                                .filter(|point| point.pts_45khz <= time)
-                                                .max_by_key(|point| (point.pts_45khz, point.spn))
-                                                .cloned()
-                                        };
+                                let expected_type = match expected_ep_stream_type(&item.streams, *pid) {
+                                    Ok(value) => value,
+                                    Err(error) => {
+                                        ep_error = Some(format!("{error:#}"));
+                                        continue;
+                                    }
+                                };
+                                let map = match select_ep_map(cpi, *pid, expected_type) {
+                                    Ok(value) => value,
+                                    Err(error) => {
+                                        ep_error = Some(format!("{error:#}"));
+                                        continue;
+                                    }
+                                };
+                                match access_points_in_stc(map, selected_stc) {
+                                    Ok(eligible) => {
                                         lookups.push(TrueHdEpLookup {
                                             pid: *pid,
-                                            in_access_point: before(item.in_time_45khz),
-                                            out_access_point: before(item.out_time_45khz),
+                                            ep_stream_type: map.ep_stream_type,
+                                            in_access_point: lookup_before(&eligible, item.in_time_45khz),
+                                            out_access_point: lookup_before(&eligible, item.out_time_45khz),
                                         });
                                     }
                                     Err(error) => {
-                                        ep_error = Some(format!("CPI PID 0x{pid:04x}: {error:#}"));
+                                        ep_error = Some(format!("{error:#}"));
                                     }
                                 }
                             }
                         }
-                        (Some(info.programs.len()), pids, matched, atc_start, stc_start, stc_end, stc_range, map_pids, lookups, ep_error, info.cpi_error.clone())
+                        (Some(info.programs.len()), pids, matched, atc_start, stc_start, stc_end, stc_range, map_pids, ep_map_streams, lookups, ep_error, info.cpi_error.clone())
                     }
-                    Err(error) => (None, Vec::new(), Vec::new(), None, None, None, None, Vec::new(), Vec::new(), None, Some(format!("{error:#}"))),
+                    Err(error) => (None, Vec::new(), Vec::new(), None, None, None, None, Vec::new(), Vec::new(), Vec::new(), None, Some(format!("{error:#}"))),
                 }
-            } else { (None, Vec::new(), Vec::new(), None, None, None, None, Vec::new(), Vec::new(), None, None) };
+            } else { (None, Vec::new(), Vec::new(), None, None, None, None, Vec::new(), Vec::new(), Vec::new(), None, None) };
         items.push(DiscPlayItemReport {
             index: item.index,
             clip_id: item.clip_id.clone(),
@@ -337,6 +418,7 @@ pub fn scan_disc_folder(disc_root: &Path, supplied_playlist: &Path) -> Result<Di
             stc_end_spn,
             stc_presentation_range_45khz,
             ep_map_pids,
+            ep_map_streams,
             truehd_ep_lookups,
             ep_map_error,
             clpi_error,
@@ -369,6 +451,85 @@ mod tests {
             presentation_start_time: start,
             presentation_end_time: end,
         }
+    }
+
+    fn truehd_stream(category: &str, pid: u16) -> PlaylistStream {
+        PlaylistStream {
+            category: category.to_string(),
+            index: 0,
+            stream_type: 1,
+            pid: Some(pid),
+            subpath_id: None,
+            subclip_id: None,
+            coding_type: Some(0x83),
+            language: None,
+        }
+    }
+
+    fn test_ep_map(pid: u16, ep_stream_type: u8) -> EpMap {
+        EpMap {
+            pid,
+            ep_stream_type,
+            map_start_offset: 0,
+            coarse: vec![EpCoarseEntry {
+                ref_ep_fine_id: 0,
+                pts_ep: 0,
+                spn_ep: 100,
+            }],
+            fine: [3u16, 4, 5, 6]
+                .into_iter()
+                .enumerate()
+                .map(|(index, pts_ep)| EpFineEntry {
+                    angle_change_point: false,
+                    i_end_position_offset: 0,
+                    pts_ep,
+                    spn_ep: (index as u32) * 10,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn associates_primary_and_secondary_audio_maps_by_pid_and_stream_type() {
+        let streams = vec![
+            truehd_stream("primary_audio", 0x1100),
+            truehd_stream("secondary_audio", 0x1a00),
+        ];
+        let cpi = CpiInfo {
+            cpi_type: 1,
+            streams: vec![test_ep_map(0x1100, 3), test_ep_map(0x1a00, 4)],
+        };
+
+        assert_eq!(expected_ep_stream_type(&streams, 0x1100).unwrap(), 3);
+        assert_eq!(expected_ep_stream_type(&streams, 0x1a00).unwrap(), 4);
+        assert_eq!(select_ep_map(&cpi, 0x1100, 3).unwrap().pid, 0x1100);
+        assert_eq!(select_ep_map(&cpi, 0x1a00, 4).unwrap().pid, 0x1a00);
+        assert!(select_ep_map(&cpi, 0x1100, 4).is_err());
+        assert!(expected_ep_stream_type(
+            &[truehd_stream("primary_audio", 0x1100), truehd_stream("secondary_audio", 0x1100)],
+            0x1100
+        ).is_err());
+    }
+
+    #[test]
+    fn resolves_seek_points_only_inside_selected_stc_and_playitem_range() {
+        let map = test_ep_map(0x1100, 3);
+        let selected = SelectedStc {
+            atc_start_spn: 90,
+            stc_start_spn: 100,
+            stc_end_spn: Some(130),
+            presentation_start_time: 1_000,
+            presentation_end_time: 1_400,
+        };
+        let eligible = access_points_in_stc(&map, selected).unwrap();
+
+        assert_eq!(
+            eligible.iter().map(|point| (point.pts_45khz, point.spn)).collect::<Vec<_>>(),
+            vec![(1_024, 110), (1_280, 120)]
+        );
+        assert_eq!(lookup_before(&eligible, 1_100).unwrap().spn, 110);
+        assert_eq!(lookup_before(&eligible, 1_300).unwrap().spn, 120);
+        assert!(lookup_before(&eligible, 1_000).is_none());
     }
 
     #[test]

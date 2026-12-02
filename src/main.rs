@@ -195,11 +195,11 @@ fn run() -> Result<()> {
                     item.in_time_45khz, item.out_time_45khz, item.connection_condition);
                 println!("    playlist TrueHD PIDs: {:?}; CLPI TrueHD PIDs: {:?}; matched: {:?}",
                     item.playlist_truehd_pids, item.clpi_truehd_pids, item.matched_truehd_pids);
-                println!("    ATC start SPN: {:?}; STC SPN range: {:?}..{:?}; STC time range: {:?}; CPI EP_map PIDs: {:?}",
-                    item.atc_start_spn, item.stc_start_spn, item.stc_end_spn, item.stc_presentation_range_45khz, item.ep_map_pids);
+                println!("    ATC start SPN: {:?}; STC SPN range: {:?}..{:?}; STC time range: {:?}; CPI EP_map streams (PID/type/coarse/fine): {:?}",
+                    item.atc_start_spn, item.stc_start_spn, item.stc_end_spn, item.stc_presentation_range_45khz, item.ep_map_streams);
                 for lookup in &item.truehd_ep_lookups {
-                    println!("    PID 0x{:04x} EP_map seek points at/before IN/OUT: in={:?} out={:?}",
-                        lookup.pid, lookup.in_access_point, lookup.out_access_point);
+                    println!("    PID 0x{:04x} EP_map type={} seek points at/before IN/OUT: in={:?} out={:?}",
+                        lookup.pid, lookup.ep_stream_type, lookup.in_access_point, lookup.out_access_point);
                 }
                 if let Some(error) = &item.ep_map_error {
                     println!("    EP_map resolution warning: {error}");

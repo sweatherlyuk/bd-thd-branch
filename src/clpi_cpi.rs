@@ -1,6 +1,5 @@
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
 
 fn u16be(data: &[u8], p: usize) -> Result<u16> {
     let end = p.checked_add(2).context("CPI offset overflow")?;
@@ -395,7 +394,7 @@ mod tests {
         let directory_start = cpi.len();
         for index in 0..stream_count {
             cpi.extend_from_slice(&(0x1100u16 + index as u16).to_be_bytes());
-            cpi.extend_from_slice(&[0, 1]); // reserved bits + EP_stream_type
+            cpi.extend_from_slice(&[0, if index == 0 { 3 } else { 4 }]); // primary/secondary audio
             cpi.extend_from_slice(&2u16.to_be_bytes()); // two coarse entries
             cpi.extend_from_slice(&[0, 0, 4]); // 18-bit fine-entry count: four
             cpi.extend_from_slice(&0u32.to_be_bytes()); // patched below
@@ -425,6 +424,8 @@ mod tests {
         assert_eq!(cpi.streams.len(), 2);
         assert_eq!(cpi.streams[0].pid, 0x1100);
         assert_eq!(cpi.streams[1].pid, 0x1101);
+        assert_eq!(cpi.streams[0].ep_stream_type, 3);
+        assert_eq!(cpi.streams[1].ep_stream_type, 4);
 
         let points = cpi.streams[0].access_points().unwrap();
         assert_eq!(points.len(), 4);
