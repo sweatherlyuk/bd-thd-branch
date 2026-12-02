@@ -16,6 +16,8 @@ struct TimedVideoUnit { pts_subticks: i64, duration_subticks: i64, pts_provenanc
 #[derive(Debug, Clone)]
 struct ClipVideoProbe {
     codec_name: Option<String>,
+    picture_timing_complete: bool,
+    timestamped_picture_count: usize,
     pes_timestamps: Vec<VideoPesTimestamp>,
     access_units: Vec<VideoAccessUnitDiagnostic>,
     frame_rate: Option<String>,
@@ -66,6 +68,9 @@ pub struct VideoPlayItemDiagnostic {
     pub whole_clip_video_pes_count: Option<u64>,
     /// Number of coded-picture access units found by the native codec scanner.
     pub whole_clip_video_access_unit_count: Option<u64>,
+    pub whole_clip_timestamped_picture_count: Option<u64>,
+    pub picture_timing_complete: bool,
+    pub picture_timing_status: String,
     /// Legacy decoded-frame field; None because this tool does not decode video.
     pub whole_clip_decoded_frame_count: Option<u64>,
     #[serde(skip_serializing)]
@@ -76,6 +81,7 @@ pub struct VideoPlayItemDiagnostic {
     pub selected_video_pes_count: Option<usize>,
     /// Number of coded pictures whose containing PES carries a timestamp anchor in [IN, OUT).
     pub selected_timestamp_anchored_access_unit_count: Option<usize>,
+    pub selected_picture_count: Option<usize>,
     /// Exact per-picture PTS count; None until codec picture-timing syntax is parsed.
     pub selected_decoded_frame_count: Option<usize>,
     /// Clip-local PTS values in 1/1568 of a 90 kHz tick.
@@ -149,26 +155,35 @@ fn probe_clip(path: &Path, pid: u16, coding_type: u8) -> Result<ClipVideoProbe> 
     let (es, demux) = crate::demux_pid(&bytes, pid, 0)
         .with_context(|| format!("native TS/PES demux of video PID 0x{pid:04x}"))?;
     let ranges = access_units(&es, codec);
+    let timing = crate::native_video::codec_timing(&es, codec);
     let packets = demux.pes_segments.iter().filter_map(|segment| {
         let pts = i64::try_from(i128::from(segment.unwrapped_pts_90khz?) * 1_568).ok()?;
         Some(TimedVideoUnit { pts_subticks: pts, duration_subticks: 0, pts_provenance: "PES_PTS".to_owned() })
     }).collect::<Vec<_>>();
-    // PES PTS anchors only the first AU beginning in that PES.
+    // A PES PTS belongs to the first AU beginning in that PES. If a PES contains
+    // multiple picture starts, later pictures are deliberately left untimestamped:
+    // no equal-spacing interpolation is attempted without picture-order syntax.
     let mut frames = Vec::new();
     for segment in &demux.pes_segments {
-        let Some(raw_pts) = segment.unwrapped_pts_90khz else { continue; };
-        if ranges.iter().any(|unit| unit.start as u64 >= segment.elementary_start
-            && (unit.start as u64) < segment.elementary_end) {
+        let starts = ranges.iter().enumerate().filter(|(_, unit)|
+            unit.start as u64 >= segment.elementary_start && (unit.start as u64) < segment.elementary_end)
+            .map(|(index, _)| index).collect::<Vec<_>>();
+        if let (Some(_first_au), Some(raw_pts)) = (starts.first(), segment.unwrapped_pts_90khz) {
             if let Ok(pts_subticks) = i64::try_from(i128::from(raw_pts) * 1_568) {
-                frames.push(TimedVideoUnit { pts_subticks, duration_subticks: 0,
-                    pts_provenance: "PES_PTS_anchor_for_first_AU_in_PES".to_owned() });
+                frames.push(TimedVideoUnit { pts_subticks,
+                    duration_subticks: timing.frame_duration_90khz_subticks.unwrap_or(0),
+                    pts_provenance: "PES_PTS_for_first_AU_in_PES".to_owned() });
             }
         }
     }
     frames.sort_by_key(|unit| unit.pts_subticks);
+    let picture_timing_complete = !ranges.is_empty()
+        && frames.len() == ranges.len()
+        && timing.frame_duration_90khz_subticks.is_some();
     Ok(ClipVideoProbe {
         codec_name: Some(match codec { VideoCodec::Avc => "h264", VideoCodec::Hevc => "hevc", VideoCodec::Mpeg2 => "mpeg2video" }.to_owned()),
-        frame_rate: None, frame_duration_subticks: None,
+        picture_timing_complete, timestamped_picture_count: frames.len(),
+        frame_rate: timing.frame_rate.clone(), frame_duration_subticks: timing.frame_duration_90khz_subticks,
         whole_clip_packet_count: None,
         whole_clip_frame_count: Some(ranges.len() as u64),
         ts_packet_count: Some((bytes.len() / demux.packet_size) as u64),
@@ -209,11 +224,13 @@ fn empty_item(item: &crate::DiscPlayItemReport, pid: Option<u16>, status: &str,
         status: status.to_owned(), detail, codec_name: None, frame_rate: None,
         frame_duration_90khz_subticks: None, whole_clip_video_packet_count: None,
         whole_clip_ts_packet_count: None, whole_clip_video_pes_count: None,
-        whole_clip_video_access_unit_count: None, whole_clip_decoded_frame_count: None,
+        whole_clip_video_access_unit_count: None, whole_clip_timestamped_picture_count: None,
+        picture_timing_complete: false, picture_timing_status: "unavailable".to_owned(),
+        whole_clip_decoded_frame_count: None,
         video_pes_timestamps: Vec::new(),
         video_access_units: Vec::new(),
         selected_video_packet_count: None, selected_video_pes_count: None,
-        selected_timestamp_anchored_access_unit_count: None,
+        selected_timestamp_anchored_access_unit_count: None, selected_picture_count: None,
         selected_decoded_frame_count: None, first_frame_pts_90khz_subticks: None,
         last_frame_pts_90khz_subticks: None, first_frame_pts_provenance: None,
         last_frame_pts_provenance: None, last_frame_duration_90khz_subticks: None,
@@ -248,19 +265,27 @@ fn diagnostic_for_item(item: &crate::DiscPlayItemReport, pid: u16, probe: &ClipV
     VideoPlayItemDiagnostic {
         play_item_index: item.index, clip_id: item.clip_id.clone(), video_pid: Some(pid),
         mpls_in_time_45khz: item.in_time_45khz, mpls_out_time_45khz: item.out_time_45khz,
-        status: if frames.is_empty() { "no_pes_timestamp_anchors_in_playitem_range" } else { "pes_timestamp_anchors_only" }.to_owned(),
+        status: if probe.picture_timing_complete { "picture_pts_and_fixed_duration_available" }
+            else if frames.is_empty() { "no_pes_timestamp_anchors_in_playitem_range" }
+            else { "partial_picture_timing_not_sufficient_for_boundary_verdict" }.to_owned(),
         detail: None, codec_name: probe.codec_name.clone(), frame_rate: probe.frame_rate.clone(),
         frame_duration_90khz_subticks: probe.frame_duration_subticks,
         whole_clip_video_packet_count: probe.whole_clip_packet_count,
         whole_clip_ts_packet_count: probe.ts_packet_count,
         whole_clip_video_pes_count: probe.pes_count,
         whole_clip_video_access_unit_count: probe.whole_clip_frame_count,
+        whole_clip_timestamped_picture_count: Some(probe.timestamped_picture_count as u64),
+        picture_timing_complete: probe.picture_timing_complete,
+        picture_timing_status: if probe.picture_timing_complete { "complete_pes_pts_per_picture_with_fixed_codec_cadence".to_owned() }
+            else if probe.frame_duration_subticks.is_none() { "incomplete_codec_cadence_unavailable".to_owned() }
+            else { "partial_pes_pts_anchors_multiple_pictures_per_pes_or_missing_pts".to_owned() },
         whole_clip_decoded_frame_count: None,
         video_pes_timestamps: probe.pes_timestamps.clone(),
         video_access_units: probe.access_units.clone(),
         selected_video_packet_count: None,
         selected_video_pes_count: Some(packets.len()),
         selected_timestamp_anchored_access_unit_count: Some(frames.len()),
+        selected_picture_count: if probe.picture_timing_complete { Some(frames.len()) } else { None },
         selected_decoded_frame_count: None,
         first_frame_pts_90khz_subticks: first.map(|f| f.pts_subticks),
         last_frame_pts_90khz_subticks: last.map(|f| f.pts_subticks),
@@ -270,8 +295,8 @@ fn diagnostic_for_item(item: &crate::DiscPlayItemReport, pid: u16, probe: &ClipV
         segment_start_playlist_90khz_subticks: start,
         mlp_segment_duration_90khz_subticks: None, mlp_segment_start_playlist_90khz_subticks: None,
         mlp_segment_end_playlist_90khz_subticks: None, mlp_start_minus_mpls_start_90khz_subticks: None,
-        first_frame_playlist_90khz_subticks: first_playlist,
-        last_frame_end_playlist_90khz_subticks: last_end_playlist,
+        first_frame_playlist_90khz_subticks: if probe.picture_timing_complete { first_playlist } else { None },
+        last_frame_end_playlist_90khz_subticks: if probe.picture_timing_complete { last_end_playlist } else { None },
     }
 }
 fn nearest_grid_error(offset: i64, duration: i64) -> Option<(i64, i64)> {
@@ -376,8 +401,8 @@ pub fn collect(items: &[crate::DiscPlayItemReport]) -> VideoTimingReport {
     }
     let boundaries = build_boundaries(&diagnostics);
     VideoTimingReport {
-        note: "Native Rust TS/PES demux and codec access-unit boundary scan. whole_clip_ts_packet_count is the total M2TS transport-packet count; whole_clip_video_pes_count is the PES count for the selected PID; whole_clip_video_access_unit_count is the number of coded-picture access units found by the native scanner. The legacy whole_clip_video_packet_count and whole_clip_decoded_frame_count fields are null rather than conflating these distinct quantities. Detailed per-PES and per-access-unit byte ranges are exported to CSV only with --debug. A PES PTS anchors only the first AU beginning in that PES and is not an independently parsed picture timestamp; selected_timestamp_anchored_access_unit_count therefore counts PES-anchored pictures, while selected_decoded_frame_count remains unknown. Frame rate, picture duration, and frame-grid alignment remain unknown until codec picture-timing syntax is parsed. MPLS IN/OUT values are clip-local 45 kHz ticks; PTS values are in 1/1568 of a 90 kHz tick. Diagnostic only; audio selection is unchanged.".to_owned(),
-        probe: "native Rust TS/PES demux + AVC/HEVC/MPEG-2 access-unit scanner".to_owned(),
+        note: "Native Rust TS/PES demux, codec access-unit scan and sequence-level timing parsing. MPEG-2 sequence headers and AVC/HEVC SPS VUI timing are used only when they establish a fixed picture cadence. Absolute picture PTS is taken from the PES timestamp for the first AU beginning in that PES. A PlayItem receives a boundary verdict only when every coded picture in the clip has its own PES PTS anchor and a fixed codec picture duration is available; multiple pictures in one PES or missing timestamps leave the boundary indeterminate. No PTS values are interpolated across unanchored pictures. Detailed PES/AU byte ranges are exported only with --debug. PTS values are in 1/1568 of a 90 kHz tick; MPLS IN/OUT values are in 45 kHz ticks. Diagnostic only; remux and audio selection are unchanged.".to_owned(),
+        probe: "native Rust TS/PES demux + AVC/HEVC/MPEG-2 access-unit and sequence-timing parser".to_owned(),
         play_items: diagnostics, boundaries,
     }
 }
