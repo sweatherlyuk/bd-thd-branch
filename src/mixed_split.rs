@@ -406,6 +406,9 @@ fn split_mixed_clip_internal(
         let mut input_timing_16 = frame.data.get(2..4)
             .map(|bytes| u16::from_be_bytes([bytes[0], bytes[1]]));
         let mut restart_output_timings = Vec::new();
+        let mut parser_branch_advance_samples = None;
+        let mut parser_branch_valid = None;
+        let mut parser_branch_failed_conditions = Vec::new();
         let mut decoded_samples = None;
         let mut sample_rate_hz = None;
         let mut presentation_sample_start = None;
@@ -422,6 +425,12 @@ fn split_mixed_clip_internal(
         match parser.parse_recovering(&frame) {
             Some(au) => {
                 input_timing_16 = Some(au.input_timing);
+                if let Some(branch) = parser.branches().iter().find(|branch| branch.au_index as u64 == frame.index) {
+                    parser_branch_advance_samples = Some(branch.advance);
+                    parser_branch_valid = Some(branch.conditions.is_valid());
+                    parser_branch_failed_conditions = branch.conditions.failed()
+                        .into_iter().map(str::to_owned).collect();
+                }
                 for (presentation_index, segment) in au.substream_segment.iter().enumerate() {
                     for (block_index, block) in segment.block.iter().enumerate() {
                         if let Some(header) = &block.restart_header {
@@ -519,6 +528,9 @@ fn split_mixed_clip_internal(
             major_sync: frame.is_major_sync(),
             input_timing_16,
             restart_output_timings,
+            parser_branch_advance_samples,
+            parser_branch_valid,
+            parser_branch_failed_conditions,
             containing_pes_pts_90khz: pts,
             containing_pes_unwrapped_pts_90khz: unwrapped_pts,
             decoded_samples,
