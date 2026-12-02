@@ -59,6 +59,7 @@ fn run()->Result<()> {
             println!("PlayItems: {}",report.disc_scan.play_item_count);
             println!("Audio layout: {}",report.audio_layout);
             println!("Removed {} PCM-matching duplicate TrueHD AUs.",report.duplicate_truehd_aus_removed);
+            println!("Removed {} PCM-matching duplicate AC-3 frames.",report.duplicate_ac3_frames_removed);
             if let Some(path)=&report.truehd_output {println!("TrueHD output: {path}");}
             if let Some(path)=&report.ac3_output {println!("AC-3 output: {path}");}
             if let Some(path)=&report.interleaved_output {println!("Interleaved output: {path}");}
@@ -94,6 +95,7 @@ fn run()->Result<()> {
             println!("TrueHD access units: {}",report.truehd_access_unit_count);
             println!("AC-3 frames: {}",report.ac3_frame_count);
             println!("PCM-matching duplicate TrueHD AUs selected for removal: {}",report.duplicate_truehd_aus_removed);
+            println!("PCM-matching duplicate AC-3 frames selected for removal: {}",report.duplicate_ac3_frames_removed);
             println!("TrueHD extractor/parse/decode errors: {}/{}/{}",
                 report.truehd_extractor_errors,report.truehd_parse_errors,report.truehd_decode_errors);
             let prefix_bytes: usize = report.pusi_prefix_play_items.iter()
@@ -115,6 +117,7 @@ fn run()->Result<()> {
             println!("TrueHD branch: {}, {}",report.truehd_branch_timing_json,report.truehd_branch_timing_csv);
             println!("TrueHD internal clocks: {}, {}, {}",report.truehd_internal_timing_json,report.truehd_internal_timing_csv,report.truehd_internal_boundaries_csv);
             println!("TrueHD PCM boundaries: {}",report.truehd_pcm_boundary_json);
+            if !report.ac3_pcm_boundary_json.is_empty() { println!("AC-3 PCM boundaries: {}",report.ac3_pcm_boundary_json); }
             println!("A/V boundaries: {}",report.av_boundaries_json);
         }
     }
