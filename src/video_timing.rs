@@ -64,7 +64,7 @@ pub struct VideoPlayItemDiagnostic {
     pub frame_rate: Option<String>,
     pub frame_duration_90khz_subticks: Option<i64>,
     pub frame_timing_provenance: Option<String>,
-    /// Legacy field name: native diagnostics currently store video PES count here; not TS packets or AUs.
+    /// Legacy ambiguous field; None so TS, PES and picture-AU counts are never conflated.
     pub whole_clip_video_packet_count: Option<u64>,
     pub whole_clip_ts_packet_count: Option<u64>,
     pub whole_clip_video_pes_count: Option<u64>,
@@ -88,7 +88,7 @@ pub struct VideoPlayItemDiagnostic {
     pub last_picture_pts_clip_90khz_subticks: Option<i64>,
     pub first_picture_start_playlist_90khz_subticks: Option<i64>,
     pub last_picture_end_playlist_90khz_subticks: Option<i64>,
-    /// Exact per-picture PTS count; None until codec picture-timing syntax is parsed.
+    /// Decoded display-frame count; None because this diagnostic does not decode video.
     pub selected_decoded_frame_count: Option<usize>,
     /// Clip-local PTS values in 1/1568 of a 90 kHz tick.
     #[serde(rename = "first_pes_pts_anchor_clip_90khz_subticks")]
