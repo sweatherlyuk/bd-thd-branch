@@ -28,7 +28,7 @@ pub mod av_timing;
 pub mod native_video;
 pub mod truehd_repair;
 pub mod truehd_internal_timing;
-pub use playlist_build::{build_playlist_candidates, BuiltPlayItemReport, PlaylistBuildReport};
+pub use playlist_build::{build_playlist_candidates, build_playlist_timing_diagnostics, BuiltPlayItemReport, PlaylistBuildReport, PlaylistTimingReport};
 pub use assemble::{
     assemble_interleaved_track, assemble_interleaved_track_to_writer, assemble_selected_track, assemble_selected_track_to_writer, AssembledInterleavedTrack,
     AssembledTrack, AssembledTrackReport, InterleavedTrackReport,
