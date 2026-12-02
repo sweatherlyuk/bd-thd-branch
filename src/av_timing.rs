@@ -1,8 +1,7 @@
 //! Compact per-PlayItem audio summaries and AV seam diagnostics.
 //!
 //! Audio times are mapped from clip-local PTS onto the cumulative MPLS playlist
-//! timeline. Video picture timing is included only when each coded picture has a
-//! direct PES PTS anchor and the codec supplies a fixed picture cadence.
+//! timeline. Video picture timing uses direct per-picture PES PTS anchors and adjacent-picture PTS deltas; field-picture structures remain unsupported.
 
 use serde::{Deserialize, Serialize};
 
@@ -170,8 +169,8 @@ pub fn build(video: &VideoTimingReport, items: &[BuiltPlayItemReport],
         let ac3_track = ac3.zip(ac3_plan).map(|(t,p)| boundary_track(t,p,i,i+1,
             out.segment_start_playlist_90khz_subticks, inc.segment_start_playlist_90khz_subticks));
         let video_measurable = out.picture_timing_complete && inc.picture_timing_complete
-            && out.last_frame_end_playlist_90khz_subticks.is_some()
-            && inc.first_frame_playlist_90khz_subticks.is_some();
+            && out.last_picture_end_playlist_90khz_subticks.is_some()
+            && inc.first_picture_start_playlist_90khz_subticks.is_some();
         let truehd_av_edges_available = thd.outgoing_last_au_end_playlist_90khz_subticks.is_some()
             && thd.incoming_first_au_start_playlist_90khz_subticks.is_some();
         let ac3_av_edges_available = ac3_track.as_ref().map(|track|
@@ -181,28 +180,28 @@ pub fn build(video: &VideoTimingReport, items: &[BuiltPlayItemReport],
             else if truehd_av_edges_available && ac3_av_edges_available { "measured_offsets" }
             else { "partial_audio_edge_data" };
         let video_value = serde_json::json!({
-            "status": if video_measurable { "measurable" } else { "indeterminate_picture_pts_or_fixed_cadence_incomplete" },
+            "status": if video_measurable { "measurable" } else { "indeterminate_picture_pts_or_picture_structure_incomplete" },
             "continuity": if video_measurable {
                 out.last_frame_end_playlist_90khz_subticks.zip(inc.first_frame_playlist_90khz_subticks)
                     .map(|(end,start)| if start == end { "continuous" } else if start > end { "gap" } else { "overlap" })
             } else { None },
             "outgoing_last_picture_pts_clip_90khz_subticks": out.last_picture_pts_clip_90khz_subticks,
             "incoming_first_picture_pts_clip_90khz_subticks": inc.first_picture_pts_clip_90khz_subticks,
-            "outgoing_last_pes_pts_anchor_clip_90khz_subticks": out.last_frame_pts_90khz_subticks,
-            "incoming_first_pes_pts_anchor_clip_90khz_subticks": inc.first_frame_pts_90khz_subticks,
+            "outgoing_last_pes_pts_anchor_clip_90khz_subticks": out.last_picture_pts_clip_90khz_subticks,
+            "incoming_first_pes_pts_anchor_clip_90khz_subticks": inc.first_picture_pts_clip_90khz_subticks,
             "outgoing_picture_timing_complete": out.picture_timing_complete,
             "incoming_picture_timing_complete": inc.picture_timing_complete,
             "outgoing_picture_timing_status": out.picture_timing_status,
             "incoming_picture_timing_status": inc.picture_timing_status,
             "outgoing_frame_rate": out.frame_rate,
             "incoming_frame_rate": inc.frame_rate,
-            "outgoing_frame_duration_90khz_subticks": out.frame_duration_90khz_subticks,
-            "incoming_frame_duration_90khz_subticks": inc.frame_duration_90khz_subticks,
-            "outgoing_frame_timing_provenance": out.frame_timing_provenance,
-            "incoming_frame_timing_provenance": inc.frame_timing_provenance,
+            "outgoing_median_picture_interval_90khz_subticks": out.median_picture_interval_90khz_subticks,
+            "incoming_median_picture_interval_90khz_subticks": inc.median_picture_interval_90khz_subticks,
+            "outgoing_picture_duration_provenance": out.frame_timing_provenance,
+            "incoming_picture_duration_provenance": inc.frame_timing_provenance,
             "outgoing_last_picture_end_playlist_90khz_subticks": out.last_frame_end_playlist_90khz_subticks,
             "incoming_first_picture_start_playlist_90khz_subticks": inc.first_frame_playlist_90khz_subticks,
-            "picture_pts_and_fixed_duration_available": video_measurable
+            "picture_pts_and_adjacent_duration_available": video_measurable
         });
         let av_value = serde_json::json!({
             "status": av_alignment_status,
@@ -230,7 +229,7 @@ pub fn build(video: &VideoTimingReport, items: &[BuiltPlayItemReport],
         }
     }).collect();
     AvTimingReport {
-        note: "Compact per-PlayItem audio edge summaries and one record per adjacent PlayItem boundary. Audio PTS values are mapped from clip-local timestamps onto the cumulative MPLS playlist timeline. Video picture PTS is taken from a PES PTS only when that PES anchors a single coded picture; fixed picture duration is parsed from supported codec sequence timing. Video boundary verdicts remain indeterminate if any picture lacks an individual timestamp or fixed cadence. Audio AU edge offsets are measured relative to actual video picture edges when available; non-zero offsets are not automatically errors because AU and picture durations differ.".to_owned(),
+        note: "Compact per-PlayItem audio edge summaries and one record per adjacent PlayItem boundary. Audio PTS values are mapped from clip-local timestamps onto the cumulative MPLS playlist timeline. Video picture PTS is taken from a PES PTS only when that PES anchors a single coded picture; picture duration is derived from the next picture PTS in presentation order. Video boundary verdicts remain indeterminate if picture structure is unconfirmed, a picture lacks an individual timestamp, or PTS values are duplicated/non-increasing. Audio AU edge offsets are measured relative to actual video picture edges when available; non-zero offsets are not automatically errors because AU and picture durations differ.".to_owned(),
         timebase: "1/1568 of a 90 kHz tick (audio/video playlist times); MPLS IN/OUT in 45 kHz ticks".to_owned(),
         audio_play_items: summaries, boundaries,
     }
