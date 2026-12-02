@@ -222,7 +222,7 @@ pub fn build(video: &VideoTimingReport, items: &[BuiltPlayItemReport],
             "status": av_alignment_status,
             "truehd_edge_offsets_available": truehd_av_edges_available,
             "ac3_edge_offsets_available": ac3_av_edges_available,
-            "interpretation": "Audio AU edges are compared with the effective selected video picture edges (the outgoing picture end is the MPLS OUT endpoint). A non-zero offset is not automatically an error because audio AU durations and picture durations differ.",
+            "interpretation": "Audio AU edges are compared with the effective selected video picture edges. The outgoing final-picture edge uses its inferred natural duration when stable source cadence is established, clipped at MPLS OUT; otherwise the selected interval endpoint is used when available. A non-zero offset is not automatically an error because audio AU durations and picture durations differ.",
             "truehd_outgoing_au_end_minus_video_outgoing_picture_end_90khz_subticks":
                 thd.outgoing_last_au_end_playlist_90khz_subticks.zip(out.last_picture_end_playlist_90khz_subticks)
                     .map(|(audio,video)| audio.saturating_sub(video)),
