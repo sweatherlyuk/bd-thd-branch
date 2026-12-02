@@ -351,7 +351,7 @@ pub fn write_boundaries_csv(report: &VideoTimingReport, path: &Path) -> Result<(
     let mut writer = std::io::BufWriter::new(file);
     writeln!(writer, "outgoing_play_item,incoming_play_item,outgoing_clip_id,incoming_clip_id,gap_overlap_90khz_subticks,outgoing_last_frame_end_playlist_90khz_subticks,incoming_first_frame_playlist_90khz_subticks,incoming_first_frame_offset_from_segment_start_90khz_subticks,boundary_falls_on_video_frame_grid,boundary_grid_error_90khz_subticks,boundary_grid_index,mlp_incoming_segment_start_playlist_90khz_subticks,mlp_start_minus_mpls_boundary_90khz_subticks,mlp_boundary_falls_on_video_frame_grid,mlp_boundary_grid_error_90khz_subticks,frame_duration_90khz_subticks,status")?;
     for b in &report.boundaries {
-        writeln!(writer, "{},{},{},{},{},{},{},{},{},{},{},{},{}",
+        writeln!(writer, "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             b.outgoing_play_item, b.incoming_play_item, b.outgoing_clip_id, b.incoming_clip_id,
             opt(b.gap_overlap_90khz_subticks), opt(b.outgoing_last_frame_end_playlist_90khz_subticks),
             opt(b.incoming_first_frame_playlist_90khz_subticks), opt(b.incoming_first_frame_offset_from_segment_start_90khz_subticks),
