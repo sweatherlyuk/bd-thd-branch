@@ -32,7 +32,7 @@ fn rbsp(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
     let mut zeros = 0;
     for &b in data {
-        if zeros >= 2 && b == 3 { zeros = 0; continue; }
+        if zeros >= 2 && b == 3 { continue; }
         out.push(b);
         if b == 0 { zeros += 1; } else { zeros = 0; }
     }
