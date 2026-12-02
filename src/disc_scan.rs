@@ -2,7 +2,7 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, fs, path::{Path, PathBuf}};
 
-use crate::{discover_truehd_pids, load_mpls, parse_clpi, truehd_pids, AccessPoint};
+use crate::{discover_truehd_pids, load_mpls, parse_clpi, truehd_pids, AccessPoint, ClpiAtcSequence};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrueHdEpLookup {
@@ -33,6 +33,7 @@ pub struct DiscPlayItemReport {
     pub playlist_primary_video_coding_types: Vec<u8>,
     pub atc_start_spn: Option<u32>,
     pub stc_start_spn: Option<u32>,
+    pub stc_end_spn: Option<u32>,
     pub stc_presentation_range_45khz: Option<(u32, u32)>,
     pub ep_map_pids: Vec<u16>,
     pub truehd_ep_lookups: Vec<TrueHdEpLookup>,
@@ -51,6 +52,82 @@ pub struct DiscScanReport {
     pub missing_stream_count: usize,
     pub missing_clpi_count: usize,
     pub items: Vec<DiscPlayItemReport>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SelectedStc {
+    atc_start_spn: u32,
+    stc_start_spn: u32,
+    stc_end_spn: Option<u32>,
+    presentation_start_time: u32,
+    presentation_end_time: u32,
+}
+
+/// Resolve a playlist STC ID to exactly one ATC/STC sequence and derive the
+/// source-packet interval. The next STC in the same ATC is preferred as the
+/// exclusive end; otherwise the next ATC's start bounds the final STC.
+fn select_stc_sequence(
+    atc_sequences: &[ClpiAtcSequence],
+    stc_id: u8,
+) -> Result<Option<SelectedStc>> {
+    let mut selected = None;
+
+    for (atc_index, atc) in atc_sequences.iter().enumerate() {
+        let Some(stc_index) = stc_id
+            .checked_sub(atc.offset_stc_id)
+            .map(usize::from)
+        else {
+            continue;
+        };
+        let Some(stc) = atc.stc_sequences.get(stc_index) else {
+            continue;
+        };
+
+        ensure!(
+            selected.is_none(),
+            "STC ID {stc_id} matches multiple ATC/STC sequence entries; refusing to guess"
+        );
+
+        let stc_end_spn = atc
+            .stc_sequences
+            .get(stc_index + 1)
+            .map(|next| next.spn_stc_start)
+            .or_else(|| {
+                atc_sequences
+                    .get(atc_index + 1)
+                    .map(|next| next.spn_atc_start)
+            });
+
+        ensure!(
+            stc.spn_stc_start >= atc.spn_atc_start,
+            "STC ID {stc_id} starts at SPN {}, before its ATC starts at SPN {}",
+            stc.spn_stc_start,
+            atc.spn_atc_start
+        );
+        if let Some(end_spn) = stc_end_spn {
+            ensure!(
+                end_spn > stc.spn_stc_start,
+                "STC ID {stc_id} has an invalid or non-increasing SPN range {}..{end_spn}",
+                stc.spn_stc_start
+            );
+        }
+        ensure!(
+            stc.presentation_end_time > stc.presentation_start_time,
+            "STC ID {stc_id} has an invalid presentation range {}..{}",
+            stc.presentation_start_time,
+            stc.presentation_end_time
+        );
+
+        selected = Some(SelectedStc {
+            atc_start_spn: atc.spn_atc_start,
+            stc_start_spn: stc.spn_stc_start,
+            stc_end_spn,
+            presentation_start_time: stc.presentation_start_time,
+            presentation_end_time: stc.presentation_end_time,
+        });
+    }
+
+    Ok(selected)
 }
 
 fn resolve_playlist(root: &Path, bdmv: &Path, supplied: &Path) -> Result<PathBuf> {
@@ -112,7 +189,7 @@ pub fn scan_disc_folder(disc_root: &Path, supplied_playlist: &Path) -> Result<Di
             .filter(|s| matches!(s.category.as_str(), "primary_audio" | "secondary_audio") && s.coding_type == Some(0x83))
             .filter_map(|s| s.pid).collect();
         let (clpi_program_count, clpi_truehd_pids, matched_truehd_pids,
-            atc_start_spn, stc_start_spn, stc_presentation_range_45khz,
+            atc_start_spn, stc_start_spn, stc_end_spn, stc_presentation_range_45khz,
             ep_map_pids, truehd_ep_lookups, ep_map_error, clpi_error) =
             if clpi_meta.is_some() {
                 match fs::read(&clpi).with_context(|| format!("reading {}", clpi.display()))
@@ -123,65 +200,116 @@ pub fn scan_disc_folder(disc_root: &Path, supplied_playlist: &Path) -> Result<Di
                         let matched = discover_truehd_pids(&item.streams, &info);
                         let mut map_pids: Vec<u16> = info.cpi.as_ref().map(|c| c.streams.iter().map(|m| m.pid).collect()).unwrap_or_default();
                         map_pids.sort_unstable(); map_pids.dedup();
-                        let stc_matches: Vec<(u32, u32, u32, u32, Option<u32>)> = info.atc_sequences.iter()
-                            .filter_map(|atc| {
-                                if item.stc_id < atc.offset_stc_id { return None; }
-                                let index = (item.stc_id - atc.offset_stc_id) as usize;
-                                let stc = atc.stc_sequences.get(index)?;
-                                let next_spn = atc.stc_sequences.get(index + 1).map(|next| next.spn_stc_start);
-                                Some((atc.spn_atc_start, stc.spn_stc_start,
-                                    stc.presentation_start_time, stc.presentation_end_time, next_spn))
-                            }).collect();
                         let mut lookups = Vec::new();
                         let mut ep_error = None;
-                        let selected_stc = if stc_matches.len() == 1 { Some(stc_matches[0]) }
-                            else {
-                                if !matched.is_empty() { ep_error = Some(format!("STC ID {} resolves to {} ATC/STC sequence entries; refusing to guess", item.stc_id, stc_matches.len())); }
+                        let selected_stc = match select_stc_sequence(&info.atc_sequences, item.stc_id) {
+                            Ok(Some(selected)) => Some(selected),
+                            Ok(None) => {
+                                if !matched.is_empty() {
+                                    ep_error = Some(format!(
+                                        "STC ID {} does not resolve to an ATC/STC sequence; refusing to guess",
+                                        item.stc_id
+                                    ));
+                                }
                                 None
-                            };
-                        let atc_start = selected_stc.map(|s| s.0);
-                        let stc_start = selected_stc.map(|s| s.1);
-                        let stc_range = selected_stc.map(|s| (s.2, s.3));
-                        let stc_time_valid = selected_stc.map(|s|
-                            item.in_time_45khz >= s.2 as u64 && item.out_time_45khz <= s.3 as u64
-                                && item.out_time_45khz > item.in_time_45khz).unwrap_or(false);
-                        if selected_stc.is_some() && !stc_time_valid && !matched.is_empty() {
-                            ep_error = Some(format!("PlayItem time range {}..{} is outside selected STC range {:?}",
-                                item.in_time_45khz, item.out_time_45khz, stc_range));
+                            }
+                            Err(error) => {
+                                if !matched.is_empty() {
+                                    ep_error = Some(format!("{error:#}"));
+                                }
+                                None
+                            }
+                        };
+                        let atc_start = selected_stc.map(|selected| selected.atc_start_spn);
+                        let stc_start = selected_stc.map(|selected| selected.stc_start_spn);
+                        let stc_end = selected_stc.and_then(|selected| selected.stc_end_spn);
+                        let stc_range = selected_stc.map(|selected| (
+                            selected.presentation_start_time,
+                            selected.presentation_end_time,
+                        ));
+                        let stc_time_valid = selected_stc
+                            .map(|selected| {
+                                item.in_time_45khz >= selected.presentation_start_time as u64
+                                    && item.out_time_45khz <= selected.presentation_end_time as u64
+                                    && item.out_time_45khz > item.in_time_45khz
+                            })
+                            .unwrap_or(false);
+                        if selected_stc.is_some() && !stc_time_valid && !matched.is_empty() && ep_error.is_none() {
+                            ep_error = Some(format!(
+                                "PlayItem time range {}..{} is outside selected STC range {:?}",
+                                item.in_time_45khz, item.out_time_45khz, stc_range
+                            ));
                         }
                         if !matched.is_empty() && info.cpi.is_none() && ep_error.is_none() {
-                            ep_error = Some(info.cpi_error.clone().unwrap_or_else(|| "CLPI has no CPI section; no EP_map lookup is available".to_string()));
+                            ep_error = Some(info.cpi_error.clone().unwrap_or_else(|| {
+                                "CLPI has no CPI section or EP_map; no indexed access-point lookup is available".to_string()
+                            }));
                         }
-                        if let (Some(cpi), Some(stc_start), Some(selected_stc)) = (&info.cpi, stc_start, selected_stc.filter(|_| stc_time_valid)) {
+                        if let (Some(cpi), Some(selected_stc)) =
+                            (&info.cpi, selected_stc.filter(|_| stc_time_valid))
+                        {
                             for pid in &matched {
-                                let maps: Vec<_> = cpi.streams.iter().filter(|m| m.pid == *pid).collect();
+                                let maps: Vec<_> = cpi.streams.iter().filter(|map| map.pid == *pid).collect();
                                 if maps.len() != 1 {
-                                    ep_error = Some(format!("TrueHD PID 0x{pid:04x} has {} CPI EP_map entries; refusing to guess", maps.len()));
+                                    ep_error = Some(format!(
+                                        "TrueHD PID 0x{pid:04x} has {} CPI EP_map entries; refusing to guess",
+                                        maps.len()
+                                    ));
                                     continue;
                                 }
                                 match maps[0].access_points() {
                                     Ok(points) => {
-                                        let eligible: Vec<_> = points.into_iter().filter(|p|
-                                            p.spn >= stc_start
-                                                && selected_stc.4.map(|end| p.spn < end).unwrap_or(true)
-                                                && p.pts_45khz >= selected_stc.2 as u64
-                                                && p.pts_45khz <= selected_stc.3 as u64).collect();
-                                        let before = |time: u64| eligible.iter().filter(|p| p.pts_45khz <= time).last().cloned();
+                                        let eligible: Vec<_> = points
+                                            .into_iter()
+                                            .filter(|point| {
+                                                point.spn >= selected_stc.stc_start_spn
+                                                    && selected_stc.stc_end_spn
+                                                        .map(|end| point.spn < end)
+                                                        .unwrap_or(true)
+                                                    && point.pts_45khz >= selected_stc.presentation_start_time as u64
+                                                    && point.pts_45khz <= selected_stc.presentation_end_time as u64
+                                            })
+                                            .collect();
+
+                                        if eligible.is_empty() {
+                                            ep_error = Some(format!(
+                                                "TrueHD PID 0x{pid:04x} has no indexed access points inside the selected STC SPN/time range"
+                                            ));
+                                            continue;
+                                        }
+                                        if eligible.windows(2).any(|pair| {
+                                            pair[0].pts_45khz > pair[1].pts_45khz
+                                        }) {
+                                            ep_error = Some(format!(
+                                                "TrueHD PID 0x{pid:04x} has non-monotonic EP_map PTS values inside the selected STC sequence"
+                                            ));
+                                            continue;
+                                        }
+
+                                        let before = |time: u64| {
+                                            eligible
+                                                .iter()
+                                                .filter(|point| point.pts_45khz <= time)
+                                                .max_by_key(|point| (point.pts_45khz, point.spn))
+                                                .cloned()
+                                        };
                                         lookups.push(TrueHdEpLookup {
                                             pid: *pid,
                                             in_access_point: before(item.in_time_45khz),
                                             out_access_point: before(item.out_time_45khz),
                                         });
                                     }
-                                    Err(error) => ep_error = Some(format!("CPI PID 0x{pid:04x}: {error:#}")),
+                                    Err(error) => {
+                                        ep_error = Some(format!("CPI PID 0x{pid:04x}: {error:#}"));
+                                    }
                                 }
                             }
                         }
-                        (Some(info.programs.len()), pids, matched, atc_start, stc_start, stc_range, map_pids, lookups, ep_error, info.cpi_error.clone())
+                        (Some(info.programs.len()), pids, matched, atc_start, stc_start, stc_end, stc_range, map_pids, lookups, ep_error, info.cpi_error.clone())
                     }
-                    Err(error) => (None, Vec::new(), Vec::new(), None, None, None, Vec::new(), Vec::new(), None, Some(format!("{error:#}"))),
+                    Err(error) => (None, Vec::new(), Vec::new(), None, None, None, None, Vec::new(), Vec::new(), None, Some(format!("{error:#}"))),
                 }
-            } else { (None, Vec::new(), Vec::new(), None, None, None, Vec::new(), Vec::new(), None, None) };
+            } else { (None, Vec::new(), Vec::new(), None, None, None, None, Vec::new(), Vec::new(), None, None) };
         items.push(DiscPlayItemReport {
             index: item.index,
             clip_id: item.clip_id.clone(),
@@ -206,6 +334,7 @@ pub fn scan_disc_folder(disc_root: &Path, supplied_playlist: &Path) -> Result<Di
                 .filter_map(|stream| stream.coding_type).collect(),
             atc_start_spn,
             stc_start_spn,
+            stc_end_spn,
             stc_presentation_range_45khz,
             ep_map_pids,
             truehd_ep_lookups,
@@ -225,4 +354,82 @@ pub fn scan_disc_folder(disc_root: &Path, supplied_playlist: &Path) -> Result<Di
         missing_clpi_count,
         items,
     })
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ClpiStcSequence;
+
+    fn stc(spn: u32, start: u32, end: u32) -> ClpiStcSequence {
+        ClpiStcSequence {
+            pcr_pid: 0x1001,
+            spn_stc_start: spn,
+            presentation_start_time: start,
+            presentation_end_time: end,
+        }
+    }
+
+    #[test]
+    fn resolves_stc_packet_bounds_within_and_between_atc_sequences() {
+        let atcs = vec![
+            ClpiAtcSequence {
+                spn_atc_start: 10,
+                offset_stc_id: 2,
+                stc_sequences: vec![stc(20, 0, 100), stc(40, 100, 200)],
+            },
+            ClpiAtcSequence {
+                spn_atc_start: 70,
+                offset_stc_id: 4,
+                stc_sequences: vec![stc(70, 200, 300)],
+            },
+        ];
+
+        let first = select_stc_sequence(&atcs, 2).unwrap().unwrap();
+        assert_eq!(first.atc_start_spn, 10);
+        assert_eq!(first.stc_start_spn, 20);
+        assert_eq!(first.stc_end_spn, Some(40));
+
+        let last_in_first_atc = select_stc_sequence(&atcs, 3).unwrap().unwrap();
+        assert_eq!(last_in_first_atc.stc_start_spn, 40);
+        assert_eq!(last_in_first_atc.stc_end_spn, Some(70));
+
+        let last = select_stc_sequence(&atcs, 4).unwrap().unwrap();
+        assert_eq!(last.stc_start_spn, 70);
+        assert_eq!(last.stc_end_spn, None);
+
+        assert!(select_stc_sequence(&atcs, 9).unwrap().is_none());
+    }
+
+    #[test]
+    fn refuses_ambiguous_or_malformed_stc_sequences() {
+        let ambiguous = vec![
+            ClpiAtcSequence {
+                spn_atc_start: 0,
+                offset_stc_id: 1,
+                stc_sequences: vec![stc(0, 0, 100)],
+            },
+            ClpiAtcSequence {
+                spn_atc_start: 200,
+                offset_stc_id: 1,
+                stc_sequences: vec![stc(200, 100, 200)],
+            },
+        ];
+        assert!(select_stc_sequence(&ambiguous, 1).is_err());
+
+        let before_atc = vec![ClpiAtcSequence {
+            spn_atc_start: 10,
+            offset_stc_id: 0,
+            stc_sequences: vec![stc(9, 0, 100)],
+        }];
+        assert!(select_stc_sequence(&before_atc, 0).is_err());
+
+        let invalid_time = vec![ClpiAtcSequence {
+            spn_atc_start: 0,
+            offset_stc_id: 0,
+            stc_sequences: vec![stc(0, 100, 50)],
+        }];
+        assert!(select_stc_sequence(&invalid_time, 0).is_err());
+    }
 }

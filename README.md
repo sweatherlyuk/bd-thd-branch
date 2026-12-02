@@ -46,7 +46,7 @@ GitHub Actions checks formatting, tests, and release builds on Linux and Windows
 
 ## Scan a playlist
 
-`scan` audits an explicitly selected playlist and its referenced files. It compares each PlayItem's audio STN PIDs with CLPI ProgramInfo and, when the CLPI CPI section and STC mapping are usable, reports indexed EP_map access points at or before the PlayItem IN/OUT timestamps. These are seek/index points, not exact audio splice positions.
+`scan` audits an explicitly selected playlist and its referenced files. It compares each PlayItem's audio STN PIDs with CLPI ProgramInfo and, when the CLPI CPI section and STC mapping are usable, reports indexed EP_map seek points at or before the PlayItem IN/OUT timestamps. The lookup is constrained by the selected STC's presentation-time range and its source-packet interval (ending at the next STC or ATC boundary when present). The report includes the ATC/STC SPN bounds and the per-PID IN/OUT seek points. EP_map points are random-access index locations, not exact audio-frame splice positions or proof of seamless audio.
 
 ```sh
 bd-thd-branch scan /media/mydisc 00001 --json scan-report.json
