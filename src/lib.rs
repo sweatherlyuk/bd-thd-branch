@@ -1,9 +1,8 @@
-//! Blu-ray playlist parsing and TrueHD elementary-stream diagnostics.
+//! Blu-ray seamless-branch audio reconstruction and source timing diagnostics.
 //!
-//! Playlist assembly can repair restart-header lossless checks using decoded PCM,
-//! parser-verified block order, independently scanned bit offsets, and recalculated
-//! substream integrity fields. Ambiguous syntax or failed post-repair validation
-//! aborts publication; reference-disc/player compatibility remains unproven.
+//! Processing selects repeated TrueHD boundary access units from decoded PCM matches,
+//! copies retained compressed payloads unchanged, and validates/repairs lossless-check
+//! information before publishing candidate tracks.
 
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -21,7 +20,6 @@ pub mod branch;
 pub mod branch_plan;
 pub mod assemble;
 pub mod playlist_build;
-pub mod audio_audit;
 pub mod mkv_timecodes;
 pub mod video_timing;
 pub mod av_timing;
