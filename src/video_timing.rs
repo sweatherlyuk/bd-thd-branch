@@ -23,6 +23,8 @@ struct ClipVideoProbe {
     frame_duration_subticks: Option<i64>,
     whole_clip_packet_count: Option<u64>,
     whole_clip_frame_count: Option<u64>,
+    ts_packet_count: Option<u64>,
+    pes_count: Option<u64>,
     packets: Vec<TimedVideoUnit>,
     frames: Vec<TimedVideoUnit>,
 }
@@ -41,6 +43,8 @@ pub struct VideoPlayItemDiagnostic {
     pub play_item_index: usize,
     pub clip_id: String,
     pub video_pid: Option<u16>,
+    pub mpls_in_time_45khz: u64,
+    pub mpls_out_time_45khz: u64,
     pub status: String,
     pub detail: Option<String>,
     pub codec_name: Option<String>,
@@ -48,6 +52,8 @@ pub struct VideoPlayItemDiagnostic {
     pub frame_duration_90khz_subticks: Option<i64>,
     /// Legacy field name: native diagnostics currently store video PES count here; not TS packets or AUs.
     pub whole_clip_video_packet_count: Option<u64>,
+    pub whole_clip_ts_packet_count: Option<u64>,
+    pub whole_clip_video_pes_count: Option<u64>,
     pub whole_clip_decoded_frame_count: Option<u64>,
     pub video_pes_timestamps: Vec<VideoPesTimestamp>,
     pub selected_video_packet_count: Option<usize>,
@@ -220,8 +226,10 @@ fn probe_clip(path: &Path, pid: u16, coding_type: u8) -> Result<ClipVideoProbe> 
     Ok(ClipVideoProbe {
         codec_name: Some(match codec { VideoCodec::Avc => "h264", VideoCodec::Hevc => "hevc", VideoCodec::Mpeg2 => "mpeg2video" }.to_owned()),
         frame_rate: None, frame_duration_subticks: None,
-        whole_clip_packet_count: Some(demux.pes_packets),
+        whole_clip_packet_count: None,
         whole_clip_frame_count: Some(ranges.len() as u64),
+        ts_packet_count: Some((bytes.len() / demux.packet_size) as u64),
+        pes_count: Some(demux.pes_packets),
         pes_timestamps: demux.pes_segments.iter().enumerate().map(|(index, segment)| VideoPesTimestamp {
             pes_index: index,
             elementary_start: segment.elementary_start,
@@ -236,8 +244,10 @@ fn empty_item(item: &crate::DiscPlayItemReport, pid: Option<u16>, status: &str,
     detail: Option<String>, start: i64) -> VideoPlayItemDiagnostic {
     VideoPlayItemDiagnostic {
         play_item_index: item.index, clip_id: item.clip_id.clone(), video_pid: pid,
+        mpls_in_time_45khz: item.in_time_45khz, mpls_out_time_45khz: item.out_time_45khz,
         status: status.to_owned(), detail, codec_name: None, frame_rate: None,
         frame_duration_90khz_subticks: None, whole_clip_video_packet_count: None,
+        whole_clip_ts_packet_count: None, whole_clip_video_pes_count: None,
         whole_clip_decoded_frame_count: None, video_pes_timestamps: Vec::new(),
         selected_video_packet_count: None, selected_timestamp_anchored_access_unit_count: None,
         selected_decoded_frame_count: None, first_frame_pts_90khz_subticks: None,
@@ -269,14 +279,17 @@ fn diagnostic_for_item(item: &crate::DiscPlayItemReport, pid: u16, probe: &ClipV
     let first = frames.first();
     let last = frames.last();
     let first_playlist = first.map(|f| start.saturating_add(f.pts_subticks.saturating_sub(input)));
-    let last_end_playlist = last.map(|f| start.saturating_add(f.pts_subticks.saturating_sub(input))
-        .saturating_add(f.duration_subticks));
+    let last_end_playlist = last.filter(|f| f.duration_subticks > 0).map(|f|
+        start.saturating_add(f.pts_subticks.saturating_sub(input)).saturating_add(f.duration_subticks));
     VideoPlayItemDiagnostic {
         play_item_index: item.index, clip_id: item.clip_id.clone(), video_pid: Some(pid),
+        mpls_in_time_45khz: item.in_time_45khz, mpls_out_time_45khz: item.out_time_45khz,
         status: if frames.is_empty() { "no_pes_timestamp_anchors_in_playitem_range" } else { "pes_timestamp_anchors_only" }.to_owned(),
         detail: None, codec_name: probe.codec_name.clone(), frame_rate: probe.frame_rate.clone(),
         frame_duration_90khz_subticks: probe.frame_duration_subticks,
         whole_clip_video_packet_count: probe.whole_clip_packet_count,
+        whole_clip_ts_packet_count: probe.ts_packet_count,
+        whole_clip_video_pes_count: probe.pes_count,
         whole_clip_decoded_frame_count: probe.whole_clip_frame_count,
         video_pes_timestamps: probe.pes_timestamps.clone(),
         selected_video_packet_count: Some(packets.len()),
