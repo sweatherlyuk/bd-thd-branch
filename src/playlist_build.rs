@@ -722,10 +722,6 @@ fn build_truehd_branch_timing_diagnostics(
             .selected_frame_indices.contains(&last_index);
         let incoming_selected = plan.play_items[incoming_index]
             .selected_frame_indices.contains(&0);
-        let outgoing_selected = plan.play_items[outgoing_index]
-            .selected_frame_indices.contains(&last_index);
-        let incoming_selected = plan.play_items[incoming_index]
-            .selected_frame_indices.contains(&0);
         let decision = match (outgoing_selected, incoming_selected, connection.connection_condition) {
             (false, true, 5) => "dropped_outgoing_pcm_duplicate",
             (true, false, 5) => "dropped_incoming_pcm_duplicate",
@@ -757,12 +753,12 @@ fn build_truehd_branch_timing_diagnostics(
             outgoing_last: frame(outgoing_index, last_index)?,
             incoming_first: frame(incoming_index, 0)?,
             incoming_next: frame(incoming_index, 1)?,
-            a_m_90khz_subticks: a_m,
-            b_n_90khz_subticks: b_n,
-            outgoing_excess_90khz_subticks: outgoing_excess,
-            incoming_excess_90khz_subticks: incoming_excess,
-            total_excess_before_90khz_subticks: excess_before,
-            total_excess_after_90khz_subticks: excess_after,
+            a_m_90khz_subticks: Some(a_m),
+            b_n_90khz_subticks: Some(b_n),
+            outgoing_excess_90khz_subticks: Some(outgoing_excess),
+            incoming_excess_90khz_subticks: Some(b_n),
+            total_excess_before_90khz_subticks: 0,
+            total_excess_after_90khz_subticks: 0,
             decision,
         });
     }
