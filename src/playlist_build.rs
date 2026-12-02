@@ -1474,7 +1474,7 @@ mod output_validation_tests {
         };
         let timelines = vec![
             make_item("out", 900, 1_000, [1_830, 1_905, 1_980], 1),
-            make_item("in", 1_000, 1_100, [1_990, 2_065, 2_140], 2),
+            make_item("in", 1_000, 1_100, [2_000, 2_075, 2_150], 2),
         ];
         let plan = PlaylistFrameSelectionPlan {
             play_items: vec![
