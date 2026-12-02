@@ -51,6 +51,10 @@ pub struct ConnectionSelection {
 /// - always keep outgoing frame m-1 and incoming frame n+1;
 /// - keep outgoing frame m only when A_m = 2*OUT_TIME - PTS[m] > 0;
 /// - add duration[m] - A_m to accumulated excess when m is kept;
+///
+/// Important distinction: A_m is the raw offset from the outgoing frame PTS
+/// to the MPLS OUT boundary. The accumulator receives the complementary
+/// outgoing excess duration (frame duration minus A_m), not A_m itself.
 /// - keep incoming frame n only when B_n = 2*IN_TIME - PTS[n] < A_m and
 ///   the further-updated accumulated excess is <= duration[n];
 /// - when incoming frame n is dropped, retain the updated excess from step (a).
