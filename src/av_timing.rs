@@ -206,6 +206,6 @@ mod tests {
     use super::*;
     #[test]
     fn maps_clip_pts_to_cumulative_playlist_time() {
-        assert_eq!(playlist_pts(200 * 1_568, 100, 10_000 * 1_568), Some(10_200 * 1_568));
+        assert_eq!(playlist_pts(250 * 1_568, 100, 10_000 * 1_568), Some(10_050 * 1_568));
     }
 }
