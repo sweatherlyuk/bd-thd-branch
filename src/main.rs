@@ -562,7 +562,16 @@ fn run() -> Result<()> {
             println!("Video timing audit (JSON): {}", report.video_timing_json);
             println!("Video boundary audit (CSV): {}", report.video_timing_csv);
             println!("Video PES timing audit (CSV): {}", report.video_timing_pes_csv);
-            println!("Video access-unit audit (CSV): {}", report.video_timing_access_units_csv);
+            println!("AV boundary timing report (JSON): {}", report.av_timing_json);
+            if !report.video_timing_pes_csv.is_empty() {
+                println!("Detailed video PES timing (CSV): {}", report.video_timing_pes_csv);
+            }
+            if !report.video_timing_access_units_csv.is_empty() {
+                println!("Detailed video access-unit timing (CSV): {}", report.video_timing_access_units_csv);
+            }
+            if !report.audio_timing_csv.is_empty() {
+                println!("Detailed audio AU timing (CSV): {}", report.audio_timing_csv);
+            }
             for item in &report.play_items {
                 let video = &item.video;
                 println!("Video PI {:03} clip={} status={} selected_PES_anchors={:?} selected_PES={:?} whole_M2TS_TS_packets={:?} video_PES={:?} video_AUs={:?} rate={:?} first_PES_anchor_pts_subticks={:?} last_PES_anchor_pts_subticks={:?}",
