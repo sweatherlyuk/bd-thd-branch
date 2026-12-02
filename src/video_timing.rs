@@ -212,7 +212,7 @@ fn median_picture_interval(frames: &[TimedVideoUnit]) -> Option<i64> {
 /// rather than choosing the (biased) integer median. A spread of at most one tick
 /// is accepted; larger variation may indicate variable cadence or a discontinuity.
 fn infer_final_picture_duration(frames: &mut [TimedVideoUnit]) -> Option<i64> {
-    if frames.len() < 3 { return None; }
+    if frames.len() < 4 { return None; }
     let intervals = frames.windows(2).map(|pair|
         pair[1].pts_subticks.checked_sub(pair[0].pts_subticks)
     ).collect::<Option<Vec<_>>>()?;
@@ -729,7 +729,7 @@ mod tests {
             unit(3_753 * tick),
             unit((3_753 + 3_754) * tick),
             unit((2 * 3_753 + 2 * 3_754) * tick),
-            unit((3 * 3_753 + 2 * 3_754) * tick),
+            unit((3 * 3_753 + 3 * 3_754) * tick),
         ];
         assert!(assign_adjacent_pts_durations(&mut frames));
         let inferred = infer_final_picture_duration(&mut frames).unwrap();
