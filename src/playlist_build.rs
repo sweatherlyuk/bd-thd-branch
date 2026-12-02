@@ -938,6 +938,11 @@ pub fn build_playlist_candidates(
     }
 
     let truehd_plan = plan_playlist_frames(&truehd_timelines, 0)?;
+    let ac3_plan = if ac3_presence.unwrap_or(false) {
+        Some(plan_playlist_frames(&ac3_timelines, 0)?)
+    } else {
+        None
+    };
     let truehd_internal_timing = crate::truehd_internal_timing::build(
         &scan.items, &truehd_internal_ranges, &truehd_timelines, &truehd_plan,
     )?;
@@ -1073,9 +1078,8 @@ pub fn build_playlist_candidates(
     // assembled successfully. A failure later in the pipeline must not expose
     // a partially completed set of playlist tracks.
 
-    let (ac3_plan, ac3_assembly_report, ac3_output_path, ac3_crc_valid, ac3_temp) =
-        if ac3_presence.unwrap_or(false) {
-            let plan = plan_playlist_frames(&ac3_timelines, 0)?;
+    let (ac3_assembly_report, ac3_output_path, ac3_crc_valid, ac3_temp) =
+        if let Some(plan) = ac3_plan.as_ref() {
             let path = output_dir.join("playlist.ac3");
             let mut temporary = tempfile::NamedTempFile::new_in(output_dir)
                 .context("creating temporary AC-3 output file")?;
@@ -1103,9 +1107,9 @@ pub fn build_playlist_candidates(
             ensure!(validated_frames == report.selected_frame_count,
                 "validated {validated_frames} AC-3 frames but assembled {}",
                 report.selected_frame_count);
-            (Some(plan), Some(report), Some(path), Some(true), write_separate.then_some(temporary))
+            (Some(report), Some(path), Some(true), write_separate.then_some(temporary))
         } else {
-            (None, None, None, None, None)
+            (None, None, None, None)
         };
 
     if write_interleaved {
