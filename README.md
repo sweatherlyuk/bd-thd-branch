@@ -28,7 +28,7 @@ Processing uses temporary working files internally, which are removed automatica
 bd-thd-branch generate-timings /media/mydisc 00800 --output-dir timing-output
 ```
 
-This command analyses the selected playlist without assembling audio output tracks. It generates video picture/PES timing, TrueHD and AC-3 frame timing, TrueHD branch-boundary and decoded PCM reports, TrueHD internal 16-bit clock reports, and combined audio/video boundary reports. Timing reports are generated only by this command.
+This command analyses the selected playlist without assembling audio output tracks. It generates video picture/PES timing, TrueHD and AC-3 frame timing, TrueHD branch-boundary and decoded PCM reports, TrueHD internal 16-bit clock reports, and combined audio/video boundary reports. It also writes Matroska v2 timestamp sidecars for the selected TrueHD, AC-3 and interleaved output frame sequences, together with the initial sync offsets needed when muxing. Timing reports and timecode sidecars are generated only by this command. The same PCM duplicate-removal decision is used by `process` and reported here.
 
 ## TrueHD duplicate-removal strategy
 
