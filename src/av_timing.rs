@@ -20,6 +20,10 @@ pub struct AudioPlayItemSummary {
     pub mpls_out_time_45khz: u64,
     pub timeline_access_unit_count: usize,
     pub selected_access_unit_count: usize,
+    pub first_selected_au_pts_clip_90khz_subticks: Option<i64>,
+    pub first_selected_au_start_playlist_90khz_subticks: Option<i64>,
+    pub last_selected_au_pts_clip_90khz_subticks: Option<i64>,
+    pub last_selected_au_end_playlist_90khz_subticks: Option<i64>,
     pub first_au_pts_clip_90khz_subticks: Option<i64>,
     pub first_au_duration_90khz_subticks: Option<i64>,
     pub first_au_start_playlist_90khz_subticks: Option<i64>,
@@ -81,6 +85,8 @@ fn summarize_audio(codec: &str, timelines: &[PlayItemAudioTimeline], plan: &Play
         let selected = plan.play_items.get(i).map(|p| p.selected_frame_indices.as_slice()).unwrap_or(&[]);
         let first = timeline.frames.first();
         let last = timeline.frames.last();
+        let first_selected = selected.first().and_then(|index| timeline.frames.get(*index));
+        let last_selected = selected.last().and_then(|index| timeline.frames.get(*index));
         let segment_start = video.play_items.get(i).map(|v| v.segment_start_playlist_90khz_subticks).unwrap_or(0);
         let in_pts = i128::from(timeline.in_time_45khz) * 2 * SUBTICKS_PER_90KHZ_TICK;
         let out_pts = i128::from(timeline.out_time_45khz) * 2 * SUBTICKS_PER_90KHZ_TICK;
@@ -93,6 +99,11 @@ fn summarize_audio(codec: &str, timelines: &[PlayItemAudioTimeline], plan: &Play
             mpls_out_time_45khz: timeline.out_time_45khz,
             timeline_access_unit_count: timeline.frames.len(),
             selected_access_unit_count: selected.len(),
+            first_selected_au_pts_clip_90khz_subticks: first_selected.map(|f| f.pts_90khz_subticks),
+            first_selected_au_start_playlist_90khz_subticks: first_selected.and_then(|f| playlist_pts(f.pts_90khz_subticks, timeline.in_time_45khz, segment_start)),
+            last_selected_au_pts_clip_90khz_subticks: last_selected.map(|f| f.pts_90khz_subticks),
+            last_selected_au_end_playlist_90khz_subticks: last_selected.and_then(|f| playlist_pts(f.pts_90khz_subticks, timeline.in_time_45khz, segment_start))
+                .and_then(|start| last_selected.and_then(|f| start.checked_add(f.duration_90khz_subticks))),
             first_au_pts_clip_90khz_subticks: first.map(|f| f.pts_90khz_subticks),
             first_au_duration_90khz_subticks: first.map(|f| f.duration_90khz_subticks),
             first_au_start_playlist_90khz_subticks: first.and_then(|f| playlist_pts(f.pts_90khz_subticks, timeline.in_time_45khz, segment_start)),
