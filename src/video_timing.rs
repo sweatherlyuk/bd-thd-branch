@@ -244,14 +244,17 @@ fn observed_average_frame_rate(frames: &[TimedVideoUnit]) -> Option<String> {
     Some(format!("{rate:.6} fps (PTS-derived average)"))
 }
 
-fn probe_clip(path: &Path, pid: u16, coding_type: u8) -> Result<ClipVideoProbe> {
-    use crate::native_video::{access_units, VideoCodec};
-    let codec = match coding_type {
-        0x02 => VideoCodec::Mpeg2,
-        0x1b => VideoCodec::Avc,
-        0x24 => VideoCodec::Hevc,
+fn video_codec(coding_type: u8) -> Result<crate::native_video::VideoCodec> {
+    use crate::native_video::VideoCodec;
+    match coding_type {
+        0x02 => Ok(VideoCodec::Mpeg2),
+        0x1b => Ok(VideoCodec::Avc),
+        0x24 => Ok(VideoCodec::Hevc),
         other => anyhow::bail!("unsupported MPLS primary-video coding_type 0x{other:02x}"),
-    };
+    }
+}
+
+fn probe_clip(path: &Path, pid: u16, coding_type: u8) -> Result<ClipVideoProbe> {
     let source_len = std::fs::metadata(path)
         .with_context(|| format!("reading video clip metadata {}", path.display()))?
         .len();
@@ -260,9 +263,40 @@ fn probe_clip(path: &Path, pid: u16, coding_type: u8) -> Result<ClipVideoProbe> 
     let demux = crate::demux_pid_to_writer(std::io::BufReader::new(file), pid, 0, &mut es_file)
         .with_context(|| format!("native streaming TS/PES demux of video PID 0x{pid:04x}"))?;
     es_file.flush().context("flushing temporary video elementary-stream spool")?;
+    probe_clip_from_es_file(path, pid, coding_type, source_len, es_file, demux)
+}
+
+/// Build video timing from an elementary-stream spool produced by a shared
+/// audio/video transport demux pass.
+fn probe_clip_from_demuxed_es(
+    source_path: &Path,
+    pid: u16,
+    coding_type: u8,
+    es_path: &Path,
+    demux: crate::DemuxReport,
+) -> Result<ClipVideoProbe> {
+    let source_len = std::fs::metadata(source_path)
+        .with_context(|| format!("reading video clip metadata {}", source_path.display()))?
+        .len();
+    let es_file = std::fs::File::open(es_path)
+        .with_context(|| format!("opening demuxed video elementary spool {}", es_path.display()))?;
+    probe_clip_from_es_file(source_path, pid, coding_type, source_len, es_file, demux)
+}
+
+fn probe_clip_from_es_file(
+    path: &Path,
+    pid: u16,
+    coding_type: u8,
+    source_len: u64,
+    mut es_file: std::fs::File,
+    demux: crate::DemuxReport,
+) -> Result<ClipVideoProbe> {
+    use crate::native_video::access_units;
+    let codec = video_codec(coding_type)?;
     es_file.seek(SeekFrom::Start(0)).context("rewinding temporary video elementary-stream spool")?;
-    // SAFETY: the temporary file is no longer being written while the mapping is alive.
-    let es = unsafe { MmapOptions::new().map(&es_file) }.context("memory-mapping temporary video elementary-stream spool")?;
+    // SAFETY: the temporary elementary file is immutable while this mapping is alive.
+    let es = unsafe { MmapOptions::new().map(&es_file) }
+        .context("memory-mapping temporary video elementary-stream spool")?;
     let ranges = access_units(&es, codec);
     let timing = crate::native_video::codec_timing(&es, codec);
 
@@ -581,8 +615,20 @@ fn build_boundaries(items: &[VideoPlayItemDiagnostic]) -> Vec<VideoBoundaryDiagn
     }).collect()
 }
 
+/// Pre-demuxed video elementary streams keyed by (source path, PID, coding type).
+pub type VideoDemuxCache = HashMap<(String, u16, u8), (std::path::PathBuf, crate::DemuxReport)>;
+
 /// Probe failures are reported but do not abort audio reconstruction. Repeated clips are cached.
 pub fn collect(items: &[crate::DiscPlayItemReport]) -> VideoTimingReport {
+    collect_with_demux_cache(items, &HashMap::new())
+}
+
+/// Collect video timing while reusing elementary-stream spools produced by the
+/// playlist's shared audio/video TS demux pass.
+pub fn collect_with_demux_cache(
+    items: &[crate::DiscPlayItemReport],
+    demux_cache: &VideoDemuxCache,
+) -> VideoTimingReport {
     let mut cache: HashMap<(String, u16, u8), std::result::Result<ClipVideoProbe, String>> = HashMap::new();
     let mut diagnostics = Vec::with_capacity(items.len());
     let mut playlist_start = 0i64;
@@ -599,9 +645,16 @@ pub fn collect(items: &[crate::DiscPlayItemReport]) -> VideoTimingReport {
             let pid = pids[0];
             let coding_type = coding_types[0];
             let key = (item.stream_path.clone(), pid, coding_type);
-            let result = cache.entry(key).or_insert_with(||
-                probe_clip(Path::new(&item.stream_path), pid, coding_type).map_err(|error| format!("{error:#}"))
-            ).clone();
+            let result = cache.entry(key.clone()).or_insert_with(|| {
+                if let Some((es_path, demux)) = demux_cache.get(&key) {
+                    probe_clip_from_demuxed_es(
+                        Path::new(&item.stream_path), pid, coding_type, es_path, demux.clone(),
+                    ).map_err(|error| format!("{error:#}"))
+                } else {
+                    probe_clip(Path::new(&item.stream_path), pid, coding_type)
+                        .map_err(|error| format!("{error:#}"))
+                }
+            }).clone();
             match result {
                 Ok(probe) => diagnostic_for_item(item, pid, &probe, playlist_start),
                 Err(error) => empty_item(item, Some(pid),
@@ -620,76 +673,6 @@ pub fn collect(items: &[crate::DiscPlayItemReport]) -> VideoTimingReport {
         play_items: diagnostics,
         boundaries,
     }
-}
-
-pub fn write_boundaries_csv(report: &VideoTimingReport, path: &Path) -> Result<()> {
-    use std::io::Write;
-    let file = std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
-    let mut writer = std::io::BufWriter::new(file);
-    writeln!(writer, "outgoing_play_item,incoming_play_item,outgoing_clip_id,incoming_clip_id,gap_overlap_90khz_subticks,outgoing_last_picture_natural_end_playlist_90khz_subticks,outgoing_last_picture_end_playlist_90khz_subticks,outgoing_last_picture_effective_duration_90khz_subticks,outgoing_segment_end_playlist_90khz_subticks,incoming_first_picture_start_playlist_90khz_subticks,incoming_first_picture_offset_from_segment_start_90khz_subticks,playlist_boundary_gap_90khz_subticks,status")?;
-    for boundary in &report.boundaries {
-        writeln!(writer, "{},{},{},{},{},{},{},{},{},{},{},{},{}",
-            boundary.outgoing_play_item, boundary.incoming_play_item,
-            boundary.outgoing_clip_id, boundary.incoming_clip_id,
-            opt(boundary.gap_overlap_90khz_subticks),
-            opt(boundary.outgoing_last_picture_natural_end_playlist_90khz_subticks),
-            opt(boundary.outgoing_last_picture_end_playlist_90khz_subticks),
-            opt(boundary.outgoing_last_picture_effective_duration_90khz_subticks),
-            opt(boundary.outgoing_segment_end_playlist_90khz_subticks),
-            opt(boundary.incoming_first_picture_start_playlist_90khz_subticks),
-            opt(boundary.incoming_first_picture_offset_from_segment_start_90khz_subticks),
-            opt(boundary.playlist_boundary_gap_90khz_subticks),
-            boundary.status)?;
-    }
-    writer.flush().with_context(|| format!("flushing {}", path.display()))?;
-    Ok(())
-}
-
-/// Write every source video PES timestamp and its elementary-stream byte range.
-pub fn write_pes_csv(report: &VideoTimingReport, path: &Path) -> Result<()> {
-    use std::io::Write;
-    let file = std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
-    let mut writer = std::io::BufWriter::new(file);
-    writeln!(writer, "play_item_index,clip_id,video_pid,mpls_in_time_45khz,mpls_out_time_45khz,pes_index,elementary_start,elementary_end,pts_90khz,unwrapped_pts_90khz")?;
-    for item in &report.play_items {
-        for pes in &item.video_pes_timestamps {
-            writeln!(writer, "{},{},{},{},{},{},{},{},{},{}",
-                item.play_item_index, item.clip_id, item.video_pid.map(|v| v.to_string()).unwrap_or_default(),
-                item.mpls_in_time_45khz, item.mpls_out_time_45khz, pes.pes_index,
-                pes.elementary_start, pes.elementary_end,
-                pes.pts_90khz.map(|v| v.to_string()).unwrap_or_default(),
-                pes.unwrapped_pts_90khz.map(|v| v.to_string()).unwrap_or_default())?;
-        }
-    }
-    writer.flush().with_context(|| format!("flushing {}", path.display()))?;
-    Ok(())
-}
-
-
-/// Write every parsed video access unit and its containing PES/timestamp association.
-pub fn write_access_units_csv(report: &VideoTimingReport, path: &Path) -> Result<()> {
-    use std::io::Write;
-    let file = std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
-    let mut writer = std::io::BufWriter::new(file);
-    writeln!(writer, "play_item_index,clip_id,video_pid,mpls_in_time_45khz,mpls_out_time_45khz,access_unit_index,elementary_start,elementary_end,containing_pes_index,containing_pes_pts_90khz,containing_pes_unwrapped_pts_90khz,is_pes_timestamp_anchor")?;
-    for item in &report.play_items {
-        for au in &item.video_access_units {
-            writeln!(writer, "{},{},{},{},{},{},{},{},{},{},{},{}",
-                item.play_item_index, item.clip_id, item.video_pid.map(|v| v.to_string()).unwrap_or_default(),
-                item.mpls_in_time_45khz, item.mpls_out_time_45khz, au.access_unit_index,
-                au.elementary_start, au.elementary_end,
-                au.containing_pes_index.map(|v| v.to_string()).unwrap_or_default(),
-                au.containing_pes_pts_90khz.map(|v| v.to_string()).unwrap_or_default(),
-                au.containing_pes_unwrapped_pts_90khz.map(|v| v.to_string()).unwrap_or_default(),
-                au.is_pes_timestamp_anchor)?;
-        }
-    }
-    writer.flush().with_context(|| format!("flushing {}", path.display()))?;
-    Ok(())
-}
-
-fn opt<T: std::fmt::Display>(value: Option<T>) -> String {
-    value.map(|v| v.to_string()).unwrap_or_default()
 }
 
 #[cfg(test)]
