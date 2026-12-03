@@ -38,6 +38,22 @@ The TrueHD internal timing CSV now writes one row per AU. Restart-header details
 
 This command analyses the selected playlist without assembling audio output tracks. By default it generates compact reports only: video picture/PES timing, per-PlayItem audio timing summaries, TrueHD and AC-3 branch-boundary timing reports, TrueHD decoded PCM reports, AC-3 boundary PCM/CRC reports, and combined audio/video boundary reports. It does not create audio streams or Matroska v2 timecode sidecars. When the MPLS identifies a single primary-video PID/coding type, `diagnose` demultiplexes that PID together with the selected TrueHD PID in one M2TS packet pass. Each clip is analysed as the playlist loop reaches it: video timing is collected immediately, and audio elementary-stream spools are retained only until the final PlayItem that reuses the same source/PID selection has been processed. Video spools are deleted immediately after probing, and audio spools are deleted after their final use. This bounds temporary disk usage to the current clip plus any clip spool needed for a later repeated PlayItem, rather than accumulating extracted streams for the whole playlist. The compact timing/PCM evidence remains in memory for playlist-wide boundary analysis. TrueHD and its AC-3 core are still separated together from the audio elementary stream. The same PCM duplicate-removal decisions are used by `process` and reported here.
 
+### Extract a targeted TrueHD fragment
+
+When a playlist diagnostic fails and a small source sample is needed, extract only the relevant PlayItem's selected TrueHD PID:
+
+```sh
+bd-thd-branch extract-fragment /media/mydisc 00945 --play-item 1 --output fragment-debug.zip
+```
+
+The command resolves the selected PlayItem's clip and requires exactly one TrueHD PID corroborated between its MPLS audio STN and CLPI ProgramInfo. It demultiplexes that PID directly from the source M2TS (no FFmpeg required) and writes a ZIP containing:
+
+- The first 64 KiB and final 256 KiB of the raw, unmodified elementary-stream payload.
+- The final 351 raw elementary-stream bytes as a separate convenience sample.
+- PES payload boundaries and associated PTS values in elementary-stream byte coordinates.
+- The complete demux report and metadata identifying the playlist, PlayItem, clip, PID, source file, and transport counters.
+
+The command uses a temporary spool and retains only the bounded fragments and metadata in memory. It does not change the diagnose command, create reports during ordinary runs, decode or filter the audio, or modify source files. The final 351 raw bytes are **not** assumed to be identical to the 351 trailing/unclassified bytes reported after AC-3 removal by the mixed splitter; the larger tail fragment and PES map provide the context needed to correlate them. PES offsets are elementary-stream offsets, not source M2TS packet offsets.
 ## TrueHD duplicate-removal strategy
 
 At each supported seamless PlayItem boundary, the processor compares the complete decoded PCM samples of the outgoing final TrueHD AU with the incoming first AU.
