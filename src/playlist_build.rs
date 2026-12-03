@@ -1627,8 +1627,9 @@ pub struct PlaylistTimingReport {
 }
 
 /// Collect timing reports directly from the source M2TS clips.
-/// Unlike `process`, this does not materialize per-clip .es/.thd/.ac3 files,
-/// split JSON sidecars, or assemble/validate playlist output tracks.
+/// Unlike `process`, this does not materialize user-facing .thd/.ac3 files,
+/// split JSON sidecars, or assemble/validate playlist output tracks. Temporary
+/// elementary payload spools are removed automatically when diagnostics finish.
 pub fn build_playlist_timing_diagnostics(
     disc_root: &Path,
     playlist: &Path,
@@ -1696,7 +1697,7 @@ pub fn build_playlist_timing_diagnostics(
             "PlayItem {} PID 0x{pid:04x} has {} transport error indicators",
             item.index, demux_report.transport_errors);
 
-        let split = split_mixed_clip_for_playitem(
+        let split = split_mixed_clip_for_playitem_bounded(
             &es, &demux_report.pes_segments, item.in_time_45khz, item.out_time_45khz,
         ).with_context(|| format!("splitting mixed audio for timing diagnostics on PlayItem {}", item.index))?;
         truehd_access_unit_count += split.report.truehd_access_units.len();
