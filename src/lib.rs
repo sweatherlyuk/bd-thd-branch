@@ -793,6 +793,9 @@ pub struct DemuxReport {
     pub elementary_bytes: u64,
     pub continuity_errors: u64,
     pub transport_errors: u64,
+    /// Non-fatal demux error for a secondary PID in a shared multi-PID pass.
+    #[serde(default)]
+    pub demux_error: Option<String>,
     /// Bytes at the very start of the selected PID carried by PUSI=0 packets
     /// before the first PES start. These are retained as unanchored ES bytes.
     #[serde(default)]
@@ -833,7 +836,7 @@ pub fn demux_pid_to_writer<R: Read, W: Write>(mut reader: R, pid: u16, pes_paylo
     let mut current_pes = Vec::new();
     let mut current_pts = None;
     let mut report = DemuxReport {
-        pid, packet_size, pes_packets: 0, elementary_bytes: 0, continuity_errors: 0, transport_errors: 0,
+        pid, packet_size, pes_packets: 0, elementary_bytes: 0, continuity_errors: 0, transport_errors: 0, demux_error: None,
         leading_unanchored_bytes: 0, leading_unanchored_packets: 0, leading_unanchored_elementary_start: None,
         leading_unanchored_elementary_end: None, pts_90khz: Vec::new(), unwrapped_pts_90khz: Vec::new(), pes_segments: Vec::new(),
     };
@@ -943,6 +946,7 @@ struct MultiPidDemuxState<'a> {
     current_pts: Option<u64>,
     seen_pusi: bool,
     last_cc: Option<u8>,
+    disabled: bool,
 }
 
 impl<'a> MultiPidDemuxState<'a> {
@@ -951,7 +955,7 @@ impl<'a> MultiPidDemuxState<'a> {
             output,
             report: DemuxReport {
                 pid, packet_size: 0, pes_packets: 0, elementary_bytes: 0,
-                continuity_errors: 0, transport_errors: 0,
+                continuity_errors: 0, transport_errors: 0, demux_error: None,
                 leading_unanchored_bytes: 0, leading_unanchored_packets: 0,
                 leading_unanchored_elementary_start: None,
                 leading_unanchored_elementary_end: None,
@@ -963,6 +967,7 @@ impl<'a> MultiPidDemuxState<'a> {
             current_pts: None,
             seen_pusi: false,
             last_cc: None,
+            disabled: false,
         }
     }
 
@@ -1002,6 +1007,7 @@ impl<'a> MultiPidDemuxState<'a> {
     }
 
     fn push_packet(&mut self, ts: &[u8]) -> Result<()> {
+        if self.disabled { return Ok(()); }
         let tei = ts[1] & 0x80 != 0;
         let pusi = ts[1] & 0x40 != 0;
         if tei { self.report.transport_errors += 1; }
@@ -1059,7 +1065,7 @@ impl<'a> MultiPidDemuxState<'a> {
     }
 
     fn finish(mut self) -> Result<DemuxReport> {
-        self.flush_pes()?;
+        if self.report.demux_error.is_none() { self.flush_pes()?; }
         // An absent secondary PID is returned as an empty report so callers
         // can record a video-probe failure without aborting audio diagnostics.
         self.report.unwrapped_pts_90khz = crate::timing::unwrap_pts_33(&self.report.pts_90khz)?;
@@ -1109,8 +1115,12 @@ pub fn demux_two_pids_to_writers<R: Read, W1: Write, W2: Write>(
         let packet_pid = (((ts[1] & 0x1f) as u16) << 8) | ts[2] as u16;
         if packet_pid == first_pid {
             first_state.push_packet(ts)?;
-        } else if packet_pid == second_pid {
-            second_state.push_packet(ts)?;
+        } else if packet_pid == second_pid && second_state.report.demux_error.is_none() {
+            if let Err(error) = second_state.push_packet(ts) {
+                second_state.report.demux_error = Some(format!("{error:#}"));
+                second_state.current_pes.clear();
+                second_state.disabled = true;
+            }
         }
         let mut first_byte = [0u8; 1];
         let first_read = loop {
