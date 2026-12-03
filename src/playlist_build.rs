@@ -80,6 +80,30 @@ pub struct TrueHdBranchTimingDiagnostic {
 }
 
 
+/// AC-3 boundary timing uses the same raw MPLS offsets as the TrueHD report,
+/// but is independently derived from the AC-3 frame timeline and selection plan.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Ac3BranchTimingDiagnostic {
+    pub outgoing_play_item: usize,
+    pub incoming_play_item: usize,
+    pub outgoing_clip_id: String,
+    pub incoming_clip_id: String,
+    pub connection_condition: u8,
+    pub outgoing_out_time_45khz: u64,
+    pub incoming_in_time_45khz: u64,
+    pub outgoing_previous: BranchBoundaryFrameDiagnostic,
+    pub outgoing_last: BranchBoundaryFrameDiagnostic,
+    pub incoming_first: BranchBoundaryFrameDiagnostic,
+    pub incoming_next: BranchBoundaryFrameDiagnostic,
+    pub a_m_90khz_subticks: Option<i64>,
+    pub b_n_90khz_subticks: Option<i64>,
+    pub outgoing_excess_90khz_subticks: Option<i64>,
+    pub incoming_excess_90khz_subticks: Option<i64>,
+    pub total_excess_before_90khz_subticks: i64,
+    pub total_excess_after_90khz_subticks: i64,
+    pub decision: String,
+}
+
 /// Compact decoded PCM edge retained for the actual selected splice comparison.
 #[derive(Debug, Clone)]
 struct TrueHdPcmFrameEdge {
@@ -1086,6 +1110,123 @@ fn write_truehd_branch_timing_csv(
     fs::write(path, csv).with_context(|| format!("writing {}", path.display()))
 }
 
+fn build_ac3_branch_timing_diagnostics(
+    timelines: &[crate::PlayItemAudioTimeline],
+    plan: &PlaylistFrameSelectionPlan,
+) -> Result<Vec<Ac3BranchTimingDiagnostic>> {
+    ensure!(timelines.len() == plan.play_items.len(), "AC-3 timeline/plan counts differ");
+    let frame = |item_index: usize, frame_index: usize| -> Result<BranchBoundaryFrameDiagnostic> {
+        let timeline = timelines.get(item_index).context("AC-3 branch diagnostic PlayItem out of range")?;
+        let selection = plan.play_items.get(item_index).context("AC-3 branch diagnostic selection out of range")?;
+        let source = timeline.frames.get(frame_index).context("AC-3 branch diagnostic frame out of range")?;
+        Ok(BranchBoundaryFrameDiagnostic {
+            frame_index,
+            source_offset: source.source_offset,
+            byte_len: source.byte_len,
+            pts_90khz_subticks: source.pts_90khz_subticks,
+            duration_90khz_subticks: source.duration_90khz_subticks,
+            selected_for_output: selection.selected_frame_indices.contains(&frame_index),
+            containing_pes_pts_90khz: source.containing_pes_pts_90khz,
+            containing_pes_unwrapped_pts_90khz: source.containing_pes_unwrapped_pts_90khz,
+            pts_provenance: source.pts_provenance.clone(),
+            pts_anchor_pes_index: source.pts_anchor_pes_index,
+            pts_anchor_elementary_offset: source.pts_anchor_elementary_offset,
+            pts_anchor_unwrapped_90khz: source.pts_anchor_unwrapped_90khz,
+            pts_anchor_frame_delta: source.pts_anchor_frame_delta,
+        })
+    };
+    let mut diagnostics = Vec::with_capacity(plan.connections.len());
+    for connection in &plan.connections {
+        let outgoing_index = connection.outgoing_play_item.checked_sub(1)
+            .context("invalid outgoing PlayItem index in AC-3 branch plan")?;
+        let incoming_index = connection.incoming_play_item.checked_sub(1)
+            .context("invalid incoming PlayItem index in AC-3 branch plan")?;
+        let outgoing = timelines.get(outgoing_index).context("AC-3 outgoing PlayItem missing")?;
+        let incoming = timelines.get(incoming_index).context("AC-3 incoming PlayItem missing")?;
+        ensure!(outgoing.frames.len() >= 2 && incoming.frames.len() >= 2,
+            "AC-3 branch diagnostic needs two boundary frames on each side");
+        let previous_index = outgoing.frames.len() - 2;
+        let last_index = outgoing.frames.len() - 1;
+        let outgoing_selected = plan.play_items[outgoing_index].selected_frame_indices.contains(&last_index);
+        let incoming_selected = plan.play_items[incoming_index].selected_frame_indices.contains(&0);
+        let decision = match (outgoing_selected, incoming_selected, connection.connection_condition) {
+            (false, true, 5) => "dropped_outgoing_pcm_duplicate",
+            (true, false, 5) => "dropped_incoming_pcm_duplicate",
+            (true, true, 5) => "retained_both_no_safe_pcm_duplicate_removal",
+            (_, _, 6) => "not_a_seamless_connection; retained_boundary_frames",
+            (_, _, _) => "unsupported_connection_condition; retained_boundary_frames",
+        }.to_string();
+        let out_boundary = i128::from(outgoing.out_time_45khz) * 2 * i128::from(PTS_SUBTICKS_PER_TICK);
+        let in_boundary = i128::from(incoming.in_time_45khz) * 2 * i128::from(PTS_SUBTICKS_PER_TICK);
+        let a_m = i64::try_from(out_boundary - i128::from(outgoing.frames[last_index].pts_90khz_subticks))
+            .context("AC-3 outgoing boundary offset exceeds signed 64-bit range")?;
+        let b_n = i64::try_from(i128::from(incoming.frames[0].pts_90khz_subticks) - in_boundary)
+            .context("AC-3 incoming boundary offset exceeds signed 64-bit range")?;
+        let outgoing_excess = outgoing.frames[last_index].duration_90khz_subticks
+            .checked_sub(a_m).context("AC-3 outgoing excess duration overflow")?;
+        diagnostics.push(Ac3BranchTimingDiagnostic {
+            outgoing_play_item: connection.outgoing_play_item,
+            incoming_play_item: connection.incoming_play_item,
+            outgoing_clip_id: outgoing.clip_id.clone(),
+            incoming_clip_id: incoming.clip_id.clone(),
+            connection_condition: connection.connection_condition,
+            outgoing_out_time_45khz: outgoing.out_time_45khz,
+            incoming_in_time_45khz: incoming.in_time_45khz,
+            outgoing_previous: frame(outgoing_index, previous_index)?,
+            outgoing_last: frame(outgoing_index, last_index)?,
+            incoming_first: frame(incoming_index, 0)?,
+            incoming_next: frame(incoming_index, 1)?,
+            a_m_90khz_subticks: Some(a_m),
+            b_n_90khz_subticks: Some(b_n),
+            outgoing_excess_90khz_subticks: Some(outgoing_excess),
+            incoming_excess_90khz_subticks: Some(b_n),
+            total_excess_before_90khz_subticks: 0,
+            total_excess_after_90khz_subticks: 0,
+            decision,
+        });
+    }
+    Ok(diagnostics)
+}
+
+fn write_ac3_branch_timing_csv(
+    diagnostics: &[Ac3BranchTimingDiagnostic],
+    path: &Path,
+) -> Result<()> {
+    let mut csv = String::from(
+        "outgoing_play_item,incoming_play_item,outgoing_clip_id,incoming_clip_id,connection_condition,out_time_45khz,in_time_45khz,frame_role,frame_index,source_offset,byte_len,pts_90khz_subticks,duration_90khz_subticks,selected_for_output,containing_pes_pts_90khz,containing_pes_unwrapped_pts_90khz,pts_provenance,pts_anchor_pes_index,pts_anchor_elementary_offset,pts_anchor_unwrapped_90khz,pts_anchor_frame_delta,a_m_90khz_subticks,b_n_90khz_subticks,outgoing_excess_90khz_subticks,incoming_excess_90khz_subticks,total_excess_before_90khz_subticks,total_excess_after_90khz_subticks,decision\\n"
+    );
+    for d in diagnostics {
+        for (role, f) in [
+            ("outgoing_previous", &d.outgoing_previous),
+            ("outgoing_last", &d.outgoing_last),
+            ("incoming_first", &d.incoming_first),
+            ("incoming_next", &d.incoming_next),
+        ] {
+            csv.push_str(&format!(
+                "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},\"{}\"\\n",
+                d.outgoing_play_item, d.incoming_play_item, csv_field(&d.outgoing_clip_id),
+                csv_field(&d.incoming_clip_id), d.connection_condition, d.outgoing_out_time_45khz,
+                d.incoming_in_time_45khz, role, f.frame_index, f.source_offset, f.byte_len,
+                f.pts_90khz_subticks, f.duration_90khz_subticks, f.selected_for_output,
+                f.containing_pes_pts_90khz.map(|v| v.to_string()).unwrap_or_default(),
+                f.containing_pes_unwrapped_pts_90khz.map(|v| v.to_string()).unwrap_or_default(),
+                csv_field(f.pts_provenance.as_deref().unwrap_or("")),
+                f.pts_anchor_pes_index.map(|v| v.to_string()).unwrap_or_default(),
+                f.pts_anchor_elementary_offset.map(|v| v.to_string()).unwrap_or_default(),
+                f.pts_anchor_unwrapped_90khz.map(|v| v.to_string()).unwrap_or_default(),
+                f.pts_anchor_frame_delta.map(|v| v.to_string()).unwrap_or_default(),
+                d.a_m_90khz_subticks.map(|v| v.to_string()).unwrap_or_default(),
+                d.b_n_90khz_subticks.map(|v| v.to_string()).unwrap_or_default(),
+                d.outgoing_excess_90khz_subticks.map(|v| v.to_string()).unwrap_or_default(),
+                d.incoming_excess_90khz_subticks.map(|v| v.to_string()).unwrap_or_default(),
+                d.total_excess_before_90khz_subticks, d.total_excess_after_90khz_subticks,
+                csv_field(&d.decision)
+            ));
+        }
+    }
+    fs::write(path, csv).with_context(|| format!("writing {}", path.display()))
+}
+
 /// Remove abandoned temporary work directories from earlier interrupted runs.
 /// Only direct child directories with our private prefix are eligible for removal.
 fn cleanup_stale_work_directories(output_dir: &Path) -> Result<usize> {
@@ -1432,6 +1573,8 @@ pub struct PlaylistTimingReport {
     pub duplicate_truehd_aus_removed: usize,
     pub duplicate_ac3_frames_removed: usize,
     pub ac3_pcm_boundary_json: String,
+    pub ac3_branch_timing_json: String,
+    pub ac3_branch_timing_csv: String,
     pub truehd_extractor_errors: usize,
     pub truehd_parse_errors: usize,
     pub truehd_decode_errors: usize,
@@ -1634,6 +1777,9 @@ pub fn build_playlist_timing_diagnostics(
         build_ac3_pcm_boundary_diagnostics(&ac3_timelines, plan, &ac3_pcm_edges)
     );
     let truehd_branch_timing = build_truehd_branch_timing_diagnostics(&truehd_timelines, &truehd_plan)?;
+    let ac3_branch_timing = ac3_plan.as_ref().map(|plan|
+        build_ac3_branch_timing_diagnostics(&ac3_timelines, plan)
+    ).transpose()?;
     let truehd_pcm_boundary = build_truehd_pcm_boundary_diagnostics(
         &truehd_timelines, &truehd_plan, &truehd_pcm_edges,
     );
@@ -1695,6 +1841,22 @@ pub fn build_playlist_timing_diagnostics(
         }), &ac3_pcm_boundary_json_path)?;
     }
 
+    let ac3_branch_timing_json_path = output_dir.join("ac3-branch-timing.json");
+    let ac3_branch_timing_csv_path = output_dir.join("ac3-branch-timing.csv");
+    if let Some(diagnostics) = &ac3_branch_timing {
+        crate::write_json(&serde_json::json!({
+            "note": "AC-3 frame timing at each adjacent PlayItem connection. A_m and B_n are raw offsets from the MPLS OUT/IN boundaries; outgoing_excess is duration minus A_m. These are diagnostic values only and do not drive PCM duplicate selection.",
+            "timing_definitions": {
+                "a_m_90khz_subticks": "Raw outgoing boundary offset A_m = OUT_TIME - outgoing final AC-3 frame PTS.",
+                "outgoing_excess_90khz_subticks": "Complementary outgoing duration contribution = outgoing frame duration - A_m; not A_m.",
+                "b_n_90khz_subticks": "Raw incoming boundary offset B_n = incoming first AC-3 frame PTS - IN_TIME.",
+                "incoming_excess_90khz_subticks": "Incoming contribution B_n."
+            },
+            "connections": diagnostics
+        }), &ac3_branch_timing_json_path)?;
+        write_ac3_branch_timing_csv(diagnostics, &ac3_branch_timing_csv_path)?;
+    }
+
     let truehd_internal_timing_json_path = output_dir.join("truehd-internal-timing.json");
     let truehd_internal_timing_csv_path = output_dir.join("truehd-internal-timing.csv");
     let truehd_internal_boundaries_csv_path = output_dir.join("truehd-internal-boundaries.csv");
@@ -1730,6 +1892,8 @@ pub fn build_playlist_timing_diagnostics(
         duplicate_truehd_aus_removed,
         duplicate_ac3_frames_removed,
         ac3_pcm_boundary_json: ac3_plan.as_ref().map(|_| ac3_pcm_boundary_json_path.display().to_string()).unwrap_or_default(),
+        ac3_branch_timing_json: ac3_plan.as_ref().map(|_| ac3_branch_timing_json_path.display().to_string()).unwrap_or_default(),
+        ac3_branch_timing_csv: ac3_plan.as_ref().map(|_| ac3_branch_timing_csv_path.display().to_string()).unwrap_or_default(),
         truehd_extractor_errors,
         truehd_parse_errors,
         truehd_decode_errors,
