@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
-use bd_thd_branch::{build_playlist_candidates, build_playlist_timing_diagnostics_with_report_options};
+use bd_thd_branch::{build_playlist_candidates, build_playlist_timing_diagnostics_with_report_options, extract_truehd_fragment};
 
 #[derive(Debug, Parser)]
 #[command(name="bd-thd-branch", version, about="Reconstruct TrueHD and AC-3 audio from Blu-ray seamless-branch playlists")]
@@ -44,6 +44,18 @@ enum Command {
         /// Write the all-frame audio-timing.csv (millions of rows on long playlists).
         #[arg(long)]
         full_audio_timing: bool,
+    },    /// Extract small raw fragments and PES timing metadata for one selected TrueHD PlayItem.
+    ExtractFragment {
+        /// Root of the extracted Blu-ray disc or BDMV folder.
+        disc_root: PathBuf,
+        /// Explicit playlist number, MPLS filename, or path.
+        playlist: PathBuf,
+        /// One-based PlayItem number within the selected playlist.
+        #[arg(long)]
+        play_item: usize,
+        /// Destination ZIP archive for the extracted fragments.
+        #[arg(short, long)]
+        output: PathBuf,
     },
 }
 
@@ -94,6 +106,20 @@ fn run()->Result<()> {
                 println!("AC-3 timeline: {} frames, {} gaps, {} overlaps",check.frame_count,check.gap_count,check.overlap_count);
             }
             println!("{}",report.warning);
+        }
+        Command::ExtractFragment{disc_root,playlist,play_item,output}=>{
+            let playlist=resolve_playlist_argument(&disc_root,&playlist);
+            let report=extract_truehd_fragment(&disc_root,&playlist,play_item,&output)
+                .with_context(||format!("extracting TrueHD fragment for PlayItem {play_item} from {}",playlist.display()))?;
+            println!("Playlist: {}",report.playlist_path);
+            println!("PlayItem: {}",report.play_item);
+            println!("Clip: {}",report.clip_id);
+            println!("Source M2TS: {}",report.source_m2ts);
+            println!("TrueHD PID: 0x{:04x}",report.truehd_pid);
+            println!("Demultiplexed elementary stream: {} bytes across {} PES packets",report.elementary_stream_bytes,report.pes_packet_count);
+            println!("Transport packet size: {} bytes",report.packet_size);
+            println!("Continuity errors: {}; transport errors: {}",report.continuity_errors,report.transport_errors);
+            println!("Fragment archive: {}",report.output_zip);
         }
         Command::Diagnose{disc_root,playlist,output_dir,truehd_internal_timing,full_truehd_internal_timing,full_audio_timing}=>{
             let playlist=resolve_playlist_argument(&disc_root,&playlist);
@@ -149,8 +175,13 @@ mod tests {
     use super::*;
     #[test] fn only_two_commands_are_exposed(){
         let help=Cli::try_parse_from(["bd-thd-branch","--help"]).unwrap_err().to_string();
-        for word in ["process","diagnose"] {assert!(help.contains(word));}
+        for word in ["process","diagnose","extract-fragment"] {assert!(help.contains(word));}
         for word in ["analyse","split-clip","inspect","demux","validate-plan"] {assert!(!help.contains(word));}
+    }
+    #[test] fn extract_fragment_requires_play_item_and_output(){
+        let parsed=Cli::try_parse_from(["bd-thd-branch","extract-fragment","/disc","00945","--play-item","1","--output","fragment.zip"]).unwrap();
+        assert!(matches!(parsed.command,Command::ExtractFragment{play_item:1,..}));
+        assert!(Cli::try_parse_from(["bd-thd-branch","extract-fragment","/disc","00945","--output","fragment.zip"]).is_err());
     }
     #[test] fn process_requires_audio_layout(){
         let e=Cli::try_parse_from(["bd-thd-branch","process","/disc","00800","--output-dir","out"]).unwrap_err().to_string();
