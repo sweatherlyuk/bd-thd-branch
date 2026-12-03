@@ -817,12 +817,29 @@ pub struct DemuxReport {
 /// A caller may skip a disc-specific prefix at the start of each PES payload; the
 /// default is zero because this function does not guess at private Blu-ray framing.
 pub fn demux_pid(data: &[u8], pid: u16, pes_payload_prefix: usize) -> Result<(Vec<u8>, DemuxReport)> {
+    demux_pid_from_reader(std::io::Cursor::new(data), pid, pes_payload_prefix)
+}
+
+/// Demultiplex one PID from a seek-free transport-stream reader.
+///
+/// Only one 188/192-byte transport packet is held at a time. The extracted
+/// elementary payload and its PES index remain available to downstream parsers,
+/// but the complete M2TS source is never duplicated in memory.
+pub fn demux_pid_from_reader<R: Read>(
+    mut reader: R,
+    pid: u16,
+    pes_payload_prefix: usize,
+) -> Result<(Vec<u8>, DemuxReport)> {
     ensure!(pid <= 0x1fff, "PID must be in 0..=0x1fff");
-    let packet_size = if data.len() >= 192 && data[4] == 0x47 { 192 }
-        else if data.len() >= 188 && data[0] == 0x47 { 188 }
+    let mut first = [0u8; 5];
+    reader.read_exact(&mut first).context("reading initial transport packet bytes")?;
+    let packet_size = if first[4] == 0x47 { 192 }
+        else if first[0] == 0x47 { 188 }
         else { bail!("input is not aligned to 188-byte TS or 192-byte M2TS packets") };
-    ensure!(data.len() % packet_size == 0, "input length is not a multiple of {packet_size}");
     let sync_offset = if packet_size == 192 { 4 } else { 0 };
+    let mut packet = vec![0u8; packet_size];
+    packet[..5].copy_from_slice(&first);
+    reader.read_exact(&mut packet[5..]).context("reading first transport packet")?;
 
     let mut elementary = Vec::new();
     let mut current_pes = Vec::new();
@@ -863,7 +880,7 @@ pub fn demux_pid(data: &[u8], pid: u16, pes_payload_prefix: usize) -> Result<(Ve
         Ok(())
     };
 
-    for packet in data.chunks_exact(packet_size) {
+    loop {
         let ts = &packet[sync_offset..sync_offset + 188];
         ensure!(ts[0] == 0x47, "TS sync byte missing at packet {}", report.pes_packets);
         let tei = ts[1] & 0x80 != 0;
@@ -929,6 +946,20 @@ pub fn demux_pid(data: &[u8], pid: u16, pes_payload_prefix: usize) -> Result<(Ve
             leading_unanchored_packets += 1;
         } else if !current_pes.is_empty() {
             current_pes.extend_from_slice(payload);
+        }
+
+        // Advance by exactly one transport packet. EOF is valid only between
+        // packets; a truncated final packet is reported as an I/O error.
+        let mut first_byte = [0u8; 1];
+        match reader.read(&mut first_byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                packet[0] = first_byte[0];
+                reader.read_exact(&mut packet[1..])
+                    .context("reading transport packet after initial packet")?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error).context("reading transport stream"),
         }
     }
     // A clip may end before the next PES start. The leading continuation
