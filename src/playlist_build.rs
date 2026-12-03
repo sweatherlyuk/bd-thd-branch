@@ -1931,7 +1931,6 @@ pub fn build_playlist_timing_diagnostics(
     crate::truehd_internal_timing::write_aus_csv(&truehd_internal_timing, &truehd_internal_timing_csv_path)?;
     crate::truehd_internal_timing::write_boundaries_csv(&truehd_internal_timing, &truehd_internal_boundaries_csv_path)?;
     drop(truehd_internal_timing);
-    drop(truehd_internal_ranges);
 
     let av_timing = crate::av_timing::build(
         &video_timing, &play_item_reports, &truehd_timelines, &truehd_plan,
