@@ -1363,7 +1363,18 @@ pub fn build_playlist_candidates(
             "PlayItem {} clip {} has {} corroborated TrueHD PIDs; refusing to guess",
             item.index, item.clip_id, item.matched_truehd_pids.len());
         let pid = item.matched_truehd_pids[0];
-        let m2ts = fs::File::open(&item.stream_path).with_context(|| format!("opening {}", item.stream_path))?;
+        // Include the immediately following PlayItem source in this item's
+        // logical transport stream. This lets an unfinished PES/codec frame at
+        // the current file's EOF receive its continuation bytes from the next
+        // file. The reader opens that file only after reaching EOF; no source
+        // M2TS files are concatenated or loaded into memory.
+        let source_segments = scan.items.iter()
+            .skip_while(|candidate| candidate.index != item.index)
+            .take(2)
+            .map(|candidate| candidate.stream_path.clone())
+            .collect::<Vec<_>>();
+        ensure!(!source_segments.is_empty(), "no source segments found for PlayItem {}", item.index);
+        let m2ts = crate::SegmentedReader::new(source_segments.iter());
         let stem = format!("{:03}-clip-{}-pid-{:04x}", item.index, item.clip_id, pid);
         let es_path = working_dir.join(format!("{stem}.es"));
         let es_output = fs::File::create(&es_path).with_context(|| format!("creating temporary elementary payload {}", es_path.display()))?;
@@ -1710,8 +1721,8 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
 
     let mut video_timing_collector = crate::video_timing::VideoTimingCollector::new(scan.items.len());
     let mut audio_demux_cache: std::collections::HashMap<(String, u16, Option<(u16, u8)>), (std::path::PathBuf, crate::DemuxReport)> = std::collections::HashMap::new();
-    // Keep an audio spool only until the final PlayItem that needs this exact
-    // source/PID/video-selection combination has been analysed.
+    // Cache identity includes the look-ahead segment because its bytes can
+    // complete a PES or codec frame that began in the current PlayItem.
     let mut audio_demux_remaining_uses: std::collections::HashMap<(String, u16, Option<(u16, u8)>), usize> = std::collections::HashMap::new();
     for item in &scan.items {
         if item.matched_truehd_pids.len() == 1 {
@@ -1720,7 +1731,13 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
                 && item.playlist_primary_video_coding_types.len() == 1)
                 .then(|| (item.playlist_primary_video_pids[0], item.playlist_primary_video_coding_types[0]))
                 .filter(|(video_pid, _)| *video_pid != pid);
-            *audio_demux_remaining_uses.entry((item.stream_path.clone(), pid, video_selection)).or_insert(0) += 1;
+            let source_key = scan.items.iter()
+                .skip_while(|candidate| candidate.index != item.index)
+                .take(2)
+                .map(|candidate| candidate.stream_path.as_str())
+                .collect::<Vec<_>>()
+                .join("\\0");
+            *audio_demux_remaining_uses.entry((source_key, pid, video_selection)).or_insert(0) += 1;
         }
     }
 
@@ -1770,13 +1787,22 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
             && item.playlist_primary_video_coding_types.len() == 1)
             .then(|| (item.playlist_primary_video_pids[0], item.playlist_primary_video_coding_types[0]))
             .filter(|(video_pid, _)| *video_pid != pid);
-        let cache_key = (item.stream_path.clone(), pid, video_selection);
+        let source_segments = scan.items.iter()
+            .skip_while(|candidate| candidate.index != item.index)
+            .take(2)
+            .map(|candidate| candidate.stream_path.clone())
+            .collect::<Vec<_>>();
+        ensure!(!source_segments.is_empty(), "no source segments found for PlayItem {}", item.index);
+        let source_key = source_segments.join("\\0");
+        let cache_key = (source_key, pid, video_selection);
         let mut video_es: Option<(std::path::PathBuf, crate::DemuxReport)> = None;
         let (es_path, demux_report) = if let Some((cached_path, cached_report)) = audio_demux_cache.get(&cache_key) {
             (cached_path.clone(), cached_report.clone())
         } else {
-            let m2ts = fs::File::open(&item.stream_path)
-                .with_context(|| format!("opening {}", item.stream_path))?;
+            // Demux the current and immediately following M2TS files as one
+            // lazy byte stream so packet/PES data split by the file boundary
+            // is not discarded. Both audio and video PID routes share it.
+            let m2ts = crate::SegmentedReader::new(source_segments.iter());
             let es_path = working_dir.join(format!(
                 "{:03}-clip-{}-pid-{:04x}.es", item.index, item.clip_id, pid
             ));
