@@ -400,6 +400,9 @@ fn ac3_pcm_comparison(
     b: &Ac3PcmFrameEdge,
 ) -> Option<(f64, f64)> {
     if a.decode_error.is_some() || b.decode_error.is_some()
+        || !a.frame_complete || !b.frame_complete
+        || a.crc1_valid != Some(true) || a.crc2_valid != Some(true)
+        || b.crc1_valid != Some(true) || b.crc2_valid != Some(true)
         || a.sample_rate_hz != b.sample_rate_hz
         || a.channel_count == 0 || a.channel_count != b.channel_count
         || a.pcm_channels.len() != b.pcm_channels.len()
@@ -465,8 +468,15 @@ fn apply_ac3_pcm_duplicate_selection(
     ensure!(timelines.len() == plan.play_items.len(), "AC-3 timeline/plan counts differ");
     ensure!(edges.len() == timelines.len(), "AC-3 PCM/timeline counts differ");
     let mut removed = 0usize;
-    for (selection, timeline) in plan.play_items.iter_mut().zip(timelines) {
-        ensure!(!timeline.frames.is_empty(), "PlayItem {} has no AC-3 frames", selection.play_item_index.unwrap_or(0));
+    for (index, (selection, timeline)) in plan.play_items.iter_mut().zip(timelines).enumerate() {
+        ensure!(!timeline.frames.is_empty(), "PlayItem {} has no AC-3 frames", index + 1);
+        if index > 0 {
+            let condition = timeline.connection_condition
+                .with_context(|| format!("PlayItem {} has no connection-condition metadata", index + 1))?;
+            ensure!(condition == 5 || condition == 6,
+                "PlayItem {} has unsupported/non-seamless connection condition {}; refusing to flatten it",
+                index + 1, condition);
+        }
         selection.selected_frame_indices = (0..timeline.frames.len()).collect();
         selection.dropped_frame_indices.clear();
     }
