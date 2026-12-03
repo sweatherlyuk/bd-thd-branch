@@ -44,7 +44,8 @@ enum Command {
         /// Write the all-frame audio-timing.csv (millions of rows on long playlists).
         #[arg(long)]
         full_audio_timing: bool,
-    },    /// Extract small raw fragments and PES timing metadata for one selected TrueHD PlayItem.
+    },
+    /// Extract small raw fragments and PES timing metadata for one selected TrueHD PlayItem.
     ExtractFragment {
         /// Root of the extracted Blu-ray disc or BDMV folder.
         disc_root: PathBuf,
