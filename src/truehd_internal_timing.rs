@@ -75,80 +75,92 @@ fn signed_modular_delta(actual: u16, expected: u16) -> i32 {
     i32::from(actual.wrapping_sub(expected) as i16)
 }
 
+#[derive(Default)]
+struct ClockState {
+    previous_input: Option<u16>,
+    previous_samples: Option<usize>,
+    major_sync_output: Option<u16>,
+    samples_since_major_sync: Option<u64>,
+}
+
+fn build_au_timing(
+    item: &DiscPlayItemReport,
+    index: usize,
+    au: TrueHdRange,
+    state: &mut ClockState,
+) -> TrueHdInternalAuTiming {
+    let input_delta = au.input_timing_16.zip(state.previous_input)
+        .map(|(current, previous)| current.wrapping_sub(previous));
+    let input_delta_minus_expected = input_delta.zip(state.previous_samples)
+        .map(|(actual, expected)| signed_modular_delta(actual, expected as u16));
+
+    if au.major_sync {
+        state.major_sync_output = au.restart_output_timings.first().map(|value| value.output_timing_16);
+        state.samples_since_major_sync = Some(0);
+    }
+
+    let expected_output = state.major_sync_output.zip(state.samples_since_major_sync)
+        .map(|(base, elapsed)| base.wrapping_add(elapsed as u16));
+    let output_minus_input = expected_output.zip(au.input_timing_16)
+        .map(|(output, input)| output.wrapping_sub(input));
+    let restart_deltas_mod: Vec<Option<u16>> = au.restart_output_timings.iter()
+        .map(|value| expected_output.map(|expected| value.output_timing_16.wrapping_sub(expected)))
+        .collect();
+    let restart_deltas: Vec<Option<i32>> = restart_deltas_mod.iter()
+        .map(|delta| delta.map(|value| i32::from(value as i16)))
+        .collect();
+    let branch_point_candidate = restart_deltas_mod.iter().flatten().any(|delta| *delta != 0);
+
+    let record = TrueHdInternalAuTiming {
+        play_item_index: item.index,
+        clip_id: item.clip_id.clone(),
+        access_unit_index: index,
+        source_offset: au.offset,
+        byte_length: au.length,
+        major_sync: au.major_sync,
+        input_timing_16: au.input_timing_16,
+        input_delta_mod_65536: input_delta,
+        expected_input_delta_samples: state.previous_samples,
+        input_delta_minus_expected_samples: input_delta_minus_expected,
+        decoded_samples: au.decoded_samples,
+        sample_rate_hz: au.sample_rate_hz,
+        major_sync_output_timing_16: state.major_sync_output,
+        samples_since_major_sync: state.samples_since_major_sync,
+        expected_output_timing_16: expected_output,
+        expected_output_minus_input_mod_65536: output_minus_input,
+        restart_output_timings: au.restart_output_timings,
+        restart_output_delta_mod_65536: restart_deltas_mod,
+        restart_output_delta_from_expected: restart_deltas,
+        parser_branch_advance_samples: au.parser_branch_advance_samples,
+        parser_branch_valid: au.parser_branch_valid,
+        parser_branch_failed_conditions: au.parser_branch_failed_conditions,
+        branch_point_candidate,
+    };
+
+    state.previous_input = au.input_timing_16;
+    state.previous_samples = au.decoded_samples;
+    if state.samples_since_major_sync.is_some() {
+        if let Some(samples) = au.decoded_samples {
+            if let Some(elapsed) = state.samples_since_major_sync.as_mut() {
+                *elapsed = elapsed.saturating_add(samples as u64);
+            }
+        } else {
+            // Without this AU's decoded duration, the sample clock cannot be
+            // advanced reliably until the next major sync establishes a base.
+            state.samples_since_major_sync = None;
+        }
+    }
+    record
+}
+
 fn build_item(
     item: &DiscPlayItemReport,
     ranges: Vec<TrueHdRange>,
 ) -> TrueHdInternalPlayItemTiming {
-    let mut previous_input: Option<u16> = None;
-    let mut previous_samples: Option<usize> = None;
-    let mut major_sync_output: Option<u16> = None;
-    let mut samples_since_major_sync: Option<u64> = None;
-    let mut access_units = Vec::with_capacity(ranges.len());
-
-    for (index, au) in ranges.into_iter().enumerate() {
-        let input_delta = au.input_timing_16.zip(previous_input)
-            .map(|(current, previous)| current.wrapping_sub(previous));
-        let input_delta_minus_expected = input_delta.zip(previous_samples)
-            .map(|(actual, expected)| signed_modular_delta(actual, expected as u16));
-
-        if au.major_sync {
-            major_sync_output = au.restart_output_timings.first().map(|value| value.output_timing_16);
-            samples_since_major_sync = Some(0);
-        }
-
-        let expected_output = major_sync_output.zip(samples_since_major_sync)
-            .map(|(base, elapsed)| base.wrapping_add(elapsed as u16));
-        let output_minus_input = expected_output.zip(au.input_timing_16)
-            .map(|(output, input)| output.wrapping_sub(input));
-        let restart_deltas_mod: Vec<Option<u16>> = au.restart_output_timings.iter()
-            .map(|value| expected_output.map(|expected| value.output_timing_16.wrapping_sub(expected)))
-            .collect();
-        let restart_deltas: Vec<Option<i32>> = restart_deltas_mod.iter()
-            .map(|delta| delta.map(|value| i32::from(value as i16)))
-            .collect();
-        let branch_point_candidate = restart_deltas_mod.iter().flatten().any(|delta| *delta != 0);
-
-        access_units.push(TrueHdInternalAuTiming {
-            play_item_index: item.index,
-            clip_id: item.clip_id.clone(),
-            access_unit_index: index,
-            source_offset: au.offset,
-            byte_length: au.length,
-            major_sync: au.major_sync,
-            input_timing_16: au.input_timing_16,
-            input_delta_mod_65536: input_delta,
-            expected_input_delta_samples: previous_samples,
-            input_delta_minus_expected_samples: input_delta_minus_expected,
-            decoded_samples: au.decoded_samples,
-            sample_rate_hz: au.sample_rate_hz,
-            major_sync_output_timing_16: major_sync_output,
-            samples_since_major_sync,
-            expected_output_timing_16: expected_output,
-            expected_output_minus_input_mod_65536: output_minus_input,
-            restart_output_timings: au.restart_output_timings,
-            restart_output_delta_mod_65536: restart_deltas_mod,
-            restart_output_delta_from_expected: restart_deltas,
-            parser_branch_advance_samples: au.parser_branch_advance_samples,
-            parser_branch_valid: au.parser_branch_valid,
-            parser_branch_failed_conditions: au.parser_branch_failed_conditions,
-            branch_point_candidate,
-        });
-
-        previous_input = au.input_timing_16;
-        previous_samples = au.decoded_samples;
-        if samples_since_major_sync.is_some() {
-            if let Some(samples) = au.decoded_samples {
-                if let Some(elapsed) = samples_since_major_sync.as_mut() {
-                    *elapsed = elapsed.saturating_add(samples as u64);
-                }
-            } else {
-                // Without this AU's decoded duration, the sample clock cannot be
-                // advanced reliably until the next major sync establishes a base.
-                samples_since_major_sync = None;
-            }
-        }
-    }
-
+    let mut state = ClockState::default();
+    let access_units = ranges.into_iter().enumerate()
+        .map(|(index, au)| build_au_timing(item, index, au, &mut state))
+        .collect();
     TrueHdInternalPlayItemTiming {
         play_item_index: item.index,
         clip_id: item.clip_id.clone(),
