@@ -621,6 +621,76 @@ fn build_boundaries(items: &[VideoPlayItemDiagnostic]) -> Vec<VideoBoundaryDiagn
 /// Pre-demuxed video elementary streams keyed by (source path, PID, coding type).
 pub type VideoDemuxCache = HashMap<(String, u16, u8), (std::path::PathBuf, crate::DemuxReport)>;
 
+/// Incrementally builds playlist video timing while allowing each temporary
+/// elementary-stream spool to be deleted as soon as its clip has been probed.
+pub struct VideoTimingCollector {
+    cache: HashMap<(String, u16, u8), std::result::Result<ClipVideoProbe, String>>,
+    diagnostics: Vec<VideoPlayItemDiagnostic>,
+    playlist_start: i64,
+}
+
+impl VideoTimingCollector {
+    pub fn new(item_capacity: usize) -> Self {
+        Self {
+            cache: HashMap::new(),
+            diagnostics: Vec::with_capacity(item_capacity),
+            playlist_start: 0,
+        }
+    }
+
+    /// Add one PlayItem. If a shared-demux video spool is supplied, it is read
+    /// immediately and is no longer needed when this method returns. Repeated
+    /// references reuse the in-memory clip probe rather than reopening a spool.
+    pub fn push_item(
+        &mut self,
+        item: &crate::DiscPlayItemReport,
+        demuxed_es: Option<(&Path, &crate::DemuxReport)>,
+    ) {
+        let pids = &item.playlist_primary_video_pids;
+        let coding_types = &item.playlist_primary_video_coding_types;
+        let diagnostic = if pids.len() != 1 {
+            empty_item(item, pids.first().copied(), "primary_video_pid_ambiguous",
+                Some(format!("MPLS STN reports {} primary-video PIDs; expected exactly one", pids.len())), self.playlist_start)
+        } else if coding_types.len() != 1 {
+            empty_item(item, pids.first().copied(), "primary_video_codec_ambiguous",
+                Some(format!("MPLS STN reports {} primary-video coding types; expected exactly one", coding_types.len())), self.playlist_start)
+        } else {
+            let pid = pids[0];
+            let coding_type = coding_types[0];
+            let key = (item.stream_path.clone(), pid, coding_type);
+            let result = self.cache.entry(key).or_insert_with(|| {
+                if let Some((es_path, demux)) = demuxed_es {
+                    probe_clip_from_demuxed_es(
+                        Path::new(&item.stream_path), pid, coding_type, es_path, demux.clone(),
+                    ).map_err(|error| format!("{error:#}"))
+                } else {
+                    probe_clip(Path::new(&item.stream_path), pid, coding_type)
+                        .map_err(|error| format!("{error:#}"))
+                }
+            }).clone();
+            match result {
+                Ok(probe) => diagnostic_for_item(item, pid, &probe, self.playlist_start),
+                Err(error) => empty_item(item, Some(pid),
+                    if error.contains("No such file") || error.contains("not found") { "video_source_unavailable" } else { "native_video_parse_failed" },
+                    Some(error), self.playlist_start),
+            }
+        };
+        self.diagnostics.push(diagnostic);
+        let duration = i128::from(item.out_time_45khz.saturating_sub(item.in_time_45khz)) * 2 * 1_568;
+        self.playlist_start = self.playlist_start.saturating_add(i64::try_from(duration).unwrap_or(i64::MAX));
+    }
+
+    pub fn finish(self) -> VideoTimingReport {
+        let boundaries = build_boundaries(&self.diagnostics);
+        VideoTimingReport {
+            note: "Native Rust TS/PES demux and codec access-unit scan. A picture PTS is accepted only from the PES timestamp anchoring the first picture AU in that PES. When every progressive picture has its own anchor, each picture's natural duration is derived from the next picture PTS in presentation order; no fixed codec cadence or equal-spacing interpolation is required. The final source-clip picture's natural duration is inferred from the mean adjacent-picture PTS interval only when all observed intervals span no more than one 90 kHz tick; otherwise it remains unknown. The inferred natural end is kept distinct from its effective selected end clipped at MPLS OUT. At each PlayItem, the natural outgoing picture end is reported separately from its effective end clipped to the MPLS OUT endpoint; the incoming picture's playlist start is mapped from its clip-local PTS relative to IN. Boundary diagnostics therefore distinguish natural picture-interval gap/overlap from any gap after the playlist OUT endpoint. Interlaced/field picture structures, missing anchors, duplicate PTS and non-increasing presentation timestamps remain indeterminate. Detailed PES/AU byte ranges are exported only with --debug. PTS values are in 1/1568 of a 90 kHz tick; MPLS IN/OUT values are in 45 kHz ticks. Diagnostic only; remux and audio selection are unchanged.".to_owned(),
+            probe: "native Rust TS/PES demux + AVC/HEVC/MPEG-2 access-unit and picture-structure parser; adjacent-picture PTS duration inference".to_owned(),
+            play_items: self.diagnostics,
+            boundaries,
+        }
+    }
+}
+
 /// Probe failures are reported but do not abort audio reconstruction. Repeated clips are cached.
 pub fn collect(items: &[crate::DiscPlayItemReport]) -> VideoTimingReport {
     collect_with_demux_cache(items, &HashMap::new())
@@ -632,50 +702,15 @@ pub fn collect_with_demux_cache(
     items: &[crate::DiscPlayItemReport],
     demux_cache: &VideoDemuxCache,
 ) -> VideoTimingReport {
-    let mut cache: HashMap<(String, u16, u8), std::result::Result<ClipVideoProbe, String>> = HashMap::new();
-    let mut diagnostics = Vec::with_capacity(items.len());
-    let mut playlist_start = 0i64;
+    let mut collector = VideoTimingCollector::new(items.len());
     for item in items {
-        let pids = &item.playlist_primary_video_pids;
-        let coding_types = &item.playlist_primary_video_coding_types;
-        let diagnostic = if pids.len() != 1 {
-            empty_item(item, pids.first().copied(), "primary_video_pid_ambiguous",
-                Some(format!("MPLS STN reports {} primary-video PIDs; expected exactly one", pids.len())), playlist_start)
-        } else if coding_types.len() != 1 {
-            empty_item(item, pids.first().copied(), "primary_video_codec_ambiguous",
-                Some(format!("MPLS STN reports {} primary-video coding types; expected exactly one", coding_types.len())), playlist_start)
-        } else {
-            let pid = pids[0];
-            let coding_type = coding_types[0];
-            let key = (item.stream_path.clone(), pid, coding_type);
-            let result = cache.entry(key.clone()).or_insert_with(|| {
-                if let Some((es_path, demux)) = demux_cache.get(&key) {
-                    probe_clip_from_demuxed_es(
-                        Path::new(&item.stream_path), pid, coding_type, es_path, demux.clone(),
-                    ).map_err(|error| format!("{error:#}"))
-                } else {
-                    probe_clip(Path::new(&item.stream_path), pid, coding_type)
-                        .map_err(|error| format!("{error:#}"))
-                }
-            }).clone();
-            match result {
-                Ok(probe) => diagnostic_for_item(item, pid, &probe, playlist_start),
-                Err(error) => empty_item(item, Some(pid),
-                    if error.contains("No such file") || error.contains("not found") { "video_source_unavailable" } else { "native_video_parse_failed" },
-                    Some(error), playlist_start),
-            }
-        };
-        diagnostics.push(diagnostic);
-        let duration = i128::from(item.out_time_45khz.saturating_sub(item.in_time_45khz)) * 2 * 1_568;
-        playlist_start = playlist_start.saturating_add(i64::try_from(duration).unwrap_or(i64::MAX));
+        let selection = (item.playlist_primary_video_pids.len() == 1
+            && item.playlist_primary_video_coding_types.len() == 1)
+            .then(|| (item.playlist_primary_video_pids[0], item.playlist_primary_video_coding_types[0]));
+        let cached = selection.and_then(|(pid, coding)| demux_cache.get(&(item.stream_path.clone(), pid, coding)));
+        collector.push_item(item, cached.map(|(path, report)| (path.as_path(), report)));
     }
-    let boundaries = build_boundaries(&diagnostics);
-    VideoTimingReport {
-        note: "Native Rust TS/PES demux and codec access-unit scan. A picture PTS is accepted only from the PES timestamp anchoring the first picture AU in that PES. When every progressive picture has its own anchor, each picture's natural duration is derived from the next picture PTS in presentation order; no fixed codec cadence or equal-spacing interpolation is required. The final source-clip picture's natural duration is inferred from the mean adjacent-picture PTS interval only when all observed intervals span no more than one 90 kHz tick; otherwise it remains unknown. The inferred natural end is kept distinct from its effective selected end clipped at MPLS OUT. At each PlayItem, the natural outgoing picture end is reported separately from its effective end clipped to the MPLS OUT endpoint; the incoming picture's playlist start is mapped from its clip-local PTS relative to IN. Boundary diagnostics therefore distinguish natural picture-interval gap/overlap from any gap after the playlist OUT endpoint. Interlaced/field picture structures, missing anchors, duplicate PTS and non-increasing presentation timestamps remain indeterminate. Detailed PES/AU byte ranges are exported only with --debug. PTS values are in 1/1568 of a 90 kHz tick; MPLS IN/OUT values are in 45 kHz ticks. Diagnostic only; remux and audio selection are unchanged.".to_owned(),
-        probe: "native Rust TS/PES demux + AVC/HEVC/MPEG-2 access-unit and picture-structure parser; adjacent-picture PTS duration inference".to_owned(),
-        play_items: diagnostics,
-        boundaries,
-    }
+    collector.finish()
 }
 
 pub fn write_boundaries_csv(report: &VideoTimingReport, path: &Path) -> Result<()> {
