@@ -951,16 +951,17 @@ pub fn demux_pid_from_reader<R: Read>(
         // Advance by exactly one transport packet. EOF is valid only between
         // packets; a truncated final packet is reported as an I/O error.
         let mut first_byte = [0u8; 1];
-        match reader.read(&mut first_byte) {
-            Ok(0) => break,
-            Ok(_) => {
-                packet[0] = first_byte[0];
-                reader.read_exact(&mut packet[1..])
-                    .context("reading transport packet after initial packet")?;
+        let first_read = loop {
+            match reader.read(&mut first_byte) {
+                Ok(count) => break count,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error).context("reading transport stream"),
             }
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error).context("reading transport stream"),
-        }
+        };
+        if first_read == 0 { break; }
+        packet[0] = first_byte[0];
+        reader.read_exact(&mut packet[1..])
+            .context("reading transport packet after initial packet")?;
     }
     // A clip may end before the next PES start. The leading continuation
     // bytes are still valid elementary-stream data, even though no PES PTS can
