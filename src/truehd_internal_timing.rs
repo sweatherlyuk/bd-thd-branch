@@ -501,7 +501,7 @@ pub fn write_reports(
 ) -> Result<()> {
     anyhow::ensure!(items.len() == ranges.len(), "TrueHD internal timing item/range counts differ");
     anyhow::ensure!(items.len() == timelines.len(), "TrueHD internal timing item/timeline counts differ");
-    let mut writer = TrueHdInternalTimingWriter::new(json_path, aus_csv_path, boundaries_csv_path, true)?;
+    let mut writer = TrueHdInternalTimingWriter::new(json_path, aus_csv_path, boundaries_csv_path, false)?;
     for ((item, item_ranges), timeline) in items.iter().zip(ranges).zip(timelines) {
         writer.write_item(item, item_ranges, timeline)?;
     }
