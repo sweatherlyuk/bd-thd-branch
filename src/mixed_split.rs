@@ -355,18 +355,16 @@ fn split_mixed_clip_internal(
     // Keep the complete candidate list: the final validation below can reuse
     // it instead of running a second byte-by-byte AC-3 scan over the clip.
     let candidates = find_ac3_candidates(data, &[]);
-    let mut valid_ac3: Vec<Ac3Candidate> = candidates
-        .iter()
-        .filter(|candidate| candidate.crc_valid())
-        .cloned()
-        .collect();
-    valid_ac3.sort_by_key(|candidate| candidate.offset);
+    // Split by ownership rather than cloning every CRC-valid candidate into a
+    // second vector. The scanner emits candidates in source-offset order.
+    let (valid_ac3, unresolved_candidates): (Vec<Ac3Candidate>, Vec<Ac3Candidate>) =
+        candidates.into_iter().partition(Ac3Candidate::crc_valid);
 
     let mut filtered_file = tempfile::tempfile().context("creating filtered TrueHD payload spool")?;
     let mut filtered_len = 0usize;
     let mut runs = Vec::new();
     let mut ac3_bytes = Vec::new();
-    let mut ac3_frames = Vec::with_capacity(valid_ac3.len());
+    let mut ac3_frames = valid_ac3;
     let mut source_cursor = 0usize;
 
     for mut candidate in valid_ac3 {
@@ -676,38 +674,19 @@ fn split_mixed_clip_internal(
         frame.pts_90khz_subticks = assignment.pts_90khz_subticks;
     }
 
-    let truehd_ranges: Vec<(usize, usize)> = truehd_access_units
-        .iter()
-        .map(|au| (au.offset, au.offset + au.length))
-        .collect();
-    let valid_offsets: std::collections::HashSet<usize> =
-        ac3_frames.iter().map(|frame| frame.offset).collect();
-    // Reuse candidates from the initial scan. The old implementation called
-    // find_ac3_candidates() again here, scanning every source byte a second
-    // time (and re-running header/CRC checks). TrueHD ranges and candidates
-    // are both ordered, so a binary search identifies any AU overlap.
-    let unresolved = candidates
-        .iter()
-        .filter(|candidate| {
-            let candidate_end = candidate
-                .offset
-                .saturating_add(candidate.header.frame_size_bytes);
-            let range_index = truehd_ranges
-                .partition_point(|(_, range_end)| *range_end <= candidate.offset);
-            let overlaps_truehd = truehd_ranges
-                .get(range_index)
-                .map(|(range_start, range_end)| {
-                    candidate.offset < *range_end && candidate_end > *range_start
-                })
-                .unwrap_or(false);
-            !overlaps_truehd && !valid_offsets.contains(&candidate.offset)
-        })
-        .cloned()
-        .collect::<Vec<_>>();
+    // Only CRC-invalid candidates remain to be classified. Compare them with
+    // the already ordered TrueHD AU records directly; avoid materialising a
+    // second (start, end) index and a set of valid AC-3 offsets.
+    let unresolved = unresolved_candidates.into_iter().filter(|candidate| {
+        let candidate_end = candidate.offset.saturating_add(candidate.header.frame_size_bytes);
+        let range_index = truehd_access_units.partition_point(|au|
+            au.offset.saturating_add(au.length) <= candidate.offset);
+        !truehd_access_units.get(range_index).is_some_and(|au|
+            candidate.offset < au.offset.saturating_add(au.length) && candidate_end > au.offset)
+    }).count();
     ensure!(
-        unresolved.is_empty(),
-        "{} unclassified AC-3-like candidates remain outside the TrueHD AUs",
-        unresolved.len()
+        unresolved == 0,
+        "{unresolved} unclassified AC-3-like candidates remain outside the TrueHD AUs"
     );
 
     let truehd_pcm_samples = pcm_capture
