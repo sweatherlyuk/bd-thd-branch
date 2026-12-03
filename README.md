@@ -36,7 +36,7 @@ The expensive, high-volume reports are opt-in:
 
 The TrueHD internal timing CSV now writes one row per AU. Restart-header details are retained as JSON arrays in dedicated columns, so a major-sync AU with multiple restart headers is no longer rendered as several apparently duplicate rows. These options affect diagnostic output only; they do not affect AU selection or rewrite TrueHD timing fields.
 
-This command analyses the selected playlist without assembling audio output tracks. By default it generates compact reports only: video picture/PES timing, per-PlayItem audio timing summaries, TrueHD and AC-3 branch-boundary timing reports, TrueHD decoded PCM reports, AC-3 boundary PCM/CRC reports, and combined audio/video boundary reports. It does not create audio streams or Matroska v2 timecode sidecars. The same PCM duplicate-removal decisions are used by `process` and reported here.
+This command analyses the selected playlist without assembling audio output tracks. By default it generates compact reports only: video picture/PES timing, per-PlayItem audio timing summaries, TrueHD and AC-3 branch-boundary timing reports, TrueHD decoded PCM reports, AC-3 boundary PCM/CRC reports, and combined audio/video boundary reports. It does not create audio streams or Matroska v2 timecode sidecars. When the MPLS identifies a single primary-video PID/coding type, `diagnose` demultiplexes that PID together with the selected TrueHD PID in one M2TS packet pass; the extracted elementary streams are cached for repeated PlayItems referencing the same clip. TrueHD and its AC-3 core are still separated together from the audio elementary stream. The same PCM duplicate-removal decisions are used by `process` and reported here.
 
 ## TrueHD duplicate-removal strategy
 
