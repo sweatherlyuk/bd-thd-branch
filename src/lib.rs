@@ -817,42 +817,26 @@ pub struct DemuxReport {
 /// A caller may skip a disc-specific prefix at the start of each PES payload; the
 /// default is zero because this function does not guess at private Blu-ray framing.
 pub fn demux_pid(data: &[u8], pid: u16, pes_payload_prefix: usize) -> Result<(Vec<u8>, DemuxReport)> {
-    demux_pid_from_reader(std::io::Cursor::new(data), pid, pes_payload_prefix)
+    let mut elementary = Vec::new();
+    let report = demux_pid_to_writer(std::io::Cursor::new(data), pid, pes_payload_prefix, &mut elementary)?;
+    Ok((elementary, report))
 }
-
-/// Demultiplex one PID from a seek-free transport-stream reader.
-///
-/// Only one 188/192-byte transport packet is held at a time. The extracted
-/// elementary payload and its PES index remain available to downstream parsers,
-/// but the complete M2TS source is never duplicated in memory.
-pub fn demux_pid_from_reader<R: Read>(
-    mut reader: R,
-    pid: u16,
-    pes_payload_prefix: usize,
-) -> Result<(Vec<u8>, DemuxReport)> {
+pub fn demux_pid_to_writer<R: Read, W: Write>(mut reader: R, pid: u16, pes_payload_prefix: usize, output: &mut W) -> Result<DemuxReport> {
     ensure!(pid <= 0x1fff, "PID must be in 0..=0x1fff");
     let mut first = [0u8; 5];
     reader.read_exact(&mut first).context("reading initial transport packet bytes")?;
-    let packet_size = if first[4] == 0x47 { 192 }
-        else if first[0] == 0x47 { 188 }
-        else { bail!("input is not aligned to 188-byte TS or 192-byte M2TS packets") };
+    let packet_size = if first[4] == 0x47 { 192 } else if first[0] == 0x47 { 188 } else { bail!("input is not aligned to 188-byte TS or 192-byte M2TS packets") };
     let sync_offset = if packet_size == 192 { 4 } else { 0 };
     let mut packet = vec![0u8; packet_size];
     packet[..5].copy_from_slice(&first);
     reader.read_exact(&mut packet[5..]).context("reading first transport packet")?;
-
-    let mut elementary = Vec::new();
     let mut current_pes = Vec::new();
     let mut current_pts = None;
     let mut report = DemuxReport {
-        pid, packet_size, pes_packets: 0, elementary_bytes: 0,
-        continuity_errors: 0, transport_errors: 0,
-        leading_unanchored_bytes: 0, leading_unanchored_packets: 0,
-        leading_unanchored_elementary_start: None, leading_unanchored_elementary_end: None,
-        pts_90khz: Vec::new(), unwrapped_pts_90khz: Vec::new(), pes_segments: Vec::new(),
+        pid, packet_size, pes_packets: 0, elementary_bytes: 0, continuity_errors: 0, transport_errors: 0,
+        leading_unanchored_bytes: 0, leading_unanchored_packets: 0, leading_unanchored_elementary_start: None,
+        leading_unanchored_elementary_end: None, pts_90khz: Vec::new(), unwrapped_pts_90khz: Vec::new(), pes_segments: Vec::new(),
     };
-    let mut leading_unanchored = Vec::new();
-    let mut leading_unanchored_packets = 0usize;
     let mut seen_pusi = false;
     let mut last_cc: Option<u8> = None;
     let advance_packet = |reader: &mut R, packet: &mut Vec<u8>| -> Result<bool> {
@@ -866,13 +850,10 @@ pub fn demux_pid_from_reader<R: Read>(
         };
         if first_read == 0 { return Ok(false); }
         packet[0] = first_byte[0];
-        reader.read_exact(&mut packet[1..])
-            .context("reading transport packet after initial packet")?;
+        reader.read_exact(&mut packet[1..]).context("reading transport packet after initial packet")?;
         Ok(true)
     };
-
-    let flush = |pes: &mut Vec<u8>, out: &mut Vec<u8>, rep: &mut DemuxReport,
-                 prefix: usize, pts: &mut Option<u64>| -> Result<()> {
+    let flush = |pes: &mut Vec<u8>, out: &mut W, rep: &mut DemuxReport, prefix: usize, pts: &mut Option<u64>| -> Result<()> {
         if pes.is_empty() { return Ok(()); }
         ensure!(pes.len() >= 9, "truncated PES header for PID 0x{:04x}", rep.pid);
         ensure!(pes[0..3] == [0, 0, 1], "invalid PES start code for PID 0x{:04x}", rep.pid);
@@ -883,9 +864,10 @@ pub fn demux_pid_from_reader<R: Read>(
         ensure!(header_end <= usable_end, "PES packet length shorter than its header");
         let start = header_end.checked_add(prefix).context("PES prefix overflow")?;
         ensure!(start <= usable_end, "configured PES payload prefix exceeds payload length");
-        let elementary_start = out.len() as u64;
-        out.extend_from_slice(&pes[start..usable_end]);
-        let elementary_end = out.len() as u64;
+        let elementary_start = rep.elementary_bytes;
+        let payload = &pes[start..usable_end];
+        out.write_all(payload).context("writing demultiplexed elementary payload")?;
+        let elementary_end = elementary_start.checked_add(payload.len() as u64).context("elementary-stream byte count overflow")?;
         rep.pes_packets += 1;
         rep.elementary_bytes = elementary_end;
         let packet_pts = pts.take();
@@ -894,17 +876,13 @@ pub fn demux_pid_from_reader<R: Read>(
         pes.clear();
         Ok(())
     };
-
     loop {
         let ts = &packet[sync_offset..sync_offset + 188];
         ensure!(ts[0] == 0x47, "TS sync byte missing at packet {}", report.pes_packets);
         let tei = ts[1] & 0x80 != 0;
         let pusi = ts[1] & 0x40 != 0;
         let packet_pid = (((ts[1] & 0x1f) as u16) << 8) | ts[2] as u16;
-        if packet_pid != pid {
-            if !advance_packet(&mut reader, &mut packet)? { break; }
-            continue;
-        }
+        if packet_pid != pid { if !advance_packet(&mut reader, &mut packet)? { break; } continue; }
         if tei { report.transport_errors += 1; }
         let adaptation_control = (ts[3] >> 4) & 0x03;
         ensure!(adaptation_control != 0, "reserved adaptation_control on PID 0x{:04x}", pid);
@@ -916,79 +894,34 @@ pub fn demux_pid_from_reader<R: Read>(
             payload_pos = 5usize.checked_add(len).context("adaptation field overflow")?;
             ensure!(payload_pos <= 188, "adaptation field exceeds TS packet");
         }
-        if !has_payload || payload_pos == 188 {
-            if !advance_packet(&mut reader, &mut packet)? { break; }
-            continue;
-        }
-        if let Some(prev) = last_cc {
-            let expected = (prev + 1) & 0x0f;
-            if cc != expected { report.continuity_errors += 1; }
-        }
+        if !has_payload || payload_pos == 188 { if !advance_packet(&mut reader, &mut packet)? { break; } continue; }
+        if let Some(prev) = last_cc { let expected = (prev + 1) & 0x0f; if cc != expected { report.continuity_errors += 1; } }
         last_cc = Some(cc);
         let payload = &ts[payload_pos..];
-
         if pusi {
-            // A clip may begin in the middle of a PES packet. Its first TS
-            // packets then legitimately have PUSI=0, but their payload bytes
-            // still belong to the elementary stream. Preserve them without
-            // pretending that they have a PES header or an associated PTS.
-            if !seen_pusi {
-                if !leading_unanchored.is_empty() {
-                    let start = elementary.len() as u64;
-                    elementary.extend_from_slice(&leading_unanchored);
-                    let end = elementary.len() as u64;
-                    report.leading_unanchored_bytes = leading_unanchored.len();
-                    report.leading_unanchored_packets = leading_unanchored_packets;
-                    report.leading_unanchored_elementary_start = Some(start);
-                    report.leading_unanchored_elementary_end = Some(end);
-                }
-                leading_unanchored.clear();
-                seen_pusi = true;
-            }
-            flush(&mut current_pes, &mut elementary, &mut report, pes_payload_prefix, &mut current_pts)?;
-            ensure!(payload.len() >= 9 && payload[0..3] == [0, 0, 1],
-                "PID 0x{:04x} payload-unit-start is not a PES header", pid);
+            seen_pusi = true;
+            flush(&mut current_pes, output, &mut report, pes_payload_prefix, &mut current_pts)?;
+            ensure!(payload.len() >= 9 && payload[0..3] == [0, 0, 1], "PID 0x{:04x} payload-unit-start is not a PES header", pid);
             current_pes.extend_from_slice(payload);
             let flags = (payload[7] >> 6) & 0x03;
             if flags == 2 || flags == 3 {
                 ensure!(payload.len() >= 14, "truncated PES PTS");
                 let p = &payload[9..14];
-                let pts = (((p[0] as u64 >> 1) & 7) << 30)
-                    | ((p[1] as u64) << 22)
-                    | (((p[2] as u64 >> 1) & 0x7f) << 15)
-                    | ((p[3] as u64) << 7)
-                    | ((p[4] as u64 >> 1) & 0x7f);
-                current_pts = Some(pts);
+                current_pts = Some((((p[0] as u64 >> 1) & 7) << 30) | ((p[1] as u64) << 22)
+                    | (((p[2] as u64 >> 1) & 0x7f) << 15) | ((p[3] as u64) << 7) | ((p[4] as u64 >> 1) & 0x7f));
             }
         } else if !seen_pusi {
-            // Leading continuation payload has no recoverable PES header/PTS,
-            // but must remain in byte order for codec-level resynchronisation.
-            leading_unanchored.extend_from_slice(payload);
-            leading_unanchored_packets += 1;
-        } else if !current_pes.is_empty() {
-            current_pes.extend_from_slice(payload);
-        }
-
-        // Advance by exactly one transport packet. EOF is valid only between
-        // packets; a truncated final packet is reported as an I/O error.
+            if report.leading_unanchored_elementary_start.is_none() { report.leading_unanchored_elementary_start = Some(report.elementary_bytes); }
+            output.write_all(payload).context("writing leading unanchored elementary payload")?;
+            report.leading_unanchored_bytes = report.leading_unanchored_bytes.checked_add(payload.len()).context("leading unanchored byte count overflow")?;
+            report.leading_unanchored_packets += 1;
+            report.elementary_bytes = report.elementary_bytes.checked_add(payload.len() as u64).context("elementary-stream byte count overflow")?;
+            report.leading_unanchored_elementary_end = Some(report.elementary_bytes);
+        } else if !current_pes.is_empty() { current_pes.extend_from_slice(payload); }
         if !advance_packet(&mut reader, &mut packet)? { break; }
     }
-    // A clip may end before the next PES start. The leading continuation
-    // bytes are still valid elementary-stream data, even though no PES PTS can
-    // be associated with them. Keep them for codec-level resynchronisation.
-    if !seen_pusi && !leading_unanchored.is_empty() {
-        let start = elementary.len() as u64;
-        elementary.extend_from_slice(&leading_unanchored);
-        let end = elementary.len() as u64;
-        report.leading_unanchored_bytes = leading_unanchored.len();
-        report.leading_unanchored_packets = leading_unanchored_packets;
-        report.leading_unanchored_elementary_start = Some(start);
-        report.leading_unanchored_elementary_end = Some(end);
-        report.elementary_bytes = end;
-    }
-    flush(&mut current_pes, &mut elementary, &mut report, pes_payload_prefix, &mut current_pts)?;
-    ensure!(report.pes_packets > 0 || !elementary.is_empty(),
-        "no PES packets or leading elementary payload found for PID 0x{:04x}", pid);
+    flush(&mut current_pes, output, &mut report, pes_payload_prefix, &mut current_pts)?;
+    ensure!(report.pes_packets > 0 || report.leading_unanchored_bytes > 0, "no PES packets or leading elementary payload found for PID 0x{:04x}", pid);
     report.unwrapped_pts_90khz = crate::timing::unwrap_pts_33(&report.pts_90khz)?;
     let mut unwrapped_index = 0usize;
     for segment in &mut report.pes_segments {
@@ -997,6 +930,11 @@ pub fn demux_pid_from_reader<R: Read>(
             unwrapped_index += 1;
         }
     }
+    Ok(report)
+}
+pub fn demux_pid_from_reader<R: Read>(reader: R, pid: u16, pes_payload_prefix: usize) -> Result<(Vec<u8>, DemuxReport)> {
+    let mut elementary = Vec::new();
+    let report = demux_pid_to_writer(reader, pid, pes_payload_prefix, &mut elementary)?;
     Ok((elementary, report))
 }
 
@@ -1080,6 +1018,18 @@ mod tests {
                 serde_json::to_value(expected_report).unwrap()
             );
         }
+    }
+
+    #[test]
+    fn writer_demux_matches_the_in_memory_compatibility_api() {
+        let pid = 0x1100;
+        let pes = [0, 0, 1, 0xbd, 0, 7, 0x80, 0, 0, 0xf8, 0x72, 0x6f, 0xba];
+        let packet = make_test_ts_packet(pid, 0, true, &pes);
+        let (expected, expected_report) = demux_pid(&packet, pid, 0).unwrap();
+        let mut actual = Vec::new();
+        let actual_report = demux_pid_to_writer(std::io::Cursor::new(packet), pid, 0, &mut actual).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(serde_json::to_value(actual_report).unwrap(), serde_json::to_value(expected_report).unwrap());
     }
 
     #[test]

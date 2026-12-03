@@ -5,12 +5,13 @@
 //! validation run before the candidate elementary stream is published.
 
 use anyhow::{ensure, Context, Result};
+use memmap2::MmapOptions;
 use serde::{Deserialize, Serialize};
 use std::{fs, io::{BufReader, BufWriter, Read, Write}, path::Path};
 
 use crate::{
     ac3_timeline_from_frames, assemble_interleaved_track_to_writer, assemble_selected_track_to_writer, find_ac3_candidates,
-    repair_truehd_file, scan_disc_folder, split_mixed_clip_for_playitem, TrueHdStreamValidator,
+    repair_truehd_file, scan_disc_folder, split_mixed_clip_for_playitem_bounded, TrueHdStreamValidator,
     trim_playitem_timeline, truehd_timeline_from_frames, AssembledTrackReport,
     DiscScanReport, PlaylistFrameSelectionPlan, PlayItemFrameSelection,
     ConnectionPlanEntry, PTS_SUBTICKS_PER_TICK,
@@ -1311,10 +1312,19 @@ pub fn build_playlist_candidates(
             "PlayItem {} clip {} has {} corroborated TrueHD PIDs; refusing to guess",
             item.index, item.clip_id, item.matched_truehd_pids.len());
         let pid = item.matched_truehd_pids[0];
-        let m2ts = fs::File::open(&item.stream_path)
-            .with_context(|| format!("opening {}", item.stream_path))?;
-        let (es, demux_report) = crate::demux_pid_from_reader(BufReader::new(m2ts), pid, 0)
+        let m2ts = fs::File::open(&item.stream_path).with_context(|| format!("opening {}", item.stream_path))?;
+        let stem = format!("{:03}-clip-{}-pid-{:04x}", item.index, item.clip_id, pid);
+        let es_path = working_dir.join(format!("{stem}.es"));
+        let es_output = fs::File::create(&es_path).with_context(|| format!("creating temporary elementary payload {}", es_path.display()))?;
+        let mut es_writer = BufWriter::new(es_output);
+        let demux_report = crate::demux_pid_to_writer(BufReader::new(m2ts), pid, 0, &mut es_writer)
             .with_context(|| format!("demuxing PlayItem {} PID 0x{pid:04x}", item.index))?;
+        es_writer.flush().context("flushing temporary elementary payload")?;
+        drop(es_writer);
+        let es_file = fs::File::open(&es_path).with_context(|| format!("opening temporary elementary payload {}", es_path.display()))?;
+        // SAFETY: the elementary file is immutable while this mapping is alive.
+        let es = unsafe { MmapOptions::new().map(&es_file) }
+            .with_context(|| format!("memory-mapping temporary elementary payload {}", es_path.display()))?;
         ensure!(demux_report.pes_packets > 0,
             "PlayItem {} contains no PES packets for PID 0x{pid:04x}", item.index);
         ensure!(demux_report.continuity_errors == 0,
@@ -1324,15 +1334,11 @@ pub fn build_playlist_candidates(
             "PlayItem {} PID 0x{pid:04x} has {} transport error indicators",
             item.index, demux_report.transport_errors);
 
-        let stem = format!("{:03}-clip-{}-pid-{:04x}", item.index, item.clip_id, pid);
-        let es_path = working_dir.join(format!("{stem}.es"));
-        fs::write(&es_path, &es)
-            .with_context(|| format!("writing temporary elementary payload {}", es_path.display()))?;
-        let split = split_mixed_clip_for_playitem(
+        let split = split_mixed_clip_for_playitem_bounded(
             &es, &demux_report.pes_segments, item.in_time_45khz, item.out_time_45khz,
         ).with_context(|| format!("splitting mixed audio for PlayItem {}", item.index))?;
 
-        let has_ac3 = !split.ac3_bytes.is_empty();
+        let has_ac3 = !split.report.ac3_frames.is_empty();
         if let Some(previous) = ac3_presence {
             ensure!(previous == has_ac3,
                 "AC-3 core presence differs between PlayItems; refusing to assemble an incomplete playlist AC-3 track");
@@ -1642,6 +1648,12 @@ pub fn build_playlist_timing_diagnostics(
     crate::video_timing::write_pes_csv(&video_timing, &video_timing_pes_csv_path)?;
     crate::video_timing::write_access_units_csv(&video_timing, &video_timing_access_units_csv_path)?;
 
+    let temporary_working_directory = tempfile::Builder::new()
+        .prefix(".bd-thd-branch-diagnose-")
+        .tempdir_in(output_dir)
+        .context("creating temporary diagnostic working directory")?;
+    let working_dir = temporary_working_directory.path();
+
     let mut truehd_timelines = Vec::with_capacity(scan.items.len());
     let mut ac3_timelines = Vec::with_capacity(scan.items.len());
     let mut ac3_presence: Option<bool> = None;
@@ -1663,10 +1675,18 @@ pub fn build_playlist_timing_diagnostics(
             "PlayItem {} clip {} has {} corroborated TrueHD PIDs; refusing to guess",
             item.index, item.clip_id, item.matched_truehd_pids.len());
         let pid = item.matched_truehd_pids[0];
-        let m2ts = fs::File::open(&item.stream_path)
-            .with_context(|| format!("opening {}", item.stream_path))?;
-        let (es, demux_report) = crate::demux_pid_from_reader(BufReader::new(m2ts), pid, 0)
+        let m2ts = fs::File::open(&item.stream_path).with_context(|| format!("opening {}", item.stream_path))?;
+        let es_path = working_dir.join(format!("{:03}-clip-{}-pid-{:04x}.es", item.index, item.clip_id, pid));
+        let es_output = fs::File::create(&es_path).with_context(|| format!("creating temporary diagnostic payload {}", es_path.display()))?;
+        let mut es_writer = BufWriter::new(es_output);
+        let demux_report = crate::demux_pid_to_writer(BufReader::new(m2ts), pid, 0, &mut es_writer)
             .with_context(|| format!("demuxing PlayItem {} PID 0x{pid:04x}", item.index))?;
+        es_writer.flush().context("flushing temporary diagnostic payload")?;
+        drop(es_writer);
+        let es_file = fs::File::open(&es_path).with_context(|| format!("opening temporary diagnostic payload {}", es_path.display()))?;
+        // SAFETY: the elementary file is immutable while this mapping is alive.
+        let es = unsafe { MmapOptions::new().map(&es_file) }
+            .with_context(|| format!("memory-mapping temporary diagnostic payload {}", es_path.display()))?;
         ensure!(demux_report.pes_packets > 0,
             "PlayItem {} contains no PES packets for PID 0x{pid:04x}", item.index);
         ensure!(demux_report.continuity_errors == 0,

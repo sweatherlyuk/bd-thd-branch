@@ -5,7 +5,8 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, path::Path};
+use memmap2::MmapOptions;
+use std::{collections::HashMap, io::{Seek, SeekFrom, Write}, path::Path};
 
 const PTS_WRAP_SUBTICKS: i128 = (1i128 << 33) * 1_568;
 
@@ -254,10 +255,14 @@ fn probe_clip(path: &Path, pid: u16, coding_type: u8) -> Result<ClipVideoProbe> 
     let source_len = std::fs::metadata(path)
         .with_context(|| format!("reading video clip metadata {}", path.display()))?
         .len();
-    let file = std::fs::File::open(path)
-        .with_context(|| format!("opening video clip {}", path.display()))?;
-    let (es, demux) = crate::demux_pid_from_reader(std::io::BufReader::new(file), pid, 0)
+    let file = std::fs::File::open(path).with_context(|| format!("opening video clip {}", path.display()))?;
+    let mut es_file = tempfile::tempfile().context("creating temporary video elementary-stream spool")?;
+    let demux = crate::demux_pid_to_writer(std::io::BufReader::new(file), pid, 0, &mut es_file)
         .with_context(|| format!("native streaming TS/PES demux of video PID 0x{pid:04x}"))?;
+    es_file.flush().context("flushing temporary video elementary-stream spool")?;
+    es_file.seek(SeekFrom::Start(0)).context("rewinding temporary video elementary-stream spool")?;
+    // SAFETY: the temporary file is no longer being written while the mapping is alive.
+    let es = unsafe { MmapOptions::new().map(&es_file) }.context("memory-mapping temporary video elementary-stream spool")?;
     let ranges = access_units(&es, codec);
     let timing = crate::native_video::codec_timing(&es, codec);
 

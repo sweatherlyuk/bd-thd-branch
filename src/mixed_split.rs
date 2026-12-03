@@ -5,6 +5,7 @@
 //! TrueHD AU sequence, failing closed on unknown bytes or parser resynchronisation.
 
 use anyhow::{ensure, Context, Result};
+use std::io::{Read, Seek, SeekFrom, Write};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -12,6 +13,7 @@ use crate::{
     frame_duration_90khz_subticks, PesSegment,
 };
 use truehd::process::{decode::Decoder, parse::Parser};
+use truehd::utils::errors::ExtractError;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MixedClipSplitReport {
@@ -154,26 +156,15 @@ fn valid_pcm_samples(pcm_data: &[[i32; 16]], sample_length: usize) -> Result<&[[
     ensure!(
         sample_length <= pcm_data.len(),
         "decoded sample_length {} exceeds PCM buffer capacity {}",
-        sample_length,
-        pcm_data.len()
-    );
-    Ok(&pcm_data[..sample_length])
+      fn append_kept<W: Write>(source: &[u8], start: usize, end: usize, filtered: &mut W, filtered_len: &mut usize, runs: &mut Vec<KeptRun>) -> Result<()> {
+    if start >= end { return Ok(()); }
+    let filtered_start = *filtered_len;
+    filtered.write_all(&source[start..end]).context("writing filtered TrueHD payload spool")?;
+    *filtered_len = (*filtered_len).checked_add(end - start).context("filtered TrueHD payload length overflow")?;
+    runs.push(KeptRun { filtered_start, original_start: start, length: end - start });
+    Ok(())
 }
-
-fn append_kept(
-    source: &[u8],
-    start: usize,
-    end: usize,
-    filtered: &mut Vec<u8>,
-    runs: &mut Vec<KeptRun>,
-) {
-    if start >= end {
-        return;
-    }
-    let filtered_start = filtered.len();
-    filtered.extend_from_slice(&source[start..end]);
-    runs.push(KeptRun {
-        filtered_start,
+iltered_start,
         original_start: start,
         length: end - start,
     });
@@ -287,7 +278,7 @@ impl PcmBoundaryCapture {
 /// trim PlayItem IN/OUT points, apply seamless-branch selection, or repair restart
 /// headers/lossless checks. Callers must not concatenate its per-clip outputs.
 pub fn split_mixed_clip(data: &[u8], pes_segments: &[PesSegment]) -> Result<MixedClipSplit> {
-    split_mixed_clip_internal(data, pes_segments, None)
+    split_mixed_clip_internal(data, pes_segments, None, true)
 }
 
 /// Split a PlayItem payload and retain full PCM only for the two AUs at each
@@ -300,13 +291,23 @@ pub fn split_mixed_clip_for_playitem(
     out_time_45khz: u64,
 ) -> Result<MixedClipSplit> {
     ensure!(out_time_45khz > in_time_45khz, "PlayItem OUT must be after IN");
-    split_mixed_clip_internal(data, pes_segments, Some((in_time_45khz, out_time_45khz)))
+    split_mixed_clip_internal(data, pes_segments, Some((in_time_45khz, out_time_45khz)), true)
 }
+
+/// PlayItem split variant for production. Compressed payload bytes remain in
+/// the source spool and are addressed by source offsets; only metadata and edge
+/// PCM evidence are retained in memory.
+pub fn split_mixed_clip_for_playitem_bounded(data: &[u8], pes_segments: &[PesSegment], in_time_45khz: u64, out_time_45khz: u64) -> Result<MixedClipSplit> {
+    ensure!(out_time_45khz > in_time_45khz, "PlayItem OUT must be after IN");
+    split_mixed_clip_internal(data, pes_segments, Some((in_time_45khz, out_time_45khz)), false)
+}
+
 
 fn split_mixed_clip_internal(
     data: &[u8],
     pes_segments: &[PesSegment],
     pcm_window: Option<(u64, u64)>,
+    retain_payload_bytes: bool,
 ) -> Result<MixedClipSplit> {
     use truehd::process::extract::Extractor;
 
@@ -320,7 +321,8 @@ fn split_mixed_clip_internal(
         .collect();
     valid_ac3.sort_by_key(|candidate| candidate.offset);
 
-    let mut filtered = Vec::with_capacity(data.len());
+    let mut filtered_file = tempfile::tempfile().context("creating filtered TrueHD payload spool")?;
+    let mut filtered_len = 0usize;
     let mut runs = Vec::new();
     let mut ac3_bytes = Vec::new();
     let mut ac3_frames = Vec::with_capacity(valid_ac3.len());
@@ -333,26 +335,24 @@ fn split_mixed_clip_internal(
             .context("AC-3 frame end overflow")?;
         ensure!(candidate.offset >= source_cursor, "overlapping AC-3 candidates");
         ensure!(end <= data.len(), "AC-3 candidate exceeds source payload");
-        append_kept(data, source_cursor, candidate.offset, &mut filtered, &mut runs);
+        append_kept(data, source_cursor, candidate.offset, &mut filtered_file, &mut filtered_len, &mut runs)?;
         let (pts, unwrapped) = pes_timing(pes_segments, candidate.offset);
         candidate.containing_pes_pts_90khz = pts;
         candidate.containing_pes_unwrapped_pts_90khz = unwrapped;
-        ac3_bytes.extend_from_slice(&data[candidate.offset..end]);
+        if retain_payload_bytes { ac3_bytes.extend_from_slice(&data[candidate.offset..end]); }
         ac3_frames.push(candidate);
         source_cursor = end;
     }
-    append_kept(data, source_cursor, data.len(), &mut filtered, &mut runs);
+    append_kept(data, source_cursor, data.len(), &mut filtered_file, &mut filtered_len, &mut runs)?;
 
-    let timestamp_prefix_bytes = if filtered.len() >= 16
-        && filtered[0] == 0x01
-        && filtered[1] == 0x10
-        && filtered[14] == 0x80
-        && filtered[15] == 0
-    {
-        16
-    } else {
-        0
-    };
+    filtered_file.flush().context("flushing filtered TrueHD payload spool")?;
+    let timestamp_prefix_bytes = if filtered_len >= 16 {
+        filtered_file.seek(SeekFrom::Start(0)).context("rewinding filtered TrueHD payload spool")?;
+        let mut prefix = [0u8; 16];
+        filtered_file.read_exact(&mut prefix).context("reading filtered TrueHD timestamp prefix")?;
+        if prefix[0] == 0x01 && prefix[1] == 0x10 && prefix[14] == 0x80 && prefix[15] == 0 { 16 } else { 0 }
+    } else { 0 };
+    filtered_file.seek(SeekFrom::Start(0)).context("rewinding filtered TrueHD payload spool for extraction")?;
 
     // Extract, parse and decode in one pass. Previously inspect_truehd()
     // traversed and decoded the whole filtered stream, then a second Extractor
@@ -361,7 +361,7 @@ fn split_mixed_clip_internal(
     let mut extractor = Extractor::default();
     let mut parser = Parser::default();
     let mut decoder = Decoder::default();
-    extractor.push_bytes(&filtered);
+    // Feed fixed-size chunks; the extractor retains only a partial AU and sync-search tail.
     let mut truehd_bytes = Vec::new();
     let mut truehd_access_units = Vec::new();
     let mut pcm_capture = pcm_window.map(|(in_time, out_time)|
@@ -384,19 +384,29 @@ fn split_mixed_clip_internal(
         .map(|segment| segment.elementary_start as usize)
         .unwrap_or(0);
 
-    for extracted in extractor {
-        let frame = match extracted {
-            Ok(frame) => frame,
-            Err(_) => {
-                extractor_errors += 1;
-                continue;
-            }
-        };
+    let mut filtered_reader = filtered_file;
+    let mut filtered_read = 0usize;
+    let mut input_buffer = [0u8; 64 * 1024];
+    loop {
+        let count = filtered_reader.read(&mut input_buffer).context("reading filtered TrueHD payload spool")?;
+        if count == 0 { break; }
+        filtered_read = filtered_read.checked_add(count).context("filtered TrueHD input byte count overflow")?;
+        extractor.push_bytes(&input_buffer[..count]);
+        loop {
+            let frame = match extractor.next() {
+                Some(Ok(frame)) => frame,
+                Some(Err(ExtractError::InsufficientData)) => {
+                    if filtered_read == filtered_len { extractor_errors += 1; }
+                    break;
+                }
+                Some(Err(_)) => { extractor_errors += 1; continue; }
+                None => break,
+            };
         let filtered_start = frame.offset as usize;
         let filtered_end = filtered_start
             .checked_add(frame.data.len())
             .context("TrueHD AU end overflow")?;
-        ensure!(filtered_end <= filtered.len(), "TrueHD AU exceeds filtered payload");
+        ensure!(filtered_end <= filtered_len, "TrueHD AU exceeds filtered payload");
         let source_start = original_offset(&runs, filtered_start)
             .context("cannot map TrueHD AU start back to source payload")?;
         if truehd_access_units.is_empty() && filtered_start > expected_filtered_offset {
@@ -576,15 +586,16 @@ fn split_mixed_clip_internal(
             pcm_tail_local_delta_count,
             pcm_channel_count,
         });
-        truehd_bytes.extend_from_slice(&frame.data);
+        if retain_payload_bytes { truehd_bytes.extend_from_slice(&frame.data); }
         expected_filtered_offset = filtered_end;
+        }
     }
 
     ensure!(!truehd_access_units.is_empty(), "no TrueHD access units were extracted");
     ensure!(
-        expected_filtered_offset == filtered.len(),
+        expected_filtered_offset == filtered_len,
         "{} trailing/unclassified bytes remain after the final TrueHD AU",
-        filtered.len().saturating_sub(expected_filtered_offset)
+        filtered_len.saturating_sub(expected_filtered_offset)
     );
 
     let truehd_offsets: Vec<usize> = truehd_access_units.iter().map(|frame| frame.offset).collect();
@@ -671,6 +682,18 @@ fn split_mixed_clip_internal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_playitem_split_matches_legacy_analysis_without_payload_copies() {
+        let source = truehd::process::EXAMPLE_DATA;
+        let segments: [PesSegment; 0] = [];
+        let expected = split_mixed_clip_for_playitem(source, &segments, 0, 100).unwrap();
+        let actual = split_mixed_clip_for_playitem_bounded(source, &segments, 0, 100).unwrap();
+        assert_eq!(actual.report, expected.report);
+        assert_eq!(actual.truehd_pcm_samples, expected.truehd_pcm_samples);
+        assert!(actual.truehd_bytes.is_empty());
+        assert!(actual.ac3_bytes.is_empty());
+    }
 
     #[test]
     fn resynchronises_after_a_truncated_truehd_au_in_leading_unanchored_prefix() {
