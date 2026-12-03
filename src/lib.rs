@@ -791,9 +791,9 @@ pub struct PesSegment {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LeadingUnanchoredPacket {
-    /// Zero-based transport-packet index in the source M2TS file.
+    /// Zero-based transport-packet index in the logical input stream (source segments in order).
     pub source_packet_index: u64,
-    /// Byte offset of the complete source packet from the start of the M2TS/TS file.
+    /// Byte offset of the complete packet in the logical concatenated transport stream.
     pub source_packet_byte_offset: u64,
     /// Payload start offset relative to the complete source packet.
     pub payload_offset_in_packet: usize,
