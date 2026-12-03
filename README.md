@@ -50,6 +50,7 @@ The command resolves the selected PlayItem's clip and requires exactly one TrueH
 
 - The first 64 KiB and final 256 KiB of the raw, unmodified elementary-stream payload.
 - The final 351 raw elementary-stream bytes as a separate convenience sample.
+- A separate copy of any leading unanchored payload (also included in the first-64-KiB fragment), plus per-packet source M2TS byte offsets, payload offsets/lengths and elementary-stream coordinate ranges.
 - PES payload boundaries and associated PTS values in elementary-stream byte coordinates.
 - The complete demux report and metadata identifying the playlist, PlayItem, clip, PID, source file, and transport counters.
 
