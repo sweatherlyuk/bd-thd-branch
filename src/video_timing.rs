@@ -251,6 +251,9 @@ fn probe_clip(path: &Path, pid: u16, coding_type: u8) -> Result<ClipVideoProbe> 
         0x24 => VideoCodec::Hevc,
         other => anyhow::bail!("unsupported MPLS primary-video coding_type 0x{other:02x}"),
     };
+    let source_len = std::fs::metadata(path)
+        .with_context(|| format!("reading video clip metadata {}", path.display()))?
+        .len();
     let file = std::fs::File::open(path)
         .with_context(|| format!("opening video clip {}", path.display()))?;
     let (es, demux) = crate::demux_pid_from_reader(std::io::BufReader::new(file), pid, 0)
@@ -349,7 +352,7 @@ fn probe_clip(path: &Path, pid: u16, coding_type: u8) -> Result<ClipVideoProbe> 
         } else { None },
         codec_timing_provenance: timing.provenance.clone(),
         whole_clip_access_unit_count: ranges.len() as u64,
-        ts_packet_count: (bytes.len() / demux.packet_size) as u64,
+        ts_packet_count: source_len / demux.packet_size as u64,
         pes_count: demux.pes_packets,
         pes_timestamps: demux.pes_segments.iter().enumerate().map(|(index, segment)| VideoPesTimestamp {
             pes_index: index,
