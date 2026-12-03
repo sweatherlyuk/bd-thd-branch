@@ -77,7 +77,7 @@ fn signed_modular_delta(actual: u16, expected: u16) -> i32 {
 
 fn build_item(
     item: &DiscPlayItemReport,
-    ranges: &[TrueHdRange],
+    ranges: Vec<TrueHdRange>,
 ) -> TrueHdInternalPlayItemTiming {
     let mut previous_input: Option<u16> = None;
     let mut previous_samples: Option<usize> = None;
@@ -85,7 +85,7 @@ fn build_item(
     let mut samples_since_major_sync: Option<u64> = None;
     let mut access_units = Vec::with_capacity(ranges.len());
 
-    for (index, au) in ranges.iter().enumerate() {
+    for (index, au) in ranges.into_iter().enumerate() {
         let input_delta = au.input_timing_16.zip(previous_input)
             .map(|(current, previous)| current.wrapping_sub(previous));
         let input_delta_minus_expected = input_delta.zip(previous_samples)
@@ -125,12 +125,12 @@ fn build_item(
             samples_since_major_sync,
             expected_output_timing_16: expected_output,
             expected_output_minus_input_mod_65536: output_minus_input,
-            restart_output_timings: au.restart_output_timings.clone(),
+            restart_output_timings: au.restart_output_timings,
             restart_output_delta_mod_65536: restart_deltas_mod,
             restart_output_delta_from_expected: restart_deltas,
             parser_branch_advance_samples: au.parser_branch_advance_samples,
             parser_branch_valid: au.parser_branch_valid,
-            parser_branch_failed_conditions: au.parser_branch_failed_conditions.clone(),
+            parser_branch_failed_conditions: au.parser_branch_failed_conditions,
             branch_point_candidate,
         });
 
@@ -227,7 +227,7 @@ fn build_boundary(
 
 pub fn build(
     items: &[DiscPlayItemReport],
-    ranges: &[Vec<TrueHdRange>],
+    ranges: Vec<Vec<TrueHdRange>>,
     timelines: &[PlayItemAudioTimeline],
     plan: &PlaylistFrameSelectionPlan,
 ) -> Result<TrueHdInternalTimingReport> {
@@ -372,7 +372,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let report = build_item(&item, &ranges);
+        let report = build_item(&item, ranges);
         assert_eq!(report.access_units[1].input_delta_mod_65536, Some(40));
         assert_eq!(report.access_units[1].input_delta_minus_expected_samples, Some(0));
         assert_eq!(report.access_units[1].expected_output_timing_16, Some(0x0020));
