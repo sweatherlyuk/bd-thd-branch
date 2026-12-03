@@ -325,35 +325,48 @@ fn write_boundary_csv_rows(rows: &[TrueHdInternalBoundaryTiming], path: &Path) -
 /// Stream the per-AU JSON and CSV diagnostics as each AU is consumed. Only the
 /// first and outgoing-penultimate records per PlayItem are retained for the
 /// small cross-PlayItem boundary report.
-pub fn write_reports(
-    items: &[DiscPlayItemReport],
-    ranges: Vec<Vec<TrueHdRange>>,
-    timelines: &[PlayItemAudioTimeline],
-    plan: &PlaylistFrameSelectionPlan,
-    json_path: &Path,
-    aus_csv_path: &Path,
-    boundaries_csv_path: &Path,
-) -> Result<()> {
-    anyhow::ensure!(items.len() == ranges.len(), "TrueHD internal timing item/range counts differ");
-    anyhow::ensure!(items.len() == timelines.len(), "TrueHD internal timing item/timeline counts differ");
+pub struct TrueHdInternalTimingWriter {
+    json: BufWriter<std::fs::File>,
+    csv: BufWriter<std::fs::File>,
+    boundary_items: Vec<TrueHdInternalPlayItemTiming>,
+    items_written: usize,
+    json_path: std::path::PathBuf,
+    csv_path: std::path::PathBuf,
+    boundaries_csv_path: std::path::PathBuf,
+}
 
-    let json_file = std::fs::File::create(json_path)
-        .with_context(|| format!("creating {}", json_path.display()))?;
-    let mut json = BufWriter::new(json_file);
-    let csv_file = std::fs::File::create(aus_csv_path)
-        .with_context(|| format!("creating {}", aus_csv_path.display()))?;
-    let mut csv = BufWriter::new(csv_file);
-    writeln!(csv, "play_item_index,clip_id,access_unit_index,source_offset,byte_length,major_sync,input_timing_16,input_delta_mod_65536,expected_input_delta_samples,input_delta_minus_expected_samples,decoded_samples,sample_rate_hz,major_sync_output_timing_16,samples_since_major_sync,expected_output_timing_16,expected_output_minus_input_mod_65536,restart_output_timing_16,restart_output_delta_mod_65536,restart_output_delta_signed_from_expected,parser_branch_advance_samples,parser_branch_valid,parser_branch_failed_conditions,branch_point_candidate")?;
+impl TrueHdInternalTimingWriter {
+    pub fn new(json_path: &Path, aus_csv_path: &Path, boundaries_csv_path: &Path) -> Result<Self> {
+        let json_file = std::fs::File::create(json_path)
+            .with_context(|| format!("creating {}", json_path.display()))?;
+        let mut json = BufWriter::new(json_file);
+        write!(json, "{{\n  \"note\": {},\n  \"clock_width_bits\": 16,\n  \"play_items\": [",
+            serde_json::to_string(INTERNAL_TIMING_NOTE)?)?;
 
-    write!(json, "{{\n  \"note\": {},\n  \"clock_width_bits\": 16,\n  \"play_items\": [",
-        serde_json::to_string(INTERNAL_TIMING_NOTE)?)?;
+        let csv_file = std::fs::File::create(aus_csv_path)
+            .with_context(|| format!("creating {}", aus_csv_path.display()))?;
+        let mut csv = BufWriter::new(csv_file);
+        writeln!(csv, "play_item_index,clip_id,access_unit_index,source_offset,byte_length,major_sync,input_timing_16,input_delta_mod_65536,expected_input_delta_samples,input_delta_minus_expected_samples,decoded_samples,sample_rate_hz,major_sync_output_timing_16,samples_since_major_sync,expected_output_timing_16,expected_output_minus_input_mod_65536,restart_output_timing_16,restart_output_delta_mod_65536,restart_output_delta_signed_from_expected,parser_branch_advance_samples,parser_branch_valid,parser_branch_failed_conditions,branch_point_candidate")?;
 
-    let mut boundary_items = Vec::with_capacity(items.len());
-    for (item_index, ((item, item_ranges), timeline)) in
-        items.iter().zip(ranges).zip(timelines).enumerate()
-    {
-        if item_index > 0 { write!(json, ",")?; }
-        write!(json, "\n    {{\"play_item_index\":{},\"clip_id\":{},\"access_units\":[",
+        Ok(Self {
+            json,
+            csv,
+            boundary_items: Vec::new(),
+            items_written: 0,
+            json_path: json_path.to_owned(),
+            csv_path: aus_csv_path.to_owned(),
+            boundaries_csv_path: boundaries_csv_path.to_owned(),
+        })
+    }
+
+    pub fn write_item(
+        &mut self,
+        item: &DiscPlayItemReport,
+        ranges: Vec<TrueHdRange>,
+        timeline: &PlayItemAudioTimeline,
+    ) -> Result<()> {
+        if self.items_written > 0 { write!(self.json, ",")?; }
+        write!(self.json, "\n    {{\"play_item_index\":{},\"clip_id\":{},\"access_units\":[",
             item.index, serde_json::to_string(&item.clip_id)?)?;
 
         let outgoing_previous_offset = timeline.frames.len().checked_sub(2)
@@ -367,13 +380,13 @@ pub fn write_reports(
         };
         let mut state = ClockState::default();
 
-        for (au_index, au) in item_ranges.into_iter().enumerate() {
+        for (au_index, au) in ranges.into_iter().enumerate() {
             let record = build_au_timing(item, au_index, au, &mut state);
-            if au_index > 0 { write!(json, ",")?; }
-            write!(json, "\n      ")?;
-            serde_json::to_writer_pretty(&mut json, &record)
+            if au_index > 0 { write!(self.json, ",")?; }
+            write!(self.json, "\n      ")?;
+            serde_json::to_writer_pretty(&mut self.json, &record)
                 .with_context(|| format!("serializing TrueHD AU {} for PlayItem {}", au_index, item.index))?;
-            write_au_csv_row(&mut csv, &record)?;
+            write_au_csv_row(&mut self.csv, &record)?;
             let source_offset = record.source_offset as u64;
             if outgoing_previous_offset == Some(source_offset)
                 || incoming_first_offset == Some(source_offset)
@@ -381,32 +394,62 @@ pub fn write_reports(
                 boundary_item.access_units.push(record);
             }
         }
-        write!(json, "]}}")?;
-        boundary_items.push(boundary_item);
+        write!(self.json, "]}}")?;
+        self.boundary_items.push(boundary_item);
+        self.items_written += 1;
+        Ok(())
     }
 
-    let mut boundaries = Vec::with_capacity(plan.connections.len());
-    for connection in &plan.connections {
-        let outgoing_index = connection.outgoing_play_item.checked_sub(1)
-            .context("invalid outgoing PlayItem in TrueHD internal timing connection")?;
-        let incoming_index = connection.incoming_play_item.checked_sub(1)
-            .context("invalid incoming PlayItem in TrueHD internal timing connection")?;
-        boundaries.push(build_boundary(
-            boundary_items.get(outgoing_index).context("outgoing internal timing item missing")?,
-            boundary_items.get(incoming_index).context("incoming internal timing item missing")?,
-            timelines.get(outgoing_index).context("outgoing internal timing timeline missing")?,
-            timelines.get(incoming_index).context("incoming internal timing timeline missing")?,
-            outgoing_index,
-            incoming_index,
-        ));
-    }
+    pub fn finish(
+        mut self,
+        plan: &PlaylistFrameSelectionPlan,
+        timelines: &[PlayItemAudioTimeline],
+    ) -> Result<()> {
+        anyhow::ensure!(self.boundary_items.len() == timelines.len(),
+            "TrueHD internal timing item/timeline counts differ");
+        let mut boundaries = Vec::with_capacity(plan.connections.len());
+        for connection in &plan.connections {
+            let outgoing_index = connection.outgoing_play_item.checked_sub(1)
+                .context("invalid outgoing PlayItem in TrueHD internal timing connection")?;
+            let incoming_index = connection.incoming_play_item.checked_sub(1)
+                .context("invalid incoming PlayItem in TrueHD internal timing connection")?;
+            boundaries.push(build_boundary(
+                self.boundary_items.get(outgoing_index).context("outgoing internal timing item missing")?,
+                self.boundary_items.get(incoming_index).context("incoming internal timing item missing")?,
+                timelines.get(outgoing_index).context("outgoing internal timing timeline missing")?,
+                timelines.get(incoming_index).context("incoming internal timing timeline missing")?,
+                outgoing_index,
+                incoming_index,
+            ));
+        }
 
-    write!(json, "\n  ],\n  \"boundaries\": ")?;
-    serde_json::to_writer_pretty(&mut json, &boundaries)?;
-    writeln!(json, "\n}}")?;
-    json.flush().with_context(|| format!("flushing {}", json_path.display()))?;
-    csv.flush().with_context(|| format!("flushing {}", aus_csv_path.display()))?;
-    write_boundary_csv_rows(&boundaries, boundaries_csv_path)
+        write!(self.json, "\n  ],\n  \"boundaries\": ")?;
+        serde_json::to_writer_pretty(&mut self.json, &boundaries)?;
+        writeln!(self.json, "\n}}")?;
+        self.json.flush().with_context(|| format!("flushing {}", self.json_path.display()))?;
+        self.csv.flush().with_context(|| format!("flushing {}", self.csv_path.display()))?;
+        write_boundary_csv_rows(&boundaries, &self.boundaries_csv_path)
+    }
+}
+
+/// Convenience wrapper for callers that already hold all PlayItem ranges. The
+/// playlist diagnostic path uses the writer directly while each PlayItem is split.
+pub fn write_reports(
+    items: &[DiscPlayItemReport],
+    ranges: Vec<Vec<TrueHdRange>>,
+    timelines: &[PlayItemAudioTimeline],
+    plan: &PlaylistFrameSelectionPlan,
+    json_path: &Path,
+    aus_csv_path: &Path,
+    boundaries_csv_path: &Path,
+) -> Result<()> {
+    anyhow::ensure!(items.len() == ranges.len(), "TrueHD internal timing item/range counts differ");
+    anyhow::ensure!(items.len() == timelines.len(), "TrueHD internal timing item/timeline counts differ");
+    let mut writer = TrueHdInternalTimingWriter::new(json_path, aus_csv_path, boundaries_csv_path)?;
+    for ((item, item_ranges), timeline) in items.iter().zip(ranges).zip(timelines) {
+        writer.write_item(item, item_ranges, timeline)?;
+    }
+    writer.finish(plan, timelines)
 }
 
 pub fn write_aus_csv(report: &TrueHdInternalTimingReport, path: &Path) -> Result<()> {
