@@ -1197,6 +1197,48 @@ mod tests {
     }
 
     #[test]
+    fn two_pid_demux_matches_independent_single_pid_demuxes() {
+        let audio_pid = 0x1100;
+        let video_pid = 0x1011;
+        let audio_payload = [0xf8, 0x72, 0x6f, 0xba, 0x01, 0x02];
+        let video_payload = [0x00, 0x00, 0x01, 0x65, 0xaa, 0xbb, 0xcc];
+        let audio_pes = [
+            0, 0, 1, 0xbd, 0, 9, 0x80, 0, 0,
+            audio_payload[0], audio_payload[1], audio_payload[2],
+            audio_payload[3], audio_payload[4], audio_payload[5],
+        ];
+        let video_pes = [
+            0, 0, 1, 0xe0, 0, 10, 0x80, 0, 0,
+            video_payload[0], video_payload[1], video_payload[2],
+            video_payload[3], video_payload[4], video_payload[5], video_payload[6],
+        ];
+        let mut transport_stream = make_test_ts_packet(audio_pid, 0, true, &audio_pes);
+        transport_stream.extend_from_slice(&make_test_ts_packet(video_pid, 0, true, &video_pes));
+
+        let (expected_audio, expected_audio_report) =
+            demux_pid(&transport_stream, audio_pid, 0).unwrap();
+        let (expected_video, expected_video_report) =
+            demux_pid(&transport_stream, video_pid, 0).unwrap();
+        let mut actual_audio = Vec::new();
+        let mut actual_video = Vec::new();
+        let (actual_audio_report, actual_video_report) = demux_two_pids_to_writers(
+            std::io::Cursor::new(transport_stream),
+            audio_pid, video_pid, 0, 0, &mut actual_audio, &mut actual_video,
+        ).unwrap();
+
+        assert_eq!(actual_audio, expected_audio);
+        assert_eq!(actual_video, expected_video);
+        assert_eq!(
+            serde_json::to_value(actual_audio_report).unwrap(),
+            serde_json::to_value(expected_audio_report).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(actual_video_report).unwrap(),
+            serde_json::to_value(expected_video_report).unwrap()
+        );
+    }
+
+    #[test]
     fn streaming_demux_matches_slice_demux_for_ts_and_m2ts_packets() {
         let pid = 0x1100;
         let pes = [0, 0, 1, 0xbd, 0, 7, 0x80, 0, 0, 0xf8, 0x72, 0x6f, 0xba];
