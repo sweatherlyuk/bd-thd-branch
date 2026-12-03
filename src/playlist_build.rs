@@ -1655,6 +1655,17 @@ pub fn build_playlist_timing_diagnostics(
     playlist: &Path,
     output_dir: &Path,
 ) -> Result<PlaylistTimingReport> {
+    build_playlist_timing_diagnostics_with_options(disc_root, playlist, output_dir, false)
+}
+
+/// Collect playlist timing diagnostics, optionally including every TrueHD AU's
+/// internal clock metadata in the JSON and CSV reports.
+pub fn build_playlist_timing_diagnostics_with_options(
+    disc_root: &Path,
+    playlist: &Path,
+    output_dir: &Path,
+    full_truehd_internal_timing: bool,
+) -> Result<PlaylistTimingReport> {
     let scan = scan_disc_folder(disc_root, playlist)?;
     fs::create_dir_all(output_dir)
         .with_context(|| format!("creating timing output directory {}", output_dir.display()))?;
@@ -1689,6 +1700,7 @@ pub fn build_playlist_timing_diagnostics(
         &truehd_internal_timing_json_path,
         &truehd_internal_timing_csv_path,
         &truehd_internal_boundaries_csv_path,
+        full_truehd_internal_timing,
     )?;
     let mut ac3_pcm_edges: Vec<Vec<Ac3PcmFrameEdge>> = Vec::with_capacity(scan.items.len());
     let mut truehd_access_unit_count = 0usize;
