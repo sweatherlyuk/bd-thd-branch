@@ -251,9 +251,10 @@ fn probe_clip(path: &Path, pid: u16, coding_type: u8) -> Result<ClipVideoProbe> 
         0x24 => VideoCodec::Hevc,
         other => anyhow::bail!("unsupported MPLS primary-video coding_type 0x{other:02x}"),
     };
-    let bytes = std::fs::read(path).with_context(|| format!("reading video clip {}", path.display()))?;
-    let (es, demux) = crate::demux_pid(&bytes, pid, 0)
-        .with_context(|| format!("native TS/PES demux of video PID 0x{pid:04x}"))?;
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("opening video clip {}", path.display()))?;
+    let (es, demux) = crate::demux_pid_from_reader(std::io::BufReader::new(file), pid, 0)
+        .with_context(|| format!("native streaming TS/PES demux of video PID 0x{pid:04x}"))?;
     let ranges = access_units(&es, codec);
     let timing = crate::native_video::codec_timing(&es, codec);
 
