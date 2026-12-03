@@ -92,6 +92,7 @@ fn write_zip(path: &Path, entries: Vec<(&str, Vec<u8>)>) -> Result<()> {
     let mut count = 0usize;
 
     for (name, data) in entries {
+        count += 1;
         let name_bytes = name.as_bytes();
         let name_len = u16::try_from(name_bytes.len()).context("ZIP entry name is too long")?;
         let data_len = u32::try_from(data.len()).context("ZIP entry exceeds ZIP32 size limit")?;
@@ -136,20 +137,6 @@ fn write_zip(path: &Path, entries: Vec<(&str, Vec<u8>)>) -> Result<()> {
 
     let central_offset = u32::try_from(archive.len()).context("ZIP archive exceeds ZIP32 offset limit")?;
     let central_size = u32::try_from(central.len()).context("ZIP central directory exceeds ZIP32 size limit")?;
-    let mut cursor = 0usize;
-    while cursor + 46 <= central.len() {
-        ensure!(
-            u32::from_le_bytes(central[cursor..cursor + 4].try_into().unwrap()) == 0x0201_4b50,
-            "invalid internal ZIP central-directory construction"
-        );
-        let name_len = u16::from_le_bytes([central[cursor + 28], central[cursor + 29]]) as usize;
-        let extra_len = u16::from_le_bytes([central[cursor + 30], central[cursor + 31]]) as usize;
-        let comment_len = u16::from_le_bytes([central[cursor + 32], central[cursor + 33]]) as usize;
-        cursor = cursor.checked_add(46 + name_len + extra_len + comment_len)
-            .context("ZIP central-directory length overflow")?;
-        count += 1;
-    }
-    ensure!(cursor == central.len(), "ZIP central-directory length mismatch");
     let count = u16::try_from(count).context("too many ZIP entries")?;
 
     archive.extend_from_slice(&central);
@@ -200,6 +187,18 @@ pub fn extract_truehd_fragment(
     );
     let pid = item.matched_truehd_pids[0];
     let source_path = Path::new(&item.stream_path);
+    if output_zip.exists() {
+        let output_canonical = output_zip.canonicalize()
+            .with_context(|| format!("resolving fragment archive path {}", output_zip.display()))?;
+        for protected_path in [source_path, Path::new(&scan.playlist_path), Path::new(&item.clpi_path)] {
+            if protected_path.exists() {
+                let protected_canonical = protected_path.canonicalize()
+                    .with_context(|| format!("resolving source path {}", protected_path.display()))?;
+                ensure!(output_canonical != protected_canonical,
+                    "fragment archive path would overwrite a Blu-ray source file: {}", protected_path.display());
+            }
+        }
+    }
     let source_bytes = fs::metadata(source_path)
         .with_context(|| format!("reading source metadata for {}", source_path.display()))?
         .len();
