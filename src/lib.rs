@@ -855,6 +855,21 @@ pub fn demux_pid_from_reader<R: Read>(
     let mut leading_unanchored_packets = 0usize;
     let mut seen_pusi = false;
     let mut last_cc: Option<u8> = None;
+    let advance_packet = |reader: &mut R, packet: &mut Vec<u8>| -> Result<bool> {
+        let mut first_byte = [0u8; 1];
+        let first_read = loop {
+            match reader.read(&mut first_byte) {
+                Ok(count) => break count,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error).context("reading transport stream"),
+            }
+        };
+        if first_read == 0 { return Ok(false); }
+        packet[0] = first_byte[0];
+        reader.read_exact(&mut packet[1..])
+            .context("reading transport packet after initial packet")?;
+        Ok(true)
+    };
 
     let flush = |pes: &mut Vec<u8>, out: &mut Vec<u8>, rep: &mut DemuxReport,
                  prefix: usize, pts: &mut Option<u64>| -> Result<()> {
@@ -886,7 +901,10 @@ pub fn demux_pid_from_reader<R: Read>(
         let tei = ts[1] & 0x80 != 0;
         let pusi = ts[1] & 0x40 != 0;
         let packet_pid = (((ts[1] & 0x1f) as u16) << 8) | ts[2] as u16;
-        if packet_pid != pid { continue; }
+        if packet_pid != pid {
+            if !advance_packet(&mut reader, &mut packet)? { break; }
+            continue;
+        }
         if tei { report.transport_errors += 1; }
         let adaptation_control = (ts[3] >> 4) & 0x03;
         ensure!(adaptation_control != 0, "reserved adaptation_control on PID 0x{:04x}", pid);
@@ -898,7 +916,10 @@ pub fn demux_pid_from_reader<R: Read>(
             payload_pos = 5usize.checked_add(len).context("adaptation field overflow")?;
             ensure!(payload_pos <= 188, "adaptation field exceeds TS packet");
         }
-        if !has_payload || payload_pos == 188 { continue; }
+        if !has_payload || payload_pos == 188 {
+            if !advance_packet(&mut reader, &mut packet)? { break; }
+            continue;
+        }
         if let Some(prev) = last_cc {
             let expected = (prev + 1) & 0x0f;
             if cc != expected { report.continuity_errors += 1; }
@@ -950,18 +971,7 @@ pub fn demux_pid_from_reader<R: Read>(
 
         // Advance by exactly one transport packet. EOF is valid only between
         // packets; a truncated final packet is reported as an I/O error.
-        let mut first_byte = [0u8; 1];
-        let first_read = loop {
-            match reader.read(&mut first_byte) {
-                Ok(count) => break count,
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error).context("reading transport stream"),
-            }
-        };
-        if first_read == 0 { break; }
-        packet[0] = first_byte[0];
-        reader.read_exact(&mut packet[1..])
-            .context("reading transport packet after initial packet")?;
+        if !advance_packet(&mut reader, &mut packet)? { break; }
     }
     // A clip may end before the next PES start. The leading continuation
     // bytes are still valid elementary-stream data, even though no PES PTS can
