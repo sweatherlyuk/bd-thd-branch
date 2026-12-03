@@ -1787,7 +1787,7 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
             // Route selected audio and primary-video packets from one M2TS
             // traversal. Cache the resulting elementary spools for repeated
             // PlayItems that reference the same clip and PID selection.
-            let demux_report = if let Some((video_pid, coding_type)) = video_selection {
+            let demux_report = if let Some((video_pid, _coding_type)) = video_selection {
                 let video_es_path = working_dir.join(format!(
                     "{:03}-clip-{}-video-pid-{:04x}.es", item.index, item.clip_id, video_pid
                 ));
@@ -1810,7 +1810,7 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
             };
             es_writer.flush().context("flushing temporary diagnostic payload")?;
             drop(es_writer);
-            audio_demux_cache.insert(cache_key, (es_path.clone(), demux_report.clone()));
+            audio_demux_cache.insert(cache_key.clone(), (es_path.clone(), demux_report.clone()));
             (es_path, demux_report)
         };
         let es_file = fs::File::open(&es_path).with_context(|| format!("opening temporary diagnostic payload {}", es_path.display()))?;
