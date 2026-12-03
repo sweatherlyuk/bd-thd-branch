@@ -322,9 +322,9 @@ fn write_boundary_csv_rows(rows: &[TrueHdInternalBoundaryTiming], path: &Path) -
     writer.flush().with_context(|| format!("flushing {}", path.display()))
 }
 
-/// Stream the per-AU JSON and CSV diagnostics as each AU is consumed. Only the
-/// first and outgoing-penultimate records per PlayItem are retained for the
-/// small cross-PlayItem boundary report.
+/// Stream boundary-only diagnostics by default; full per-AU output is opt-in.
+/// Only the first and outgoing-penultimate records per PlayItem are retained
+/// for the small cross-PlayItem boundary report.
 pub struct TrueHdInternalTimingWriter {
     json: BufWriter<std::fs::File>,
     csv: BufWriter<std::fs::File>,
@@ -333,10 +333,11 @@ pub struct TrueHdInternalTimingWriter {
     json_path: std::path::PathBuf,
     csv_path: std::path::PathBuf,
     boundaries_csv_path: std::path::PathBuf,
+    full_report: bool,
 }
 
 impl TrueHdInternalTimingWriter {
-    pub fn new(json_path: &Path, aus_csv_path: &Path, boundaries_csv_path: &Path) -> Result<Self> {
+    pub fn new(json_path: &Path, aus_csv_path: &Path, boundaries_csv_path: &Path, full_report: bool) -> Result<Self> {
         let json_file = std::fs::File::create(json_path)
             .with_context(|| format!("creating {}", json_path.display()))?;
         let mut json = BufWriter::new(json_file);
@@ -356,6 +357,7 @@ impl TrueHdInternalTimingWriter {
             json_path: json_path.to_owned(),
             csv_path: aus_csv_path.to_owned(),
             boundaries_csv_path: boundaries_csv_path.to_owned(),
+            full_report,
         })
     }
 
@@ -379,18 +381,22 @@ impl TrueHdInternalTimingWriter {
             access_units: Vec::with_capacity(2),
         };
         let mut state = ClockState::default();
+        let mut records_written = 0usize;
 
         for (au_index, au) in ranges.into_iter().enumerate() {
             let record = build_au_timing(item, au_index, au, &mut state);
-            if au_index > 0 { write!(self.json, ",")?; }
-            write!(self.json, "\n      ")?;
-            serde_json::to_writer_pretty(&mut self.json, &record)
-                .with_context(|| format!("serializing TrueHD AU {} for PlayItem {}", au_index, item.index))?;
-            write_au_csv_row(&mut self.csv, &record)?;
             let source_offset = record.source_offset as u64;
-            if outgoing_previous_offset == Some(source_offset)
-                || incoming_first_offset == Some(source_offset)
-            {
+            let is_boundary_au = outgoing_previous_offset == Some(source_offset)
+                || incoming_first_offset == Some(source_offset);
+            if self.full_report || is_boundary_au {
+                if records_written > 0 { write!(self.json, ",")?; }
+                write!(self.json, "\n      ")?;
+                serde_json::to_writer(&mut self.json, &record)
+                    .with_context(|| format!("serializing TrueHD AU {} for PlayItem {}", au_index, item.index))?;
+                write_au_csv_row(&mut self.csv, &record)?;
+                records_written += 1;
+            }
+            if is_boundary_au {
                 boundary_item.access_units.push(record);
             }
         }
@@ -429,18 +435,20 @@ impl TrueHdInternalTimingWriter {
             let au: TrueHdRange = serde_json::from_str(&line)
                 .with_context(|| format!("parsing TrueHD AU diagnostics spool record {}", au_index))?;
             let record = build_au_timing(item, au_index, au, &mut state);
-            if records_written > 0 { write!(self.json, ",")?; }
-            write!(self.json, "\n      ")?;
-            serde_json::to_writer_pretty(&mut self.json, &record)
-                .with_context(|| format!("serializing TrueHD AU {} for PlayItem {}", au_index, item.index))?;
-            write_au_csv_row(&mut self.csv, &record)?;
             let source_offset = record.source_offset as u64;
-            if outgoing_previous_offset == Some(source_offset)
-                || incoming_first_offset == Some(source_offset)
-            {
+            let is_boundary_au = outgoing_previous_offset == Some(source_offset)
+                || incoming_first_offset == Some(source_offset);
+            if self.full_report || is_boundary_au {
+                if records_written > 0 { write!(self.json, ",")?; }
+                write!(self.json, "\n      ")?;
+                serde_json::to_writer(&mut self.json, &record)
+                    .with_context(|| format!("serializing TrueHD AU {} for PlayItem {}", au_index, item.index))?;
+                write_au_csv_row(&mut self.csv, &record)?;
+                records_written += 1;
+            }
+            if is_boundary_au {
                 boundary_item.access_units.push(record);
             }
-            records_written += 1;
         }
         write!(self.json, "]}}")?;
         self.boundary_items.push(boundary_item);
@@ -493,7 +501,7 @@ pub fn write_reports(
 ) -> Result<()> {
     anyhow::ensure!(items.len() == ranges.len(), "TrueHD internal timing item/range counts differ");
     anyhow::ensure!(items.len() == timelines.len(), "TrueHD internal timing item/timeline counts differ");
-    let mut writer = TrueHdInternalTimingWriter::new(json_path, aus_csv_path, boundaries_csv_path)?;
+    let mut writer = TrueHdInternalTimingWriter::new(json_path, aus_csv_path, boundaries_csv_path, true)?;
     for ((item, item_ranges), timeline) in items.iter().zip(ranges).zip(timelines) {
         writer.write_item(item, item_ranges, timeline)?;
     }
