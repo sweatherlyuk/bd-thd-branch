@@ -610,6 +610,114 @@ mod tests {
         assert_eq!(report.access_units[1].restart_output_delta_from_expected, vec![Some(0)]);
         assert!(!report.access_units[1].branch_point_candidate);
     }
+    #[test]
+    fn boundary_report_writes_four_unique_aus_and_one_row_per_restart_au() {
+        let item = DiscPlayItemReport {
+            index: 1,
+            clip_id: "00001".to_owned(),
+            in_time_45khz: 0,
+            out_time_45khz: 100,
+            connection_condition: 5,
+            stream_path: String::new(),
+            stream_exists: true,
+            stream_bytes: None,
+            clpi_path: String::new(),
+            clpi_exists: true,
+            clpi_bytes: None,
+            clpi_program_count: None,
+            playlist_truehd_pids: Vec::new(),
+            clpi_truehd_pids: Vec::new(),
+            matched_truehd_pids: Vec::new(),
+            playlist_primary_video_pids: Vec::new(),
+            playlist_primary_video_coding_types: Vec::new(),
+            atc_start_spn: None,
+            stc_start_spn: None,
+            stc_end_spn: None,
+            stc_presentation_range_45khz: None,
+            ep_map_pids: Vec::new(),
+            ep_map_streams: Vec::new(),
+            truehd_ep_lookups: Vec::new(),
+            ep_map_error: None,
+            clpi_error: None,
+        };
+        let timeline = PlayItemAudioTimeline {
+            clip_id: "00001".to_owned(),
+            play_item_index: Some(1),
+            connection_condition: Some(5),
+            source_path: None,
+            in_time_45khz: 0,
+            out_time_45khz: 100,
+            frames: (0..5).map(|index| crate::PlaylistAudioFrame {
+                source_offset: index,
+                byte_len: 10,
+                pts_90khz_subticks: index as i64 * 100,
+                duration_90khz_subticks: 100,
+                containing_pes_pts_90khz: None,
+                containing_pes_unwrapped_pts_90khz: None,
+                pts_provenance: None,
+                pts_anchor_pes_index: None,
+                pts_anchor_elementary_offset: None,
+                pts_anchor_unwrapped_90khz: None,
+                pts_anchor_frame_delta: None,
+            }).collect(),
+        };
+        let ranges = (0..5).map(|index| TrueHdRange {
+            offset: index,
+            length: 10,
+            major_sync: index == 0,
+            input_timing_16: Some(index as u16 * 40),
+            decoded_samples: Some(40),
+            restart_output_timings: if index == 0 {
+                (0..3).map(|presentation_index| crate::audio_split::TrueHdRestartTiming {
+                    presentation_index,
+                    block_index: 0,
+                    restart_sync_word: 0x31ea,
+                    output_timing_16: 100,
+                }).collect()
+            } else {
+                vec![crate::audio_split::TrueHdRestartTiming {
+                    presentation_index: 0,
+                    block_index: 0,
+                    restart_sync_word: 0x31ea,
+                    output_timing_16: 100 + index as u16 * 40,
+                }]
+            },
+            ..Default::default()
+        }).collect();
+
+        let directory = tempfile::tempdir().unwrap();
+        let json_path = directory.path().join("internal.json");
+        let csv_path = directory.path().join("internal.csv");
+        let boundaries_path = directory.path().join("boundaries.csv");
+        let mut writer = TrueHdInternalTimingWriter::new(
+            &json_path, &csv_path, &boundaries_path, false,
+        ).unwrap();
+        writer.write_item(&item, ranges, &timeline).unwrap();
+        let plan = PlaylistFrameSelectionPlan {
+            play_items: Vec::new(),
+            connections: Vec::new(),
+            total_excess_before_90khz_subticks: 0,
+            total_excess_after_90khz_subticks: 0,
+        };
+        writer.finish(&plan, &[timeline]).unwrap();
+
+        let csv = std::fs::read_to_string(csv_path).unwrap();
+        assert_eq!(csv.lines().count(), 5, "header plus four boundary AUs");
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(json_path).unwrap()).unwrap();
+        let access_units = json["play_items"][0]["access_units"].as_array().unwrap();
+        assert_eq!(access_units.len(), 4);
+        assert_eq!(
+            access_units.iter().map(|au| au["access_unit_index"].as_u64().unwrap()).collect::<Vec<_>>(),
+            vec![0, 1, 3, 4],
+        );
+        assert_eq!(
+            access_units[0]["restart_output_timings"].as_array().unwrap().len(),
+            3,
+            "three restart headers remain represented inside one AU row",
+        );
+    }
+
 }
 
 fn opt<T: std::fmt::Display>(value: Option<T>) -> String {
