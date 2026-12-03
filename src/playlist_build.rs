@@ -1311,9 +1311,9 @@ pub fn build_playlist_candidates(
             "PlayItem {} clip {} has {} corroborated TrueHD PIDs; refusing to guess",
             item.index, item.clip_id, item.matched_truehd_pids.len());
         let pid = item.matched_truehd_pids[0];
-        let m2ts = fs::read(&item.stream_path)
-            .with_context(|| format!("reading {}", item.stream_path))?;
-        let (es, demux_report) = demux_pid(&m2ts, pid, 0)
+        let m2ts = fs::File::open(&item.stream_path)
+            .with_context(|| format!("opening {}", item.stream_path))?;
+        let (es, demux_report) = crate::demux_pid_from_reader(BufReader::new(m2ts), pid, 0)
             .with_context(|| format!("demuxing PlayItem {} PID 0x{pid:04x}", item.index))?;
         ensure!(demux_report.pes_packets > 0,
             "PlayItem {} contains no PES packets for PID 0x{pid:04x}", item.index);
@@ -1663,9 +1663,9 @@ pub fn build_playlist_timing_diagnostics(
             "PlayItem {} clip {} has {} corroborated TrueHD PIDs; refusing to guess",
             item.index, item.clip_id, item.matched_truehd_pids.len());
         let pid = item.matched_truehd_pids[0];
-        let m2ts = fs::read(&item.stream_path)
-            .with_context(|| format!("reading {}", item.stream_path))?;
-        let (es, demux_report) = demux_pid(&m2ts, pid, 0)
+        let m2ts = fs::File::open(&item.stream_path)
+            .with_context(|| format!("opening {}", item.stream_path))?;
+        let (es, demux_report) = crate::demux_pid_from_reader(BufReader::new(m2ts), pid, 0)
             .with_context(|| format!("demuxing PlayItem {} PID 0x{pid:04x}", item.index))?;
         ensure!(demux_report.pes_packets > 0,
             "PlayItem {} contains no PES packets for PID 0x{pid:04x}", item.index);
