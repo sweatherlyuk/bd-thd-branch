@@ -274,35 +274,41 @@ pub fn build(
 
 const INTERNAL_TIMING_NOTE: &str = "Raw 16-bit TrueHD AU input_timing and restart-header output_timing values, with modular deltas and decoded-sample progression since each clip's preceding major sync. output_timing deviations from the major-sync sample progression are diagnostic candidates, not a new AU-drop rule. The truehdd parser's own branch-point advance and buffer-condition results are recorded separately. Boundary offsets implement the Media3 MAT-packer diagnostic arithmetic: previous offset = expected output clock at the outgoing AU before the final AU minus that AU's input clock; incoming offset = (incoming branch output clock - incoming input clock modulo 65536) - one incoming AU duration; estimated carried padding is max(previous offset - incoming offset, 0) * 64 bytes. This is an implementation of the observed diagnostic model, not a normative Blu-ray or Dolby requirement. Each clip's parser clock is initialized independently; cross-clip offsets are therefore compared as the published formula specifies, not as absolute clock values.";
 
+fn csv_json_field<T: Serialize>(value: &T) -> Result<String> {
+    let json = serde_json::to_string(value)?;
+    Ok(format!("\"{}\"", json.replace('"', "\"\"")))
+}
+
+/// Emit one CSV row per access unit. Restart headers are represented as JSON
+/// arrays in dedicated columns so a major-sync AU with several restart headers
+/// does not appear as several duplicate AU rows.
 fn write_au_csv_row(writer: &mut impl Write, au: &TrueHdInternalAuTiming) -> Result<()> {
-    if au.restart_output_timings.is_empty() {
-        writeln!(writer, "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},,,{},{},{},{}",
-            au.play_item_index, au.clip_id, au.access_unit_index, au.source_offset, au.byte_length,
-            au.major_sync, opt(au.input_timing_16), opt(au.input_delta_mod_65536),
-            opt(au.expected_input_delta_samples), opt(au.input_delta_minus_expected_samples),
-            opt(au.decoded_samples), opt(au.sample_rate_hz), opt(au.major_sync_output_timing_16),
-            opt(au.samples_since_major_sync), opt(au.expected_output_timing_16),
-            opt(au.expected_output_minus_input_mod_65536),
-            opt(au.parser_branch_advance_samples), opt(au.parser_branch_valid),
-            au.parser_branch_failed_conditions.join(";"), au.branch_point_candidate)?;
-    } else {
-        for ((header, delta_mod), delta) in au.restart_output_timings.iter()
-            .zip(&au.restart_output_delta_mod_65536)
-            .zip(&au.restart_output_delta_from_expected)
-        {
-            writeln!(writer, "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
-                au.play_item_index, au.clip_id, au.access_unit_index, au.source_offset, au.byte_length,
-                au.major_sync, opt(au.input_timing_16), opt(au.input_delta_mod_65536),
-                opt(au.expected_input_delta_samples), opt(au.input_delta_minus_expected_samples),
-                opt(au.decoded_samples), opt(au.sample_rate_hz), opt(au.major_sync_output_timing_16),
-                opt(au.samples_since_major_sync), opt(au.expected_output_timing_16),
-                opt(au.expected_output_minus_input_mod_65536), header.output_timing_16,
-                opt(*delta_mod), opt(*delta), opt(au.parser_branch_advance_samples),
-                opt(au.parser_branch_valid), au.parser_branch_failed_conditions.join(";"),
-                au.branch_point_candidate)?;
-        }
-    }
-    Ok(())
+    let fields = vec![
+        au.play_item_index.to_string(),
+        au.clip_id.clone(),
+        au.access_unit_index.to_string(),
+        au.source_offset.to_string(),
+        au.byte_length.to_string(),
+        au.major_sync.to_string(),
+        opt(au.input_timing_16),
+        opt(au.input_delta_mod_65536),
+        opt(au.expected_input_delta_samples),
+        opt(au.input_delta_minus_expected_samples),
+        opt(au.decoded_samples),
+        opt(au.sample_rate_hz),
+        opt(au.major_sync_output_timing_16),
+        opt(au.samples_since_major_sync),
+        opt(au.expected_output_timing_16),
+        opt(au.expected_output_minus_input_mod_65536),
+        csv_json_field(&au.restart_output_timings)?,
+        csv_json_field(&au.restart_output_delta_mod_65536)?,
+        csv_json_field(&au.restart_output_delta_from_expected)?,
+        opt(au.parser_branch_advance_samples),
+        opt(au.parser_branch_valid),
+        csv_json_field(&au.parser_branch_failed_conditions)?,
+        au.branch_point_candidate.to_string(),
+    ];
+    writeln!(writer, "{}", fields.join(","))
 }
 
 fn write_boundary_csv_rows(rows: &[TrueHdInternalBoundaryTiming], path: &Path) -> Result<()> {
@@ -323,7 +329,7 @@ fn write_boundary_csv_rows(rows: &[TrueHdInternalBoundaryTiming], path: &Path) -
 }
 
 /// Stream boundary-only diagnostics by default; full per-AU output is opt-in.
-/// Only the first and outgoing-penultimate records per PlayItem are retained
+/// Only the first two and final two records per PlayItem are retained
 /// for the small cross-PlayItem boundary report.
 pub struct TrueHdInternalTimingWriter {
     json: BufWriter<std::fs::File>,
@@ -347,7 +353,7 @@ impl TrueHdInternalTimingWriter {
         let csv_file = std::fs::File::create(aus_csv_path)
             .with_context(|| format!("creating {}", aus_csv_path.display()))?;
         let mut csv = BufWriter::new(csv_file);
-        writeln!(csv, "play_item_index,clip_id,access_unit_index,source_offset,byte_length,major_sync,input_timing_16,input_delta_mod_65536,expected_input_delta_samples,input_delta_minus_expected_samples,decoded_samples,sample_rate_hz,major_sync_output_timing_16,samples_since_major_sync,expected_output_timing_16,expected_output_minus_input_mod_65536,restart_output_timing_16,restart_output_delta_mod_65536,restart_output_delta_signed_from_expected,parser_branch_advance_samples,parser_branch_valid,parser_branch_failed_conditions,branch_point_candidate")?;
+        writeln!(csv, "play_item_index,clip_id,access_unit_index,source_offset,byte_length,major_sync,input_timing_16,input_delta_mod_65536,expected_input_delta_samples,input_delta_minus_expected_samples,decoded_samples,sample_rate_hz,major_sync_output_timing_16,samples_since_major_sync,expected_output_timing_16,expected_output_minus_input_mod_65536,restart_output_timings_json,restart_output_delta_mod_65536_json,restart_output_delta_signed_from_expected_json,parser_branch_advance_samples,parser_branch_valid,parser_branch_failed_conditions_json,branch_point_candidate")?;
 
         Ok(Self {
             json,
@@ -374,11 +380,13 @@ impl TrueHdInternalTimingWriter {
         let outgoing_previous_offset = timeline.frames.len().checked_sub(2)
             .and_then(|index| timeline.frames.get(index))
             .map(|frame| frame.source_offset);
+        let outgoing_last_offset = timeline.frames.last().map(|frame| frame.source_offset);
         let incoming_first_offset = timeline.frames.first().map(|frame| frame.source_offset);
+        let incoming_second_offset = timeline.frames.get(1).map(|frame| frame.source_offset);
         let mut boundary_item = TrueHdInternalPlayItemTiming {
             play_item_index: item.index,
             clip_id: item.clip_id.clone(),
-            access_units: Vec::with_capacity(2),
+            access_units: Vec::with_capacity(4),
         };
         let mut state = ClockState::default();
         let mut records_written = 0usize;
@@ -387,7 +395,9 @@ impl TrueHdInternalTimingWriter {
             let record = build_au_timing(item, au_index, au, &mut state);
             let source_offset = record.source_offset as u64;
             let is_boundary_au = outgoing_previous_offset == Some(source_offset)
-                || incoming_first_offset == Some(source_offset);
+                || outgoing_last_offset == Some(source_offset)
+                || incoming_first_offset == Some(source_offset)
+                || incoming_second_offset == Some(source_offset);
             if self.full_report || is_boundary_au {
                 if records_written > 0 { write!(self.json, ",")?; }
                 write!(self.json, "\n      ")?;
@@ -407,7 +417,7 @@ impl TrueHdInternalTimingWriter {
     }
 
     /// Consume the JSONL diagnostic spool one AU at a time, retaining only the
-    /// first AU and the trimmed outgoing-penultimate AU for boundary reporting.
+    /// first two and final two trimmed AUs for boundary reporting.
     pub fn write_item_from_reader<R: BufRead>(
         &mut self,
         item: &DiscPlayItemReport,
