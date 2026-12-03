@@ -1048,6 +1048,39 @@ mod tests {
     }
 
     #[test]
+    fn streaming_demux_matches_slice_demux_for_ts_and_m2ts_packets() {
+        let pid = 0x1100;
+        let pes = [0, 0, 1, 0xbd, 0, 7, 0x80, 0, 0, 0xf8, 0x72, 0x6f, 0xba];
+        let ts_packet = make_test_ts_packet(pid, 0, true, &pes);
+
+        for packet_size in [188usize, 192usize] {
+            let mut input = Vec::new();
+            if packet_size == 192 {
+                input.extend_from_slice(&[0, 0, 0, 0]);
+            }
+            input.extend_from_slice(&ts_packet);
+
+            let (expected_bytes, expected_report) = demux_pid(&input, pid, 0).unwrap();
+            let (actual_bytes, actual_report) =
+                demux_pid_from_reader(std::io::Cursor::new(input), pid, 0).unwrap();
+
+            assert_eq!(actual_bytes, expected_bytes);
+            assert_eq!(
+                serde_json::to_value(actual_report).unwrap(),
+                serde_json::to_value(expected_report).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn streaming_demux_rejects_a_truncated_transport_packet() {
+        let pid = 0x1100;
+        let packet = make_test_ts_packet(pid, 0, true, &[0, 0, 1, 0xbd, 0, 3, 0x80, 0, 0]);
+        let truncated = &packet[..packet.len() - 1];
+        assert!(demux_pid_from_reader(std::io::Cursor::new(truncated), pid, 0).is_err());
+    }
+
+    #[test]
     fn preserves_initial_pusi_zero_payload_and_recovers_truehd_access_units() {
         let pid = 0x1100;
         let fixture = truehd::process::EXAMPLE_DATA;
