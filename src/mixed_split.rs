@@ -364,7 +364,7 @@ fn split_mixed_clip_internal(
     let mut filtered_len = 0usize;
     let mut runs = Vec::new();
     let mut ac3_bytes = Vec::new();
-    let mut ac3_frames = valid_ac3;
+    let mut ac3_frames = Vec::with_capacity(valid_ac3.len());
     let mut source_cursor = 0usize;
 
     for mut candidate in valid_ac3 {
