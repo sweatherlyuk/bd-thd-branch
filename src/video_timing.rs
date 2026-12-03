@@ -291,7 +291,7 @@ fn probe_clip_from_es_file(
     mut es_file: std::fs::File,
     demux: crate::DemuxReport,
 ) -> Result<ClipVideoProbe> {
-    use crate::native_video::access_units;
+    use crate::native_video::{access_units, VideoCodec};
     let codec = video_codec(coding_type)?;
     es_file.seek(SeekFrom::Start(0)).context("rewinding temporary video elementary-stream spool")?;
     // SAFETY: the temporary elementary file is immutable while this mapping is alive.
@@ -673,6 +673,76 @@ pub fn collect_with_demux_cache(
         play_items: diagnostics,
         boundaries,
     }
+}
+
+pub fn write_boundaries_csv(report: &VideoTimingReport, path: &Path) -> Result<()> {
+    use std::io::Write;
+    let file = std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
+    let mut writer = std::io::BufWriter::new(file);
+    writeln!(writer, "outgoing_play_item,incoming_play_item,outgoing_clip_id,incoming_clip_id,gap_overlap_90khz_subticks,outgoing_last_picture_natural_end_playlist_90khz_subticks,outgoing_last_picture_end_playlist_90khz_subticks,outgoing_last_picture_effective_duration_90khz_subticks,outgoing_segment_end_playlist_90khz_subticks,incoming_first_picture_start_playlist_90khz_subticks,incoming_first_picture_offset_from_segment_start_90khz_subticks,playlist_boundary_gap_90khz_subticks,status")?;
+    for boundary in &report.boundaries {
+        writeln!(writer, "{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            boundary.outgoing_play_item, boundary.incoming_play_item,
+            boundary.outgoing_clip_id, boundary.incoming_clip_id,
+            opt(boundary.gap_overlap_90khz_subticks),
+            opt(boundary.outgoing_last_picture_natural_end_playlist_90khz_subticks),
+            opt(boundary.outgoing_last_picture_end_playlist_90khz_subticks),
+            opt(boundary.outgoing_last_picture_effective_duration_90khz_subticks),
+            opt(boundary.outgoing_segment_end_playlist_90khz_subticks),
+            opt(boundary.incoming_first_picture_start_playlist_90khz_subticks),
+            opt(boundary.incoming_first_picture_offset_from_segment_start_90khz_subticks),
+            opt(boundary.playlist_boundary_gap_90khz_subticks),
+            boundary.status)?;
+    }
+    writer.flush().with_context(|| format!("flushing {}", path.display()))?;
+    Ok(())
+}
+
+/// Write every source video PES timestamp and its elementary-stream byte range.
+pub fn write_pes_csv(report: &VideoTimingReport, path: &Path) -> Result<()> {
+    use std::io::Write;
+    let file = std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
+    let mut writer = std::io::BufWriter::new(file);
+    writeln!(writer, "play_item_index,clip_id,video_pid,mpls_in_time_45khz,mpls_out_time_45khz,pes_index,elementary_start,elementary_end,pts_90khz,unwrapped_pts_90khz")?;
+    for item in &report.play_items {
+        for pes in &item.video_pes_timestamps {
+            writeln!(writer, "{},{},{},{},{},{},{},{},{},{}",
+                item.play_item_index, item.clip_id, item.video_pid.map(|v| v.to_string()).unwrap_or_default(),
+                item.mpls_in_time_45khz, item.mpls_out_time_45khz, pes.pes_index,
+                pes.elementary_start, pes.elementary_end,
+                pes.pts_90khz.map(|v| v.to_string()).unwrap_or_default(),
+                pes.unwrapped_pts_90khz.map(|v| v.to_string()).unwrap_or_default())?;
+        }
+    }
+    writer.flush().with_context(|| format!("flushing {}", path.display()))?;
+    Ok(())
+}
+
+
+/// Write every parsed video access unit and its containing PES/timestamp association.
+pub fn write_access_units_csv(report: &VideoTimingReport, path: &Path) -> Result<()> {
+    use std::io::Write;
+    let file = std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
+    let mut writer = std::io::BufWriter::new(file);
+    writeln!(writer, "play_item_index,clip_id,video_pid,mpls_in_time_45khz,mpls_out_time_45khz,access_unit_index,elementary_start,elementary_end,containing_pes_index,containing_pes_pts_90khz,containing_pes_unwrapped_pts_90khz,is_pes_timestamp_anchor")?;
+    for item in &report.play_items {
+        for au in &item.video_access_units {
+            writeln!(writer, "{},{},{},{},{},{},{},{},{},{},{},{}",
+                item.play_item_index, item.clip_id, item.video_pid.map(|v| v.to_string()).unwrap_or_default(),
+                item.mpls_in_time_45khz, item.mpls_out_time_45khz, au.access_unit_index,
+                au.elementary_start, au.elementary_end,
+                au.containing_pes_index.map(|v| v.to_string()).unwrap_or_default(),
+                au.containing_pes_pts_90khz.map(|v| v.to_string()).unwrap_or_default(),
+                au.containing_pes_unwrapped_pts_90khz.map(|v| v.to_string()).unwrap_or_default(),
+                au.is_pes_timestamp_anchor)?;
+        }
+    }
+    writer.flush().with_context(|| format!("flushing {}", path.display()))?;
+    Ok(())
+}
+
+fn opt<T: std::fmt::Display>(value: Option<T>) -> String {
+    value.map(|v| v.to_string()).unwrap_or_default()
 }
 
 #[cfg(test)]
