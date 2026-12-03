@@ -263,7 +263,7 @@ fn probe_clip(path: &Path, pid: u16, coding_type: u8) -> Result<ClipVideoProbe> 
     let demux = crate::demux_pid_to_writer(std::io::BufReader::new(file), pid, 0, &mut es_file)
         .with_context(|| format!("native streaming TS/PES demux of video PID 0x{pid:04x}"))?;
     es_file.flush().context("flushing temporary video elementary-stream spool")?;
-    probe_clip_from_es_file(path, pid, coding_type, source_len, es_file, demux)
+    probe_clip_from_es_file(coding_type, source_len, es_file, demux)
 }
 
 /// Build video timing from an elementary-stream spool produced by a shared
@@ -280,12 +280,10 @@ fn probe_clip_from_demuxed_es(
         .len();
     let es_file = std::fs::File::open(es_path)
         .with_context(|| format!("opening demuxed video elementary spool {}", es_path.display()))?;
-    probe_clip_from_es_file(source_path, pid, coding_type, source_len, es_file, demux)
+    probe_clip_from_es_file(coding_type, source_len, es_file, demux)
 }
 
 fn probe_clip_from_es_file(
-    path: &Path,
-    pid: u16,
     coding_type: u8,
     source_len: u64,
     mut es_file: std::fs::File,
