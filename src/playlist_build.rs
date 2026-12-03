@@ -1737,7 +1737,7 @@ pub fn build_playlist_timing_diagnostics(
         truehd_decode_errors += split.report.truehd_decode_errors;
         truehd_internal_ranges.push(split.report.truehd_access_units.clone());
 
-        let has_ac3 = !split.ac3_bytes.is_empty();
+        let has_ac3 = !split.report.ac3_frames.is_empty();
         if let Some(previous) = ac3_presence {
             ensure!(previous == has_ac3,
                 "AC-3 core presence differs between PlayItems; timing report cannot describe a complete playlist AC-3 track");
