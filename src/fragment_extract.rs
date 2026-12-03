@@ -92,7 +92,6 @@ fn write_zip(path: &Path, entries: Vec<(&str, Vec<u8>)>) -> Result<()> {
     let mut count = 0usize;
 
     for (name, data) in entries {
-        count += 1;
         let name_bytes = name.as_bytes();
         let name_len = u16::try_from(name_bytes.len()).context("ZIP entry name is too long")?;
         let data_len = u32::try_from(data.len()).context("ZIP entry exceeds ZIP32 size limit")?;
