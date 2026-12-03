@@ -29,6 +29,7 @@ bd-thd-branch diagnose /media/mydisc 00800 --output-dir timing-output
 ```
 
 Add `--full-truehd-internal-timing` only when a complete per-access-unit internal-clock dump is required.
+This option changes diagnostic output volume only; it does not affect AU selection or rewrite TrueHD timing fields.
 
 This command analyses the selected playlist without assembling audio output tracks. It generates diagnostic reports only: video picture/PES timing, TrueHD and AC-3 frame timing, TrueHD and AC-3 branch-boundary timing reports, TrueHD decoded PCM reports, AC-3 boundary PCM/CRC reports, TrueHD internal 16-bit clock reports, and combined audio/video boundary reports. By default, the TrueHD internal timing JSON/CSV contain only the first and outgoing-penultimate access units from each PlayItem (the records needed to analyse joins); the separate `truehd-internal-boundaries.csv` contains the compact boundary calculations. To include every AU in the internal timing JSON/CSV, explicitly pass `--full-truehd-internal-timing`; these full reports can be very large. The JSON records are compactly serialized to reduce their size. It does not create audio streams or Matroska v2 timecode sidecars. The same PCM duplicate-removal decisions are used by `process` and reported here.
 
