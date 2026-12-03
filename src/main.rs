@@ -118,6 +118,7 @@ fn run()->Result<()> {
             println!("TrueHD internal clocks: {}, {}, {}",report.truehd_internal_timing_json,report.truehd_internal_timing_csv,report.truehd_internal_boundaries_csv);
             println!("TrueHD PCM boundaries: {}",report.truehd_pcm_boundary_json);
             if !report.ac3_pcm_boundary_json.is_empty() { println!("AC-3 PCM boundaries: {}",report.ac3_pcm_boundary_json); }
+            if !report.ac3_branch_timing_json.is_empty() { println!("AC-3 branch timing: {}, {}",report.ac3_branch_timing_json,report.ac3_branch_timing_csv); }
             println!("A/V boundaries: {}",report.av_boundaries_json);
         }
     }
