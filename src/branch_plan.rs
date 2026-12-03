@@ -135,6 +135,43 @@ pub fn truehd_timeline_from_frames(
     })
 }
 
+/// Build a playlist timeline from compact TrueHD metadata. Full parser/restart diagnostics
+/// are deliberately not required for playlist selection or assembly.
+pub fn truehd_timeline_from_compact_frames(
+    clip_id: impl Into<String>,
+    in_time_45khz: u64,
+    out_time_45khz: u64,
+    frames: &[crate::audio_split::TrueHdTimelineFrame],
+) -> Result<PlayItemAudioTimeline> {
+    let frames = frames.iter().map(|frame| {
+        Ok(PlaylistAudioFrame {
+            source_offset: frame.offset as u64,
+            byte_len: frame.length,
+            pts_90khz_subticks: frame.pts_90khz_subticks
+                .context("TrueHD AU has no exact/propagated PTS")?,
+            duration_90khz_subticks: frame.duration_90khz_subticks
+                .context("TrueHD AU has no decoded duration")?,
+            containing_pes_pts_90khz: frame.containing_pes_pts_90khz,
+            containing_pes_unwrapped_pts_90khz: frame.containing_pes_unwrapped_pts_90khz,
+            pts_provenance: frame.pts_provenance.clone(),
+            pts_anchor_pes_index: frame.pts_anchor_pes_index,
+            pts_anchor_elementary_offset: frame.pts_anchor_elementary_offset,
+            pts_anchor_unwrapped_90khz: frame.pts_anchor_unwrapped_90khz,
+            pts_anchor_frame_delta: frame.pts_anchor_frame_delta,
+        })
+    }).collect::<Result<Vec<_>>>()?;
+    validate_contiguous_timeline(&frames)?;
+    Ok(PlayItemAudioTimeline {
+        clip_id: clip_id.into(),
+        play_item_index: None,
+        connection_condition: None,
+        source_path: None,
+        in_time_45khz,
+        out_time_45khz,
+        frames,
+    })
+}
+
 /// Build a playlist timeline from split AC-3 core-frame metadata. Every frame must
 /// have an anchored/propagated PTS and a header-derived duration.
 pub fn ac3_timeline_from_frames(

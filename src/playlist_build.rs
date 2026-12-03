@@ -11,8 +11,8 @@ use std::{fs, io::{BufReader, BufWriter, Read, Write}, path::Path};
 
 use crate::{
     ac3_timeline_from_frames, assemble_interleaved_track_to_writer, assemble_selected_track_to_writer, find_ac3_candidates,
-    repair_truehd_file, scan_disc_folder, split_mixed_clip_for_playitem_bounded, TrueHdStreamValidator,
-    trim_playitem_timeline, truehd_timeline_from_frames, AssembledTrackReport,
+    repair_truehd_file, scan_disc_folder, split_mixed_clip_for_playitem_bounded, split_mixed_clip_for_playitem_diagnostics, TrueHdStreamValidator,
+    trim_playitem_timeline, truehd_timeline_from_compact_frames, AssembledTrackReport,
     DiscScanReport, PlaylistFrameSelectionPlan, PlayItemFrameSelection,
     ConnectionPlanEntry, PTS_SUBTICKS_PER_TICK,
 };
@@ -791,7 +791,7 @@ struct TrueHdMajorSyncEdge {
 
 fn major_sync_edges_for_timeline(
     timeline: &crate::PlayItemAudioTimeline,
-    ranges: &[crate::audio_split::TrueHdRange],
+    ranges: &[crate::audio_split::TrueHdTimelineFrame],
 ) -> Vec<TrueHdMajorSyncEdge> {
     let mut edges = Vec::with_capacity(2);
     for frame in timeline.frames.first().into_iter().chain(timeline.frames.last()) {
@@ -864,6 +864,30 @@ fn apply_pcm_duplicate_selection(
     plan.total_excess_before_90khz_subticks = 0;
     plan.total_excess_after_90khz_subticks = 0;
     Ok(removed)
+}
+
+fn truehd_pcm_edges_for_timeline(
+    timeline: &crate::PlayItemAudioTimeline,
+    evidence: &[crate::mixed_split::TrueHdPcmEdgeEvidence],
+) -> Vec<TrueHdPcmFrameEdge> {
+    pcm_edge_frame_indices(timeline.frames.len()).into_iter().filter_map(|frame_index| {
+        let frame = timeline.frames.get(frame_index)?;
+        let edge = evidence.iter().find(|entry| entry.source_offset == frame.source_offset)?;
+        Some(TrueHdPcmFrameEdge {
+            source_offset: edge.source_offset,
+            sample_rate_hz: edge.sample_rate_hz,
+            channel_count: edge.channel_count,
+            first_sample: edge.first_sample,
+            last_sample: edge.last_sample,
+            head_local_peak_abs_delta: edge.head_local_peak_abs_delta,
+            head_local_sum_squares: edge.head_local_sum_squares,
+            head_local_delta_count: edge.head_local_delta_count,
+            tail_local_peak_abs_delta: edge.tail_local_peak_abs_delta,
+            tail_local_sum_squares: edge.tail_local_sum_squares,
+            tail_local_delta_count: edge.tail_local_delta_count,
+            pcm_samples: edge.pcm_samples.clone(),
+        })
+    }).collect()
 }
 
 fn pcm_edge_frame_indices(frame_count: usize) -> Vec<usize> {
@@ -1367,40 +1391,17 @@ pub fn build_playlist_candidates(
 
         let source_path = es_path.canonicalize()
             .with_context(|| format!("resolving {}", es_path.display()))?;
-        let mut truehd_timeline = truehd_timeline_from_frames(
+        let mut truehd_timeline = truehd_timeline_from_compact_frames(
             &item.clip_id, item.in_time_45khz, item.out_time_45khz,
-            &split.report.truehd_access_units,
+            &split.report.truehd_timeline_frames,
         ).and_then(|timeline| trim_playitem_timeline(&timeline))
             .with_context(|| format!("building TrueHD timeline for PlayItem {}", item.index))?;
         truehd_timeline.source_path = Some(source_path.clone());
         truehd_timeline.play_item_index = Some(item.index);
         truehd_timeline.connection_condition = Some(item.connection_condition);
 
-        let edge_indices = pcm_edge_frame_indices(truehd_timeline.frames.len());
-        let mut item_pcm_edges = Vec::with_capacity(edge_indices.len());
-        for frame_index in edge_indices {
-            let timeline_frame = &truehd_timeline.frames[frame_index];
-            if let Some(au_index) = split.report.truehd_access_units.iter()
-                .position(|au| au.offset as u64 == timeline_frame.source_offset)
-            {
-                let au = &split.report.truehd_access_units[au_index];
-                item_pcm_edges.push(TrueHdPcmFrameEdge {
-                    source_offset: au.offset as u64,
-                    sample_rate_hz: au.sample_rate_hz,
-                    channel_count: au.pcm_channel_count,
-                    first_sample: au.pcm_first_sample,
-                    last_sample: au.pcm_last_sample,
-                    head_local_peak_abs_delta: au.pcm_head_local_peak_abs_delta,
-                    head_local_sum_squares: au.pcm_head_local_sum_squares,
-                    head_local_delta_count: au.pcm_head_local_delta_count,
-                    tail_local_peak_abs_delta: au.pcm_tail_local_peak_abs_delta,
-                    tail_local_sum_squares: au.pcm_tail_local_sum_squares,
-                    tail_local_delta_count: au.pcm_tail_local_delta_count,
-                    pcm_samples: split.truehd_pcm_samples.get(au_index).cloned().flatten(),
-                });
-            }
-        }
-        truehd_major_sync_edges.push(major_sync_edges_for_timeline(&truehd_timeline, &split.report.truehd_access_units));
+        let item_pcm_edges = truehd_pcm_edges_for_timeline(&truehd_timeline, &split.report.truehd_pcm_edge_evidence);
+        truehd_major_sync_edges.push(major_sync_edges_for_timeline(&truehd_timeline, &split.report.truehd_timeline_frames));
         truehd_pcm_edges.push(item_pcm_edges);
         truehd_timelines.push(truehd_timeline);
 
@@ -1724,16 +1725,16 @@ pub fn build_playlist_timing_diagnostics(
             "PlayItem {} PID 0x{pid:04x} has {} transport error indicators",
             item.index, demux_report.transport_errors);
 
-        let split = split_mixed_clip_for_playitem_bounded(
+        let split = split_mixed_clip_for_playitem_diagnostics(
             &es, &demux_report.pes_segments, item.in_time_45khz, item.out_time_45khz,
         ).with_context(|| format!("splitting mixed audio for timing diagnostics on PlayItem {}", item.index))?;
-        truehd_access_unit_count += split.report.truehd_access_units.len();
+        truehd_access_unit_count += split.report.truehd_timeline_frames.len();
         ac3_frame_count += split.report.ac3_frames.len();
 
         let prefix_start = demux_report.leading_unanchored_elementary_start;
         let prefix_end = demux_report.leading_unanchored_elementary_end;
         let prefix_aus: Vec<_> = match (prefix_start, prefix_end) {
-            (Some(start), Some(end)) if end > start => split.report.truehd_access_units.iter()
+            (Some(start), Some(end)) if end > start => split.report.truehd_timeline_frames.iter()
                 .filter(|au| {
                     let au_start = au.offset as u64;
                     let au_end = au_start.saturating_add(au.length as u64);
@@ -1752,11 +1753,11 @@ pub fn build_playlist_timing_diagnostics(
             elementary_end: prefix_end,
             truehd_access_units_overlapping_prefix: prefix_aus.len(),
             prefix_bytes_before_first_truehd_au: prefix_start.zip(prefix_end)
-                .zip(split.report.truehd_access_units.first())
+                .zip(split.report.truehd_timeline_frames.first())
                 .map(|((start, end), first)| {
                     (first.offset as u64).saturating_sub(start).min(end.saturating_sub(start)) as usize
                 }),
-            first_truehd_au_source_offset: split.report.truehd_access_units.first().map(|au| au.offset),
+            first_truehd_au_source_offset: split.report.truehd_timeline_frames.first().map(|au| au.offset),
             last_truehd_au_source_offset: prefix_aus.last().map(|au| au.offset),
         });
         truehd_extractor_errors += split.report.extractor_errors;
@@ -1771,40 +1772,17 @@ pub fn build_playlist_timing_diagnostics(
             ac3_presence = Some(has_ac3);
         }
 
-        let mut truehd_timeline = truehd_timeline_from_frames(
+        let mut truehd_timeline = truehd_timeline_from_compact_frames(
             &item.clip_id, item.in_time_45khz, item.out_time_45khz,
-            &split.report.truehd_access_units,
+            &split.report.truehd_timeline_frames,
         ).and_then(|timeline| trim_playitem_timeline(&timeline))
             .with_context(|| format!("building TrueHD timing timeline for PlayItem {}", item.index))?;
         truehd_timeline.play_item_index = Some(item.index);
         truehd_timeline.connection_condition = Some(item.connection_condition);
         let truehd_timeline_frames = truehd_timeline.frames.len();
 
-        let edge_indices = pcm_edge_frame_indices(truehd_timeline.frames.len());
-        let mut item_pcm_edges = Vec::with_capacity(edge_indices.len());
-        for frame_index in edge_indices {
-            let timeline_frame = &truehd_timeline.frames[frame_index];
-            if let Some(au_index) = split.report.truehd_access_units.iter()
-                .position(|au| au.offset as u64 == timeline_frame.source_offset)
-            {
-                let au = &split.report.truehd_access_units[au_index];
-                item_pcm_edges.push(TrueHdPcmFrameEdge {
-                    source_offset: au.offset as u64,
-                    sample_rate_hz: au.sample_rate_hz,
-                    channel_count: au.pcm_channel_count,
-                    first_sample: au.pcm_first_sample,
-                    last_sample: au.pcm_last_sample,
-                    head_local_peak_abs_delta: au.pcm_head_local_peak_abs_delta,
-                    head_local_sum_squares: au.pcm_head_local_sum_squares,
-                    head_local_delta_count: au.pcm_head_local_delta_count,
-                    tail_local_peak_abs_delta: au.pcm_tail_local_peak_abs_delta,
-                    tail_local_sum_squares: au.pcm_tail_local_sum_squares,
-                    tail_local_delta_count: au.pcm_tail_local_delta_count,
-                    pcm_samples: split.truehd_pcm_samples.get(au_index).cloned().flatten(),
-                });
-            }
-        }
-        truehd_major_sync_edges.push(major_sync_edges_for_timeline(&truehd_timeline, &split.report.truehd_access_units));
+        let item_pcm_edges = truehd_pcm_edges_for_timeline(&truehd_timeline, &split.report.truehd_pcm_edge_evidence);
+        truehd_major_sync_edges.push(major_sync_edges_for_timeline(&truehd_timeline, &split.report.truehd_timeline_frames));
         truehd_pcm_edges.push(item_pcm_edges);
         truehd_timelines.push(truehd_timeline);
 
@@ -1829,7 +1807,7 @@ pub fn build_playlist_timing_diagnostics(
             clip_id: item.clip_id.clone(),
             connection_condition: item.connection_condition,
             pid,
-            truehd_frames: split.report.truehd_access_units.len(),
+            truehd_frames: split.report.truehd_timeline_frames.len(),
             ac3_frames: split.report.ac3_frames.len(),
             truehd_timeline_frames,
             ac3_timeline_frames,
@@ -1837,9 +1815,11 @@ pub fn build_playlist_timing_diagnostics(
 
         // Consume this PlayItem's full AU diagnostics immediately. The writer
         // streams each record and retains only the two boundary AUs needed later.
-        truehd_internal_timing_writer.write_item(
+        let diagnostic_spool = split.truehd_diagnostics_spool.as_ref()
+            .context("TrueHD diagnostic spool missing for diagnose path")?;
+        truehd_internal_timing_writer.write_item_from_reader(
             item,
-            split.report.truehd_access_units,
+            BufReader::new(diagnostic_spool.reopen().context("reopening TrueHD diagnostic spool")?),
             truehd_timelines.last().context("TrueHD timeline missing after PlayItem construction")?,
         )?;
     }

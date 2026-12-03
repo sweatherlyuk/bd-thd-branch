@@ -236,6 +236,24 @@ pub struct TrueHdRange {
     pub pcm_channel_count: Option<usize>,
 }
 
+/// Compact TrueHD metadata required to construct the playlist timeline and protect major-sync edges.
+/// Parser/restart diagnostics are streamed separately and are not retained per AU in memory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrueHdTimelineFrame {
+    pub offset: usize,
+    pub length: usize,
+    pub major_sync: bool,
+    pub containing_pes_pts_90khz: Option<u64>,
+    pub containing_pes_unwrapped_pts_90khz: Option<i64>,
+    pub pts_90khz_subticks: Option<i64>,
+    pub duration_90khz_subticks: Option<i64>,
+    pub pts_provenance: Option<String>,
+    pub pts_anchor_pes_index: Option<usize>,
+    pub pts_anchor_elementary_offset: Option<u64>,
+    pub pts_anchor_unwrapped_90khz: Option<i64>,
+    pub pts_anchor_frame_delta: Option<i64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MixedAudioInspection {
     pub truehd_access_units: Vec<TrueHdRange>,

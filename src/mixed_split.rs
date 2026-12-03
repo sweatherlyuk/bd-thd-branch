@@ -9,7 +9,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    audio_split::{find_ac3_candidates, Ac3Candidate, TrueHdRange},
+    audio_split::{find_ac3_candidates, Ac3Candidate, TrueHdRange, TrueHdTimelineFrame},
     frame_duration_90khz_subticks, PesSegment,
 };
 use truehd::process::{decode::Decoder, parse::Parser};
@@ -17,7 +17,13 @@ use truehd::utils::errors::ExtractError;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MixedClipSplitReport {
+    /// Legacy full diagnostic records; empty on the bounded playlist path.
     pub truehd_access_units: Vec<TrueHdRange>,
+    /// Compact per-AU timeline metadata retained for playlist construction.
+    pub truehd_timeline_frames: Vec<TrueHdTimelineFrame>,
+    /// PCM/statistics for only the AUs surrounding the trimmed IN/OUT edges.
+    #[serde(skip)]
+    pub truehd_pcm_edge_evidence: Vec<TrueHdPcmEdgeEvidence>,
     pub ac3_frames: Vec<Ac3Candidate>,
     pub extractor_errors: usize,
     pub truehd_parse_errors: usize,
@@ -26,7 +32,7 @@ pub struct MixedClipSplitReport {
     pub note: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct MixedClipSplit {
     pub truehd_bytes: Vec<u8>,
     pub ac3_bytes: Vec<u8>,
@@ -34,6 +40,8 @@ pub struct MixedClipSplit {
     /// In PlayItem-aware splits this is aligned with report.truehd_access_units;
     /// generic per-clip splits leave the vector empty.
     pub truehd_pcm_samples: Vec<Option<Vec<[i32; 16]>>>,
+    /// Per-AU internal-clock/parser diagnostics streamed to a temporary JSONL spool.
+    pub truehd_diagnostics_spool: Option<tempfile::NamedTempFile>,
     pub report: MixedClipSplitReport,
 }
 
@@ -220,91 +228,91 @@ fn original_offset(runs: &[KeptRun], filtered_offset: usize) -> Option<usize> {
         .map(|run| run.original_start + filtered_offset - run.filtered_start)
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrueHdPcmEdgeEvidence {
+    pub frame_index: usize, pub source_offset: u64,
+    pub sample_rate_hz: Option<u32>, pub channel_count: Option<usize>,
+    pub first_sample: Option<[i32; 16]>, pub last_sample: Option<[i32; 16]>,
+    pub head_local_peak_abs_delta: Option<i64>, pub head_local_sum_squares: Option<u64>,
+    pub head_local_delta_count: usize, pub tail_local_peak_abs_delta: Option<i64>,
+    pub tail_local_sum_squares: Option<u64>, pub tail_local_delta_count: usize,
+    pub pcm_samples: Option<Vec<[i32; 16]>>,
+}
+#[derive(Debug, Clone, Default)]
+struct TrueHdPcmEdgeMetadata {
+    sample_rate_hz: Option<u32>, channel_count: Option<usize>,
+    first_sample: Option<[i32; 16]>, last_sample: Option<[i32; 16]>,
+    head_local_peak_abs_delta: Option<i64>, head_local_sum_squares: Option<u64>,
+    head_local_delta_count: usize, tail_local_peak_abs_delta: Option<i64>,
+    tail_local_sum_squares: Option<u64>, tail_local_delta_count: usize,
+}
 #[derive(Debug, Clone)]
 struct CapturedPcmAu {
-    frame_index: usize,
-    samples: Option<Vec<[i32; 16]>>,
+    frame_index: usize, source_offset: u64,
+    metadata: TrueHdPcmEdgeMetadata, samples: Option<Vec<[i32; 16]>>,
 }
-
 #[derive(Debug)]
 struct PcmBoundaryCapture {
-    in_pts_subticks: i128,
-    out_pts_subticks: i128,
-    first_two: Vec<CapturedPcmAu>,
-    start: Option<CapturedPcmAu>,
-    start_next: Option<CapturedPcmAu>,
-    end_previous: Option<CapturedPcmAu>,
+    in_pts_subticks: i128, out_pts_subticks: i128,
+    first_two: Vec<CapturedPcmAu>, start: Option<CapturedPcmAu>,
+    start_next: Option<CapturedPcmAu>, end_previous: Option<CapturedPcmAu>,
     end_last: Option<CapturedPcmAu>,
 }
-
 impl PcmBoundaryCapture {
     fn new(in_time_45khz: u64, out_time_45khz: u64) -> Self {
         Self {
             in_pts_subticks: i128::from(in_time_45khz) * 2 * i128::from(crate::PTS_SUBTICKS_PER_TICK),
             out_pts_subticks: i128::from(out_time_45khz) * 2 * i128::from(crate::PTS_SUBTICKS_PER_TICK),
-            first_two: Vec::with_capacity(2),
-            start: None,
-            start_next: None,
-            end_previous: None,
-            end_last: None,
+            first_two: Vec::with_capacity(2), start: None, start_next: None,
+            end_previous: None, end_last: None,
         }
     }
-
-    fn observe(&mut self, frame_index: usize, pts: i64, samples: Option<Vec<[i32; 16]>>) {
-        let entry = CapturedPcmAu { frame_index, samples };
-        if self.first_two.len() < 2 {
-            self.first_two.push(entry.clone());
-        }
+    fn observe(&mut self, frame_index: usize, source_offset: usize, pts: i64,
+        metadata: TrueHdPcmEdgeMetadata, samples: Option<Vec<[i32; 16]>>) {
+        let entry = CapturedPcmAu { frame_index, source_offset: source_offset as u64, metadata, samples };
+        if self.first_two.len() < 2 { self.first_two.push(entry.clone()); }
         let pts = i128::from(pts);
         if pts <= self.in_pts_subticks {
-            self.start = Some(entry.clone());
-            self.start_next = None;
+            self.start = Some(entry.clone()); self.start_next = None;
         } else if self.start.as_ref().is_some_and(|start|
-            frame_index == start.frame_index + 1) && self.start_next.is_none()
-        {
+            frame_index == start.frame_index + 1) && self.start_next.is_none() {
             self.start_next = Some(entry.clone());
         }
         if pts <= self.out_pts_subticks {
-            self.end_previous = self.end_last.take();
-            self.end_last = Some(entry);
+            self.end_previous = self.end_last.take(); self.end_last = Some(entry);
         }
     }
-
-    fn finish(self, frame_count: usize) -> Vec<Option<Vec<[i32; 16]>>> {
-        let mut output = vec![None; frame_count];
+    fn finish(self) -> Vec<TrueHdPcmEdgeEvidence> {
         let start = self.start.or_else(|| self.first_two.first().cloned());
         let end = self.end_last.or_else(|| self.first_two.first().cloned());
-        let (Some(start), Some(end)) = (start, end) else { return output };
-        let start_index = start.frame_index;
-        let end_index = end.frame_index;
+        let (Some(start), Some(end)) = (start, end) else { return Vec::new() };
+        let start_index = start.frame_index; let end_index = end.frame_index;
         let mut selected = vec![start];
         if start_index < end_index {
-            if let Some(next) = self.start_next.filter(|entry|
-                entry.frame_index == start_index + 1 && entry.frame_index <= end_index)
-            {
+            if let Some(next) = self.start_next.filter(|e| e.frame_index == start_index + 1 && e.frame_index <= end_index) {
                 selected.push(next);
-            } else if let Some(next) = self.first_two.iter().find(|entry|
-                entry.frame_index == start_index + 1).cloned()
-            {
+            } else if let Some(next) = self.first_two.iter().find(|e| e.frame_index == start_index + 1).cloned() {
                 selected.push(next);
             }
         }
         if end_index > start_index {
-            if let Some(previous) = self.end_previous.filter(|entry|
-                entry.frame_index + 1 == end_index && entry.frame_index >= start_index)
-            {
+            if let Some(previous) = self.end_previous.filter(|e| e.frame_index + 1 == end_index && e.frame_index >= start_index) {
                 selected.push(previous);
             }
         }
         selected.push(end);
-        selected.sort_by_key(|entry| entry.frame_index);
-        selected.dedup_by_key(|entry| entry.frame_index);
-        for entry in selected {
-            if entry.frame_index < output.len() {
-                output[entry.frame_index] = entry.samples;
-            }
-        }
-        output
+        selected.sort_by_key(|e| e.frame_index); selected.dedup_by_key(|e| e.frame_index);
+        selected.into_iter().map(|e| TrueHdPcmEdgeEvidence {
+            frame_index: e.frame_index, source_offset: e.source_offset,
+            sample_rate_hz: e.metadata.sample_rate_hz, channel_count: e.metadata.channel_count,
+            first_sample: e.metadata.first_sample, last_sample: e.metadata.last_sample,
+            head_local_peak_abs_delta: e.metadata.head_local_peak_abs_delta,
+            head_local_sum_squares: e.metadata.head_local_sum_squares,
+            head_local_delta_count: e.metadata.head_local_delta_count,
+            tail_local_peak_abs_delta: e.metadata.tail_local_peak_abs_delta,
+            tail_local_sum_squares: e.metadata.tail_local_sum_squares,
+            tail_local_delta_count: e.metadata.tail_local_delta_count, pcm_samples: e.samples,
+        }).collect()
     }
 }
 
@@ -319,7 +327,7 @@ impl PcmBoundaryCapture {
 /// trim PlayItem IN/OUT points, apply seamless-branch selection, or repair restart
 /// headers/lossless checks. Callers must not concatenate its per-clip outputs.
 pub fn split_mixed_clip(data: &[u8], pes_segments: &[PesSegment]) -> Result<MixedClipSplit> {
-    split_mixed_clip_internal(data, pes_segments, None, true)
+    split_mixed_clip_internal(data, pes_segments, None, true, true, false)
 }
 
 /// Split a PlayItem payload and retain full PCM only for the two AUs at each
@@ -332,7 +340,7 @@ pub fn split_mixed_clip_for_playitem(
     out_time_45khz: u64,
 ) -> Result<MixedClipSplit> {
     ensure!(out_time_45khz > in_time_45khz, "PlayItem OUT must be after IN");
-    split_mixed_clip_internal(data, pes_segments, Some((in_time_45khz, out_time_45khz)), true)
+    split_mixed_clip_internal(data, pes_segments, Some((in_time_45khz, out_time_45khz)), true, true, false)
 }
 
 /// PlayItem split variant for production. Compressed payload bytes remain in
@@ -340,15 +348,23 @@ pub fn split_mixed_clip_for_playitem(
 /// PCM evidence are retained in memory.
 pub fn split_mixed_clip_for_playitem_bounded(data: &[u8], pes_segments: &[PesSegment], in_time_45khz: u64, out_time_45khz: u64) -> Result<MixedClipSplit> {
     ensure!(out_time_45khz > in_time_45khz, "PlayItem OUT must be after IN");
-    split_mixed_clip_internal(data, pes_segments, Some((in_time_45khz, out_time_45khz)), false)
+    split_mixed_clip_internal(data, pes_segments, Some((in_time_45khz, out_time_45khz)), false, false, false)
 }
 
+
+/// Stream heavy per-AU parser/restart diagnostics to a temporary JSONL file.
+pub fn split_mixed_clip_for_playitem_diagnostics(data: &[u8], pes_segments: &[PesSegment], in_time_45khz: u64, out_time_45khz: u64) -> Result<MixedClipSplit> {
+    ensure!(out_time_45khz > in_time_45khz, "PlayItem OUT must be after IN");
+    split_mixed_clip_internal(data, pes_segments, Some((in_time_45khz, out_time_45khz)), false, false, true)
+}
 
 fn split_mixed_clip_internal(
     data: &[u8],
     pes_segments: &[PesSegment],
     pcm_window: Option<(u64, u64)>,
     retain_payload_bytes: bool,
+    retain_access_unit_metadata: bool,
+    stream_diagnostics: bool,
 ) -> Result<MixedClipSplit> {
     use truehd::process::extract::Extractor;
 
@@ -401,13 +417,17 @@ fn split_mixed_clip_internal(
     // Feed fixed-size chunks; the extractor retains only a partial AU and sync-search tail.
     let mut truehd_bytes = Vec::new();
     let mut truehd_access_units = Vec::new();
+    let mut truehd_timeline_frames = Vec::new();
+    let mut truehd_diagnostics_spool = if stream_diagnostics {
+        Some(tempfile::NamedTempFile::new().context("creating TrueHD diagnostics spool")?)
+    } else { None };
     let mut pcm_capture = pcm_window.map(|(in_time, out_time)|
         PcmBoundaryCapture::new(in_time, out_time));
     // PCM preceding the first usable PTS anchor is needed for backward
     // propagation, but may span a long prefix. Keep those samples on disk and
     // retain only offsets/lengths in RAM until the anchor is found.
     let mut pending_pcm_file = tempfile::tempfile().context("creating pending PCM spool")?;
-    let mut pending_pcm_aus: Vec<(usize, Option<i64>, Option<(u64, usize)>)> = Vec::new();
+    let mut pending_pcm_aus: Vec<(usize, usize, Option<i64>, Option<(u64, usize)>, TrueHdPcmEdgeMetadata)> = Vec::new();
     let mut first_pts_anchor_seen = false;
     let mut next_pts_subticks: Option<i128> = None;
     let mut extractor_errors = 0usize;
@@ -450,7 +470,7 @@ fn split_mixed_clip_internal(
         ensure!(filtered_end <= filtered_len, "TrueHD AU exceeds filtered payload");
         let source_start = original_offset(&runs, filtered_start)
             .context("cannot map TrueHD AU start back to source payload")?;
-        if truehd_access_units.is_empty() && filtered_start > expected_filtered_offset {
+        if truehd_timeline_frames.is_empty() && filtered_start > expected_filtered_offset {
             ensure!(leading_unanchored_end > 0,
                 "unclassified bytes before the first TrueHD AU are outside a leading unanchored PES prefix");
             expected_filtered_offset = filtered_start;
@@ -570,92 +590,106 @@ fn split_mixed_clip_internal(
             let frame_pts = next_pts_subticks.map(|value| i64::try_from(value)
                 .map_err(|_| anyhow::anyhow!("PCM diagnostic frame PTS exceeds signed 64-bit range")))
                 .transpose()?;
-            let frame_index = truehd_access_units.len();
+            let frame_index = truehd_timeline_frames.len();
             if let Some(pts) = frame_pts {
                 if !first_pts_anchor_seen {
                     let mut back_pts = i128::from(pts);
                     let mut backfilled = Vec::new();
-                    for (pending_index, pending_duration, pending_pcm_ref) in pending_pcm_aus.drain(..).rev() {
+                    for (pending_index, pending_source_offset, pending_duration, pending_pcm_ref, pending_metadata) in pending_pcm_aus.drain(..).rev() {
                         let Some(pending_duration) = pending_duration else { break };
                         back_pts -= i128::from(pending_duration);
                         let pending_pts = i64::try_from(back_pts)
                             .map_err(|_| anyhow::anyhow!("back-propagated PCM diagnostic PTS exceeds signed 64-bit range"))?;
-                        backfilled.push((pending_index, pending_pts, pending_pcm_ref));
+                        backfilled.push((pending_index, pending_source_offset, pending_pts, pending_pcm_ref, pending_metadata));
                     }
-                    for (pending_index, pending_pts, pending_pcm_ref) in backfilled.into_iter().rev() {
+                    for (pending_index, pending_source_offset, pending_pts, pending_pcm_ref, pending_metadata) in backfilled.into_iter().rev() {
                         let pending_samples = pending_pcm_ref
                             .map(|(offset, count)| load_pcm_samples(&mut pending_pcm_file, offset, count))
                             .transpose()?;
-                        capture.observe(pending_index, pending_pts, pending_samples);
+                        capture.observe(pending_index, pending_source_offset, pending_pts, pending_metadata, pending_samples);
                     }
                     first_pts_anchor_seen = true;
                 }
-                capture.observe(frame_index, pts, pcm_samples.take());
+                capture.observe(frame_index, source_start, pts, TrueHdPcmEdgeMetadata {
+                    sample_rate_hz, channel_count: pcm_channel_count, first_sample: pcm_first_sample,
+                    last_sample: pcm_last_sample, head_local_peak_abs_delta: pcm_head_local_peak_abs_delta,
+                    head_local_sum_squares: pcm_head_local_sum_squares, head_local_delta_count: pcm_head_local_delta_count,
+                    tail_local_peak_abs_delta: pcm_tail_local_peak_abs_delta, tail_local_sum_squares: pcm_tail_local_sum_squares,
+                    tail_local_delta_count: pcm_tail_local_delta_count,
+                }, pcm_samples.take());
             } else if !first_pts_anchor_seen {
                 let pending_pcm_ref = pcm_samples.take()
                     .map(|samples| spool_pcm_samples(&mut pending_pcm_file, &samples))
                     .transpose()?;
-                pending_pcm_aus.push((frame_index, duration, pending_pcm_ref));
+                pending_pcm_aus.push((frame_index, source_start, duration, pending_pcm_ref, TrueHdPcmEdgeMetadata {
+                    sample_rate_hz, channel_count: pcm_channel_count, first_sample: pcm_first_sample,
+                    last_sample: pcm_last_sample, head_local_peak_abs_delta: pcm_head_local_peak_abs_delta,
+                    head_local_sum_squares: pcm_head_local_sum_squares, head_local_delta_count: pcm_head_local_delta_count,
+                    tail_local_peak_abs_delta: pcm_tail_local_peak_abs_delta, tail_local_sum_squares: pcm_tail_local_sum_squares,
+                    tail_local_delta_count: pcm_tail_local_delta_count,
+                }));
             }
             next_pts_subticks = match (next_pts_subticks, duration) {
                 (Some(value), Some(duration)) => Some(value + i128::from(duration)),
                 _ => None,
             };
         }
-        truehd_access_units.push(TrueHdRange {
-            offset: source_start,
-            length: frame.data.len(),
-            major_sync: frame.is_major_sync(),
-            input_timing_16,
-            restart_output_timings,
-            parser_branch_advance_samples,
-            parser_branch_valid,
-            parser_branch_failed_conditions,
-            containing_pes_pts_90khz: pts,
-            containing_pes_unwrapped_pts_90khz: unwrapped_pts,
-            decoded_samples,
-            sample_rate_hz,
-            presentation_sample_start,
-            pts_90khz_subticks: None,
-            duration_90khz_subticks: duration,
-            pts_provenance: None,
-            pts_anchor_pes_index: None,
-            pts_anchor_elementary_offset: None,
-            pts_anchor_unwrapped_90khz: None,
-            pts_anchor_frame_delta: None,
-            pcm_first_sample,
-            pcm_last_sample,
-            pcm_head_local_peak_abs_delta,
-            pcm_head_local_sum_squares,
-            pcm_head_local_delta_count,
-            pcm_tail_local_peak_abs_delta,
-            pcm_tail_local_sum_squares,
-            pcm_tail_local_delta_count,
-            pcm_channel_count,
+        let range = TrueHdRange {
+            offset: source_start, length: frame.data.len(), major_sync: frame.is_major_sync(),
+            input_timing_16, restart_output_timings, parser_branch_advance_samples,
+            parser_branch_valid, parser_branch_failed_conditions,
+            containing_pes_pts_90khz: pts, containing_pes_unwrapped_pts_90khz: unwrapped_pts,
+            decoded_samples, sample_rate_hz, presentation_sample_start,
+            pts_90khz_subticks: None, duration_90khz_subticks: duration,
+            pts_provenance: None, pts_anchor_pes_index: None, pts_anchor_elementary_offset: None,
+            pts_anchor_unwrapped_90khz: None, pts_anchor_frame_delta: None,
+            pcm_first_sample, pcm_last_sample, pcm_head_local_peak_abs_delta,
+            pcm_head_local_sum_squares, pcm_head_local_delta_count, pcm_tail_local_peak_abs_delta,
+            pcm_tail_local_sum_squares, pcm_tail_local_delta_count, pcm_channel_count,
+        };
+        truehd_timeline_frames.push(TrueHdTimelineFrame {
+            offset: source_start, length: frame.data.len(), major_sync: range.major_sync,
+            containing_pes_pts_90khz: pts, containing_pes_unwrapped_pts_90khz: unwrapped_pts,
+            pts_90khz_subticks: None, duration_90khz_subticks: duration,
+            pts_provenance: None, pts_anchor_pes_index: None, pts_anchor_elementary_offset: None,
+            pts_anchor_unwrapped_90khz: None, pts_anchor_frame_delta: None,
         });
+        if retain_access_unit_metadata { truehd_access_units.push(range.clone()); }
+        if let Some(spool) = truehd_diagnostics_spool.as_mut() {
+            serde_json::to_writer(spool.as_file_mut(), &range).context("serializing TrueHD AU diagnostics to spool")?;
+            spool.as_file_mut().write_all(b"\n").context("terminating TrueHD AU diagnostics spool record")?;
+        }
         if retain_payload_bytes { truehd_bytes.extend_from_slice(&frame.data); }
         expected_filtered_offset = filtered_end;
         }
     }
 
-    ensure!(!truehd_access_units.is_empty(), "no TrueHD access units were extracted");
+    ensure!(!truehd_timeline_frames.is_empty(), "no TrueHD access units were extracted");
     ensure!(
         expected_filtered_offset == filtered_len,
         "{} trailing/unclassified bytes remain after the final TrueHD AU",
         filtered_len.saturating_sub(expected_filtered_offset)
     );
 
-    let truehd_offsets: Vec<usize> = truehd_access_units.iter().map(|frame| frame.offset).collect();
-    let truehd_durations: Vec<Option<i64>> = truehd_access_units.iter()
-        .map(|frame| frame.duration_90khz_subticks).collect();
+    let truehd_offsets: Vec<usize> = truehd_timeline_frames.iter().map(|frame| frame.offset).collect();
+    let truehd_durations: Vec<Option<i64>> = truehd_timeline_frames.iter().map(|frame| frame.duration_90khz_subticks).collect();
     let truehd_pts = assign_frame_pts(&truehd_offsets, &truehd_durations, pes_segments, timestamp_prefix_bytes)?;
-    for (frame, assignment) in truehd_access_units.iter_mut().zip(truehd_pts) {
+    for (index, assignment) in truehd_pts.into_iter().enumerate() {
+        let frame = &mut truehd_timeline_frames[index];
         frame.pts_90khz_subticks = assignment.pts_90khz_subticks;
-        frame.pts_provenance = assignment.provenance;
+        frame.pts_provenance = assignment.provenance.clone();
         frame.pts_anchor_pes_index = assignment.anchor_pes_index;
         frame.pts_anchor_elementary_offset = assignment.anchor_elementary_offset;
         frame.pts_anchor_unwrapped_90khz = assignment.anchor_unwrapped_pts_90khz;
         frame.pts_anchor_frame_delta = assignment.anchor_frame_delta;
+        if let Some(full) = truehd_access_units.get_mut(index) {
+            full.pts_90khz_subticks = assignment.pts_90khz_subticks;
+            full.pts_provenance = assignment.provenance;
+            full.pts_anchor_pes_index = assignment.anchor_pes_index;
+            full.pts_anchor_elementary_offset = assignment.anchor_elementary_offset;
+            full.pts_anchor_unwrapped_90khz = assignment.anchor_unwrapped_pts_90khz;
+            full.pts_anchor_frame_delta = assignment.anchor_frame_delta;
+        }
     }
 
     for frame in &mut ac3_frames {
@@ -677,9 +711,9 @@ fn split_mixed_clip_internal(
     // second (start, end) index and a set of valid AC-3 offsets.
     let unresolved = unresolved_candidates.into_iter().filter(|candidate| {
         let candidate_end = candidate.offset.saturating_add(candidate.header.frame_size_bytes);
-        let range_index = truehd_access_units.partition_point(|au|
+        let range_index = truehd_timeline_frames.partition_point(|au|
             au.offset.saturating_add(au.length) <= candidate.offset);
-        !truehd_access_units.get(range_index).is_some_and(|au|
+        !truehd_timeline_frames.get(range_index).is_some_and(|au|
             candidate.offset < au.offset.saturating_add(au.length) && candidate_end > au.offset)
     }).count();
     ensure!(
@@ -687,15 +721,20 @@ fn split_mixed_clip_internal(
         "{unresolved} unclassified AC-3-like candidates remain outside the TrueHD AUs"
     );
 
-    let truehd_pcm_samples = pcm_capture
-        .map(|capture| capture.finish(truehd_access_units.len()))
-        .unwrap_or_default();
+    let truehd_pcm_edge_evidence = pcm_capture.map(PcmBoundaryCapture::finish).unwrap_or_default();
+    let mut truehd_pcm_samples = if retain_access_unit_metadata && pcm_window.is_some() { vec![None; truehd_timeline_frames.len()] } else { Vec::new() };
+    if retain_access_unit_metadata && pcm_window.is_some() {
+        for edge in &truehd_pcm_edge_evidence {
+            if let Some(slot) = truehd_pcm_samples.get_mut(edge.frame_index) { *slot = edge.pcm_samples.clone(); }
+        }
+    }
+    if let Some(spool) = truehd_diagnostics_spool.as_mut() {
+        spool.as_file_mut().flush().context("flushing TrueHD diagnostics spool")?;
+    }
     Ok(MixedClipSplit {
-        truehd_bytes,
-        ac3_bytes,
-        truehd_pcm_samples,
+        truehd_bytes, ac3_bytes, truehd_pcm_samples, truehd_diagnostics_spool,
         report: MixedClipSplitReport {
-            truehd_access_units,
+            truehd_access_units, truehd_timeline_frames, truehd_pcm_edge_evidence,
             ac3_frames,
             extractor_errors,
             truehd_parse_errors,
@@ -726,10 +765,31 @@ mod tests {
         let segments: [PesSegment; 0] = [];
         let expected = split_mixed_clip_for_playitem(source, &segments, 0, 100).unwrap();
         let actual = split_mixed_clip_for_playitem_bounded(source, &segments, 0, 100).unwrap();
-        assert_eq!(actual.report, expected.report);
-        assert_eq!(actual.truehd_pcm_samples, expected.truehd_pcm_samples);
+        assert_eq!(actual.report.truehd_timeline_frames, expected.report.truehd_timeline_frames);
+        assert_eq!(actual.report.truehd_pcm_edge_evidence, expected.report.truehd_pcm_edge_evidence);
+        assert_eq!(actual.report.ac3_frames, expected.report.ac3_frames);
+        assert!(actual.report.truehd_access_units.is_empty());
+        assert!(actual.truehd_pcm_samples.is_empty());
         assert!(actual.truehd_bytes.is_empty());
         assert!(actual.ac3_bytes.is_empty());
+
+        let diagnostic = split_mixed_clip_for_playitem_diagnostics(source, &segments, 0, 100).unwrap();
+        let spool = diagnostic.truehd_diagnostics_spool.as_ref().unwrap();
+        let reader = std::io::BufReader::new(spool.reopen().unwrap());
+        let streamed: Vec<TrueHdRange> = std::io::BufRead::lines(reader)
+            .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+            .collect();
+        assert_eq!(streamed.len(), expected.report.truehd_access_units.len());
+        for (actual, expected) in streamed.iter().zip(&expected.report.truehd_access_units) {
+            assert_eq!(actual.offset, expected.offset);
+            assert_eq!(actual.length, expected.length);
+            assert_eq!(actual.major_sync, expected.major_sync);
+            assert_eq!(actual.input_timing_16, expected.input_timing_16);
+            assert_eq!(actual.restart_output_timings, expected.restart_output_timings);
+            assert_eq!(actual.parser_branch_advance_samples, expected.parser_branch_advance_samples);
+            assert_eq!(actual.parser_branch_valid, expected.parser_branch_valid);
+            assert_eq!(actual.parser_branch_failed_conditions, expected.parser_branch_failed_conditions);
+        }
     }
 
     #[test]

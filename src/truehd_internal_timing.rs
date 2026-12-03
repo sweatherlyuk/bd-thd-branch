@@ -5,7 +5,7 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{io::{BufWriter, Write}, path::Path};
+use std::{io::{BufRead, BufWriter, Write}, path::Path};
 
 use crate::{audio_split::TrueHdRange, DiscPlayItemReport, PlayItemAudioTimeline, PlaylistFrameSelectionPlan};
 
@@ -393,6 +393,54 @@ impl TrueHdInternalTimingWriter {
             {
                 boundary_item.access_units.push(record);
             }
+        }
+        write!(self.json, "]}}")?;
+        self.boundary_items.push(boundary_item);
+        self.items_written += 1;
+        Ok(())
+    }
+
+    /// Consume the JSONL diagnostic spool one AU at a time, retaining only the
+    /// first AU and the trimmed outgoing-penultimate AU for boundary reporting.
+    pub fn write_item_from_reader<R: BufRead>(
+        &mut self,
+        item: &DiscPlayItemReport,
+        reader: R,
+        timeline: &PlayItemAudioTimeline,
+    ) -> Result<()> {
+        if self.items_written > 0 { write!(self.json, ",")?; }
+        write!(self.json, "\n    {{\"play_item_index\":{},\"clip_id\":{},\"access_units\":[",
+            item.index, serde_json::to_string(&item.clip_id)?)?;
+
+        let outgoing_previous_offset = timeline.frames.len().checked_sub(2)
+            .and_then(|index| timeline.frames.get(index))
+            .map(|frame| frame.source_offset);
+        let incoming_first_offset = timeline.frames.first().map(|frame| frame.source_offset);
+        let mut boundary_item = TrueHdInternalPlayItemTiming {
+            play_item_index: item.index,
+            clip_id: item.clip_id.clone(),
+            access_units: Vec::with_capacity(2),
+        };
+        let mut state = ClockState::default();
+        let mut records_written = 0usize;
+        for (au_index, line) in reader.lines().enumerate() {
+            let line = line.context("reading TrueHD AU diagnostics spool")?;
+            if line.is_empty() { continue; }
+            let au: TrueHdRange = serde_json::from_str(&line)
+                .with_context(|| format!("parsing TrueHD AU diagnostics spool record {}", au_index))?;
+            let record = build_au_timing(item, au_index, au, &mut state);
+            if records_written > 0 { write!(self.json, ",")?; }
+            write!(self.json, "\n      ")?;
+            serde_json::to_writer_pretty(&mut self.json, &record)
+                .with_context(|| format!("serializing TrueHD AU {} for PlayItem {}", au_index, item.index))?;
+            write_au_csv_row(&mut self.csv, &record)?;
+            let source_offset = record.source_offset as u64;
+            if outgoing_previous_offset == Some(source_offset)
+                || incoming_first_offset == Some(source_offset)
+            {
+                boundary_item.access_units.push(record);
+            }
+            records_written += 1;
         }
         write!(self.json, "]}}")?;
         self.boundary_items.push(boundary_item);
