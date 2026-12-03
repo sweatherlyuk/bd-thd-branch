@@ -292,6 +292,9 @@ fn probe_clip_from_es_file(
     demux: crate::DemuxReport,
 ) -> Result<ClipVideoProbe> {
     use crate::native_video::{access_units, VideoCodec};
+    if let Some(error) = &demux.demux_error {
+        anyhow::bail!("video PID demux failed: {error}");
+    }
     let codec = video_codec(coding_type)?;
     es_file.seek(SeekFrom::Start(0)).context("rewinding temporary video elementary-stream spool")?;
     // SAFETY: the temporary elementary file is immutable while this mapping is alive.
