@@ -1708,8 +1708,21 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
         .context("creating temporary diagnostic working directory")?;
     let working_dir = temporary_working_directory.path();
 
-    let mut video_demux_cache = crate::video_timing::VideoDemuxCache::new();
+    let mut video_timing_collector = crate::video_timing::VideoTimingCollector::new(scan.items.len());
     let mut audio_demux_cache: std::collections::HashMap<(String, u16, Option<(u16, u8)>), (std::path::PathBuf, crate::DemuxReport)> = std::collections::HashMap::new();
+    // Keep an audio spool only until the final PlayItem that needs this exact
+    // source/PID/video-selection combination has been analysed.
+    let mut audio_demux_remaining_uses: std::collections::HashMap<(String, u16, Option<(u16, u8)>), usize> = std::collections::HashMap::new();
+    for item in &scan.items {
+        if item.matched_truehd_pids.len() == 1 {
+            let pid = item.matched_truehd_pids[0];
+            let video_selection = (item.playlist_primary_video_pids.len() == 1
+                && item.playlist_primary_video_coding_types.len() == 1)
+                .then(|| (item.playlist_primary_video_pids[0], item.playlist_primary_video_coding_types[0]))
+                .filter(|(video_pid, _)| *video_pid != pid);
+            *audio_demux_remaining_uses.entry((item.stream_path.clone(), pid, video_selection)).or_insert(0) += 1;
+        }
+    }
 
     let mut truehd_timelines = Vec::with_capacity(scan.items.len());
     let mut ac3_timelines = Vec::with_capacity(scan.items.len());
@@ -1758,6 +1771,7 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
             .then(|| (item.playlist_primary_video_pids[0], item.playlist_primary_video_coding_types[0]))
             .filter(|(video_pid, _)| *video_pid != pid);
         let cache_key = (item.stream_path.clone(), pid, video_selection);
+        let mut video_es: Option<(std::path::PathBuf, crate::DemuxReport)> = None;
         let (es_path, demux_report) = if let Some((cached_path, cached_report)) = audio_demux_cache.get(&cache_key) {
             (cached_path.clone(), cached_report.clone())
         } else {
@@ -1788,10 +1802,7 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
                 ))?;
                 video_es_writer.flush().context("flushing temporary video payload")?;
                 drop(video_es_writer);
-                video_demux_cache.insert(
-                    (item.stream_path.clone(), video_pid, coding_type),
-                    (video_es_path, video_report),
-                );
+                video_es = Some((video_es_path, video_report));
                 audio_report
             } else {
                 crate::demux_pid_to_writer(BufReader::new(m2ts), pid, 0, &mut es_writer)
@@ -1920,9 +1931,34 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
                 truehd_timelines.last().context("TrueHD timeline missing after PlayItem construction")?,
             )?;
         }
+
+        // Probe video now, while this clip's shared-demux spool is available.
+        // The collector caches the parsed clip result for repeated PlayItems,
+        // so the video spool itself can be removed immediately afterwards.
+        video_timing_collector.push_item(
+            item,
+            video_es.as_ref().map(|(path, report)| (path.as_path(), report)),
+        );
+        if let Some((video_es_path, _)) = video_es {
+            remove_optional_report_if_present(&video_es_path)?;
+        }
+
+        // The mmap and file handle must be closed before deleting the spool
+        // (notably on Windows). Preserve it only while a later PlayItem reuses
+        // this exact demux selection.
+        drop(es);
+        drop(es_file);
+        if let Some(remaining) = audio_demux_remaining_uses.get_mut(&cache_key) {
+            *remaining = remaining.saturating_sub(1);
+            if *remaining == 0 {
+                audio_demux_remaining_uses.remove(&cache_key);
+                audio_demux_cache.remove(&cache_key);
+                remove_optional_report_if_present(&es_path)?;
+            }
+        }
     }
 
-    let video_timing = crate::video_timing::collect_with_demux_cache(&scan.items, &video_demux_cache);
+    let video_timing = video_timing_collector.finish();
     crate::write_json(&video_timing, &video_timing_json_path)?;
     crate::video_timing::write_boundaries_csv(&video_timing, &video_timing_csv_path)?;
     crate::video_timing::write_pes_csv(&video_timing, &video_timing_pes_csv_path)?;
