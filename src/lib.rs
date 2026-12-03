@@ -788,6 +788,19 @@ pub struct PesSegment {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeadingUnanchoredPacket {
+    /// Zero-based transport-packet index in the source M2TS file.
+    pub source_packet_index: u64,
+    /// Byte offset of the complete source packet from the start of the M2TS/TS file.
+    pub source_packet_byte_offset: u64,
+    /// Payload start offset relative to the complete source packet.
+    pub payload_offset_in_packet: usize,
+    pub payload_length: usize,
+    pub elementary_start: u64,
+    pub elementary_end: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DemuxReport {
     pub pid: u16,
     pub packet_size: usize,
@@ -808,6 +821,9 @@ pub struct DemuxReport {
     pub leading_unanchored_elementary_start: Option<u64>,
     #[serde(default)]
     pub leading_unanchored_elementary_end: Option<u64>,
+    /// Source transport-packet provenance for each leading unanchored payload fragment.
+    #[serde(default)]
+    pub leading_unanchored_packet_details: Vec<LeadingUnanchoredPacket>,
     pub pts_90khz: Vec<u64>,
     /// PTS values unwrapped across the 33-bit MPEG clock rollover.
     #[serde(default)]
@@ -840,10 +856,11 @@ pub fn demux_pid_to_writer<R: Read, W: Write>(mut reader: R, pid: u16, pes_paylo
     let mut report = DemuxReport {
         pid, packet_size, pes_packets: 0, elementary_bytes: 0, continuity_errors: 0, transport_errors: 0, demux_error: None,
         leading_unanchored_bytes: 0, leading_unanchored_packets: 0, leading_unanchored_elementary_start: None,
-        leading_unanchored_elementary_end: None, pts_90khz: Vec::new(), unwrapped_pts_90khz: Vec::new(), pes_segments: Vec::new(),
+        leading_unanchored_elementary_end: None, leading_unanchored_packet_details: Vec::new(), pts_90khz: Vec::new(), unwrapped_pts_90khz: Vec::new(), pes_segments: Vec::new(),
     };
     let mut seen_pusi = false;
     let mut last_cc: Option<u8> = None;
+    let source_packet_index = std::cell::Cell::new(0u64);
     let advance_packet = |reader: &mut R, packet: &mut Vec<u8>| -> Result<bool> {
         let mut first_byte = [0u8; 1];
         let first_read = loop {
@@ -856,6 +873,7 @@ pub fn demux_pid_to_writer<R: Read, W: Write>(mut reader: R, pid: u16, pes_paylo
         if first_read == 0 { return Ok(false); }
         packet[0] = first_byte[0];
         reader.read_exact(&mut packet[1..]).context("reading transport packet after initial packet")?;
+        source_packet_index.set(source_packet_index.get().checked_add(1).context("source packet index overflow")?);
         Ok(true)
     };
     let flush = |pes: &mut Vec<u8>, out: &mut W, rep: &mut DemuxReport, prefix: usize, pts: &mut Option<u64>| -> Result<()> {
@@ -917,11 +935,20 @@ pub fn demux_pid_to_writer<R: Read, W: Write>(mut reader: R, pid: u16, pes_paylo
             }
         } else if !seen_pusi {
             if report.leading_unanchored_elementary_start.is_none() { report.leading_unanchored_elementary_start = Some(report.elementary_bytes); }
+            let elementary_start = report.elementary_bytes;
             output.write_all(payload).context("writing leading unanchored elementary payload")?;
             report.leading_unanchored_bytes = report.leading_unanchored_bytes.checked_add(payload.len()).context("leading unanchored byte count overflow")?;
             report.leading_unanchored_packets += 1;
             report.elementary_bytes = report.elementary_bytes.checked_add(payload.len() as u64).context("elementary-stream byte count overflow")?;
             report.leading_unanchored_elementary_end = Some(report.elementary_bytes);
+            report.leading_unanchored_packet_details.push(LeadingUnanchoredPacket {
+                source_packet_index: source_packet_index.get(),
+                source_packet_byte_offset: source_packet_index.get().checked_mul(packet_size as u64).context("source packet byte offset overflow")?,
+                payload_offset_in_packet: sync_offset + payload_pos,
+                payload_length: payload.len(),
+                elementary_start,
+                elementary_end: report.elementary_bytes,
+            });
         } else if !current_pes.is_empty() { current_pes.extend_from_slice(payload); }
         if !advance_packet(&mut reader, &mut packet)? { break; }
     }
@@ -961,6 +988,7 @@ impl<'a> MultiPidDemuxState<'a> {
                 leading_unanchored_bytes: 0, leading_unanchored_packets: 0,
                 leading_unanchored_elementary_start: None,
                 leading_unanchored_elementary_end: None,
+                leading_unanchored_packet_details: Vec::new(),
                 pts_90khz: Vec::new(), unwrapped_pts_90khz: Vec::new(),
                 pes_segments: Vec::new(),
             },
