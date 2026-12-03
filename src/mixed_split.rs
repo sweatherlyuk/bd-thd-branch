@@ -364,10 +364,10 @@ fn split_mixed_clip_internal(
     let mut filtered_len = 0usize;
     let mut runs = Vec::new();
     let mut ac3_bytes = Vec::new();
-    let mut ac3_frames = Vec::with_capacity(valid_ac3.len());
+    let mut ac3_frames = valid_ac3;
     let mut source_cursor = 0usize;
 
-    for mut candidate in valid_ac3 {
+    for candidate in &mut ac3_frames {
         let end = candidate
             .offset
             .checked_add(candidate.header.frame_size_bytes)
@@ -379,7 +379,6 @@ fn split_mixed_clip_internal(
         candidate.containing_pes_pts_90khz = pts;
         candidate.containing_pes_unwrapped_pts_90khz = unwrapped;
         if retain_payload_bytes { ac3_bytes.extend_from_slice(&data[candidate.offset..end]); }
-        ac3_frames.push(candidate);
         source_cursor = end;
     }
     append_kept(data, source_cursor, data.len(), &mut filtered_file, &mut filtered_len, &mut runs)?;
