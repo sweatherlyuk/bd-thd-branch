@@ -657,6 +657,14 @@ fn csv_field(value: &str) -> String {
     format!("\"{}\"", value.replace('"', "\"\""))
 }
 
+fn remove_optional_report_if_present(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("removing stale optional report {}", path.display())),
+    }
+}
+
 fn write_audio_timing_csv(
     path: &Path,
     truehd: &[crate::PlayItemAudioTimeline],
@@ -1692,6 +1700,7 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
     let video_timing_csv_path = output_dir.join("video-timing-boundaries.csv");
     let video_timing_pes_csv_path = output_dir.join("video-timing-pes.csv");
     let video_timing_access_units_csv_path = output_dir.join("video-timing-access-units.csv");
+    let audio_timing_csv_path = output_dir.join("audio-timing.csv");
 
     let temporary_working_directory = tempfile::Builder::new()
         .prefix(".bd-thd-branch-diagnose-")
@@ -1712,6 +1721,14 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
     let truehd_internal_timing_json_path = output_dir.join("truehd-internal-timing.json");
     let truehd_internal_timing_csv_path = output_dir.join("truehd-internal-timing.csv");
     let truehd_internal_boundaries_csv_path = output_dir.join("truehd-internal-boundaries.csv");
+    if !include_truehd_internal_timing {
+        remove_optional_report_if_present(&truehd_internal_timing_json_path)?;
+        remove_optional_report_if_present(&truehd_internal_timing_csv_path)?;
+        remove_optional_report_if_present(&truehd_internal_boundaries_csv_path)?;
+    }
+    if !full_audio_timing {
+        remove_optional_report_if_present(&audio_timing_csv_path)?;
+    }
     let mut truehd_internal_timing_writer = if include_truehd_internal_timing {
         Some(crate::truehd_internal_timing::TrueHdInternalTimingWriter::new(
             &truehd_internal_timing_json_path,
@@ -2009,7 +2026,6 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
         ac3_plan.as_ref().map(|_| ac3_timelines.as_slice()), ac3_plan.as_ref(),
     );
     let audio_timing_json_path = output_dir.join("audio-timing.json");
-    let audio_timing_csv_path = output_dir.join("audio-timing.csv");
     crate::write_json(&serde_json::json!({
         "note": if full_audio_timing { "Per-PlayItem audio timing summaries. The optional companion CSV contains one row per trimmed TrueHD/AC-3 AU." } else { "Per-PlayItem audio timing summaries. The all-frame audio-timing.csv is omitted unless --full-audio-timing is requested." },
         "timebase": av_timing.timebase,
