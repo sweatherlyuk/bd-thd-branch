@@ -1852,8 +1852,17 @@ pub fn build_playlist_timing_diagnostics(
     let truehd_pcm_boundary = build_truehd_pcm_boundary_diagnostics(
         &truehd_timelines, &truehd_plan, &truehd_pcm_edges,
     );
-    let truehd_internal_timing = crate::truehd_internal_timing::build(
-        &scan.items, truehd_internal_ranges, &truehd_timelines, &truehd_plan,
+    let truehd_internal_timing_json_path = output_dir.join("truehd-internal-timing.json");
+    let truehd_internal_timing_csv_path = output_dir.join("truehd-internal-timing.csv");
+    let truehd_internal_boundaries_csv_path = output_dir.join("truehd-internal-boundaries.csv");
+    crate::truehd_internal_timing::write_reports(
+        &scan.items,
+        truehd_internal_ranges,
+        &truehd_timelines,
+        &truehd_plan,
+        &truehd_internal_timing_json_path,
+        &truehd_internal_timing_csv_path,
+        &truehd_internal_boundaries_csv_path,
     )?;
 
     let pusi_prefix_json_path = output_dir.join("pusi-prefix.json");
@@ -1925,14 +1934,6 @@ pub fn build_playlist_timing_diagnostics(
         }), &ac3_branch_timing_json_path)?;
         write_ac3_branch_timing_csv(diagnostics, &ac3_branch_timing_csv_path)?;
     }
-
-    let truehd_internal_timing_json_path = output_dir.join("truehd-internal-timing.json");
-    let truehd_internal_timing_csv_path = output_dir.join("truehd-internal-timing.csv");
-    let truehd_internal_boundaries_csv_path = output_dir.join("truehd-internal-boundaries.csv");
-    crate::write_json(&truehd_internal_timing, &truehd_internal_timing_json_path)?;
-    crate::truehd_internal_timing::write_aus_csv(&truehd_internal_timing, &truehd_internal_timing_csv_path)?;
-    crate::truehd_internal_timing::write_boundaries_csv(&truehd_internal_timing, &truehd_internal_boundaries_csv_path)?;
-    drop(truehd_internal_timing);
 
     let av_timing = crate::av_timing::build(
         &video_timing, &play_item_reports, &truehd_timelines, &truehd_plan,
