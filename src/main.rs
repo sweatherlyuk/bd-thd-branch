@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
-use bd_thd_branch::{build_playlist_candidates, build_playlist_timing_diagnostics};
+use bd_thd_branch::{build_playlist_candidates, build_playlist_timing_diagnostics_with_options};
 
 #[derive(Debug, Parser)]
 #[command(name="bd-thd-branch", version, about="Reconstruct TrueHD and AC-3 audio from Blu-ray seamless-branch playlists")]
@@ -35,6 +35,9 @@ enum Command {
         /// Destination for diagnostic JSON/CSV reports.
         #[arg(short, long)]
         output_dir: PathBuf,
+        /// Include internal timing metadata for every TrueHD AU (large reports).
+        #[arg(long)]
+        full_truehd_internal_timing: bool,
     },
 }
 
@@ -86,9 +89,9 @@ fn run()->Result<()> {
             }
             println!("{}",report.warning);
         }
-        Command::Diagnose{disc_root,playlist,output_dir}=>{
+        Command::Diagnose{disc_root,playlist,output_dir,full_truehd_internal_timing}=>{
             let playlist=resolve_playlist_argument(&disc_root,&playlist);
-            let report=build_playlist_timing_diagnostics(&disc_root,&playlist,&output_dir)
+            let report=build_playlist_timing_diagnostics_with_options(&disc_root,&playlist,&output_dir,full_truehd_internal_timing)
                 .with_context(||format!("diagnosing playlist {}",playlist.display()))?;
             println!("Playlist: {}",playlist.display());
             println!("PlayItems: {}",report.play_item_count);
@@ -115,7 +118,8 @@ fn run()->Result<()> {
             println!("Video: {}, {}",report.video_timing_json,report.video_timing_boundaries_csv);
             println!("Audio: {}, {}",report.audio_timing_json,report.audio_timing_csv);
             println!("TrueHD branch: {}, {}",report.truehd_branch_timing_json,report.truehd_branch_timing_csv);
-            println!("TrueHD internal clocks: {}, {}, {}",report.truehd_internal_timing_json,report.truehd_internal_timing_csv,report.truehd_internal_boundaries_csv);
+            println!("TrueHD internal clocks (boundary-focused): {}, {}, {}",report.truehd_internal_timing_json,report.truehd_internal_timing_csv,report.truehd_internal_boundaries_csv);
+            if full_truehd_internal_timing { println!("Full per-AU TrueHD internal timing enabled."); }
             println!("TrueHD PCM boundaries: {}",report.truehd_pcm_boundary_json);
             if !report.ac3_pcm_boundary_json.is_empty() { println!("AC-3 PCM boundaries: {}",report.ac3_pcm_boundary_json); }
             if !report.ac3_branch_timing_json.is_empty() { println!("AC-3 branch timing: {}, {}",report.ac3_branch_timing_json,report.ac3_branch_timing_csv); }
