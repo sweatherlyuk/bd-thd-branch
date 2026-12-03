@@ -352,11 +352,9 @@ fn split_mixed_clip_internal(
 ) -> Result<MixedClipSplit> {
     use truehd::process::extract::Extractor;
 
-    // Keep the complete candidate list: the final validation below can reuse
-    // it instead of running a second byte-by-byte AC-3 scan over the clip.
-    let candidates = find_ac3_candidates(data, &[]);
-    // Split by ownership rather than cloning every CRC-valid candidate into a
-    // second vector. The scanner emits candidates in source-offset order.
+    // Scan the source once, then partition candidate ownership. CRC-valid
+    // frames become the retained AC-3 index; only invalid candidates remain for
+    // the final unclassified-byte check. The scanner emits source order.
     let (valid_ac3, unresolved_candidates): (Vec<Ac3Candidate>, Vec<Ac3Candidate>) =
         candidates.into_iter().partition(Ac3Candidate::crc_valid);
 
