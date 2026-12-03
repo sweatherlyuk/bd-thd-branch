@@ -2,7 +2,7 @@
 
 Reconstruct playlist-level TrueHD and AC-3 audio from an explicitly selected playlist in an accessible, extracted Blu-ray BDMV folder.
 
-The tool does not decrypt discs or circumvent DRM. It preserves compressed audio payloads, removes repeated TrueHD boundary audio when confirmed by decoded PCM, and repairs dependent TrueHD integrity fields when required.
+The tool does not decrypt discs or circumvent DRM. It preserves compressed audio payloads, removes repeated TrueHD and AC-3 boundary audio when confirmed by decoded PCM, and repairs dependent TrueHD integrity fields when required.
 
 ## Commands
 
@@ -28,7 +28,7 @@ Processing uses temporary working files internally, which are removed automatica
 bd-thd-branch diagnose /media/mydisc 00800 --output-dir timing-output
 ```
 
-This command analyses the selected playlist without assembling audio output tracks. It generates diagnostic reports only: video picture/PES timing, TrueHD and AC-3 frame timing, TrueHD branch-boundary and decoded PCM reports, TrueHD internal 16-bit clock reports, and combined audio/video boundary reports. It does not create audio streams or Matroska v2 timecode sidecars. The same PCM duplicate-removal decision is used by `process` and reported here.
+This command analyses the selected playlist without assembling audio output tracks. It generates diagnostic reports only: video picture/PES timing, TrueHD and AC-3 frame timing, TrueHD branch-boundary and decoded PCM reports, AC-3 boundary PCM/CRC reports, TrueHD internal 16-bit clock reports, and combined audio/video boundary reports. It does not create audio streams or Matroska v2 timecode sidecars. The same PCM duplicate-removal decisions are used by `process` and reported here.
 
 ## TrueHD duplicate-removal strategy
 
@@ -43,7 +43,15 @@ When a duplicate pair is found, one copy is removed:
 
 Retained AU payloads and embedded timing fields are not retimed or rewritten by duplicate selection. Removing an AU shortens the elementary audio sample sequence by that AU's decoded duration.
 
-AC-3 core frames are selected independently using the existing per-codec duration/overlap planner; the TrueHD PCM matcher is not applied to compressed AC-3 frames. This distinction is also reflected in the timing reports.
+## AC-3 duplicate-removal strategy
+
+AC-3 frames start selected. At each CC=5 seamless boundary, the processor independently decodes the outgoing final frame and incoming first frame with the native AC-3 decoder, then applies the same PCM comparison thresholds as TrueHD: relative RMS error below 0.1% and Pearson correlation above 0.999. A confirmed duplicate causes the outgoing frame to be dropped and the incoming frame retained. AC-3 has no TrueHD major-sync restriction. CC=6 joins are left unchanged; unsupported/non-seamless connection conditions fail closed.
+
+Each AC-3 boundary frame is decoded with a fresh decoder instance. This deliberately removes dependency on the preceding frame's IMDCT overlap history, so the comparison tests the PCM represented by the frame itself. It is not the same as the continuous decoder output around the splice; final assembled AC-3 output is still decoded sequentially for integrity validation.
+
+The ac3-pcm-boundary.json report includes the final two outgoing and first two incoming frames at every join, source offsets, PTS/durations, frame completeness, both CRC results, channel/sample counts, decoded PCM, comparison metrics, and the keep/drop decision. A missing decode or invalid CRC fails closed: no duplicate is removed from that comparison. Both process and diagnose report the total AC-3 frames removed.
+
+The patent accumulated-excess planner is not used for either codec's PCM-based duplicate decisions. TrueHD A_m/B_n and accumulated-excess values remain historical timing diagnostics only; they do not control selection.
 
 ### Interpreting TrueHD boundary timing fields
 
@@ -76,7 +84,7 @@ GitHub Actions runs formatting, tests and release builds on Linux and Windows fo
 
 ## Limitations
 
-- PCM duplicate detection uses the decoded matrix channels exposed by the TrueHD decoder dependency; it is not a speaker-remapped perceptual test or a complete independent Dolby decoder.
+- PCM duplicate detection uses decoded channel matrices from the in-process TrueHD and AC-3 decoders; it is not a speaker-remapped perceptual test or a guarantee of player interoperability.
 - A PCM match is a strong duplicate-content indicator, not a guarantee of player interoperability.
 - Interleaved elementary-stream ordering has not yet been validated against a trusted real-disc reference stream.
 - The tool does not create an MKV. Use MKVToolNix separately to mux the resulting elementary audio with video.
