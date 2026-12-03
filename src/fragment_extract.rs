@@ -89,8 +89,10 @@ fn crc32(bytes: &[u8]) -> u32 {
 fn write_zip(path: &Path, entries: Vec<(&str, Vec<u8>)>) -> Result<()> {
     let mut archive = Vec::new();
     let mut central = Vec::new();
+    let mut count = 0usize;
 
     for (name, data) in entries {
+        count += 1;
         let name_bytes = name.as_bytes();
         let name_len = u16::try_from(name_bytes.len()).context("ZIP entry name is too long")?;
         let data_len = u32::try_from(data.len()).context("ZIP entry exceeds ZIP32 size limit")?;
@@ -135,11 +137,6 @@ fn write_zip(path: &Path, entries: Vec<(&str, Vec<u8>)>) -> Result<()> {
 
     let central_offset = u32::try_from(archive.len()).context("ZIP archive exceeds ZIP32 offset limit")?;
     let central_size = u32::try_from(central.len()).context("ZIP central directory exceeds ZIP32 size limit")?;
-    let entry_count = u16::try_from(central.iter().filter(|_| false).count()).unwrap_or(0);
-    let _ = entry_count;
-    // Count entries from the central-directory signatures rather than retaining
-    // another copy of the names/data.
-    let mut count = 0usize;
     let mut cursor = 0usize;
     while cursor + 46 <= central.len() {
         ensure!(
@@ -270,7 +267,7 @@ pub fn extract_truehd_fragment(
     ])?;
 
     Ok(FragmentExtractionReport {
-        playlist_path: scan.playlist_path,
+        playlist_path: scan.playlist_path.clone(),
         play_item: play_item_number,
         clip_id: item.clip_id.clone(),
         source_m2ts: item.stream_path.clone(),
