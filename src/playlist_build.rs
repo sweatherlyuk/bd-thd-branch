@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::{fs, io::{BufReader, BufWriter, Read, Write}, path::Path};
 
 use crate::{
-    ac3_timeline_from_frames, assemble_interleaved_track_to_writer, assemble_selected_track_to_writer, demux_pid, find_ac3_candidates,
+    ac3_timeline_from_frames, assemble_interleaved_track_to_writer, assemble_selected_track_to_writer, find_ac3_candidates,
     repair_truehd_file, scan_disc_folder, split_mixed_clip_for_playitem, TrueHdStreamValidator,
     trim_playitem_timeline, truehd_timeline_from_frames, AssembledTrackReport,
     DiscScanReport, PlaylistFrameSelectionPlan, PlayItemFrameSelection,
