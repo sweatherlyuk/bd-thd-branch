@@ -939,8 +939,12 @@ pub fn demux_pid_from_reader<R: Read>(reader: R, pid: u16, pes_payload_prefix: u
 }
 
 pub fn write_json<T: Serialize>(value: &T, path: &Path) -> Result<()> {
-    let json = serde_json::to_vec_pretty(value)?;
-    fs::write(path, json).with_context(|| format!("writing {}", path.display()))
+    let file = fs::File::create(path)
+        .with_context(|| format!("creating {}", path.display()))?;
+    let mut writer = std::io::BufWriter::new(file);
+    serde_json::to_writer_pretty(&mut writer, value)
+        .with_context(|| format!("serializing {}", path.display()))?;
+    writer.flush().with_context(|| format!("flushing {}", path.display()))
 }
 
 #[cfg(test)]
