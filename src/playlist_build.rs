@@ -1193,7 +1193,7 @@ fn write_ac3_branch_timing_csv(
     path: &Path,
 ) -> Result<()> {
     let mut csv = String::from(
-        "outgoing_play_item,incoming_play_item,outgoing_clip_id,incoming_clip_id,connection_condition,out_time_45khz,in_time_45khz,frame_role,frame_index,source_offset,byte_len,pts_90khz_subticks,duration_90khz_subticks,selected_for_output,containing_pes_pts_90khz,containing_pes_unwrapped_pts_90khz,pts_provenance,pts_anchor_pes_index,pts_anchor_elementary_offset,pts_anchor_unwrapped_90khz,pts_anchor_frame_delta,a_m_90khz_subticks,b_n_90khz_subticks,outgoing_excess_90khz_subticks,incoming_excess_90khz_subticks,total_excess_before_90khz_subticks,total_excess_after_90khz_subticks,decision\\n"
+        "outgoing_play_item,incoming_play_item,outgoing_clip_id,incoming_clip_id,connection_condition,out_time_45khz,in_time_45khz,frame_role,frame_index,source_offset,byte_len,pts_90khz_subticks,duration_90khz_subticks,selected_for_output,containing_pes_pts_90khz,containing_pes_unwrapped_pts_90khz,pts_provenance,pts_anchor_pes_index,pts_anchor_elementary_offset,pts_anchor_unwrapped_90khz,pts_anchor_frame_delta,a_m_90khz_subticks,b_n_90khz_subticks,outgoing_excess_90khz_subticks,incoming_excess_90khz_subticks,total_excess_before_90khz_subticks,total_excess_after_90khz_subticks,decision\n"
     );
     for d in diagnostics {
         for (role, f) in [
@@ -1203,7 +1203,7 @@ fn write_ac3_branch_timing_csv(
             ("incoming_next", &d.incoming_next),
         ] {
             csv.push_str(&format!(
-                "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},\"{}\"\\n",
+                "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},\"{}\"\n",
                 d.outgoing_play_item, d.incoming_play_item, csv_field(&d.outgoing_clip_id),
                 csv_field(&d.incoming_clip_id), d.connection_condition, d.outgoing_out_time_45khz,
                 d.incoming_in_time_45khz, role, f.frame_index, f.source_offset, f.byte_len,
