@@ -1680,8 +1680,15 @@ pub fn build_playlist_timing_diagnostics(
     let mut play_item_reports = Vec::with_capacity(scan.items.len());
     let mut pusi_prefix_play_items = Vec::with_capacity(scan.items.len());
     let mut truehd_major_sync_edges = Vec::with_capacity(scan.items.len());
-    let mut truehd_internal_ranges = Vec::with_capacity(scan.items.len());
     let mut truehd_pcm_edges: Vec<Vec<TrueHdPcmFrameEdge>> = Vec::with_capacity(scan.items.len());
+    let truehd_internal_timing_json_path = output_dir.join("truehd-internal-timing.json");
+    let truehd_internal_timing_csv_path = output_dir.join("truehd-internal-timing.csv");
+    let truehd_internal_boundaries_csv_path = output_dir.join("truehd-internal-boundaries.csv");
+    let mut truehd_internal_timing_writer = crate::truehd_internal_timing::TrueHdInternalTimingWriter::new(
+        &truehd_internal_timing_json_path,
+        &truehd_internal_timing_csv_path,
+        &truehd_internal_boundaries_csv_path,
+    )?;
     let mut ac3_pcm_edges: Vec<Vec<Ac3PcmFrameEdge>> = Vec::with_capacity(scan.items.len());
     let mut truehd_access_unit_count = 0usize;
     let mut ac3_frame_count = 0usize;
@@ -1828,9 +1835,13 @@ pub fn build_playlist_timing_diagnostics(
             ac3_timeline_frames,
         });
 
-        // Transfer ownership to the diagnostic builder only after all playlist
-        // consumers have extracted their compact timeline and boundary data.
-        truehd_internal_ranges.push(split.report.truehd_access_units);
+        // Consume this PlayItem's full AU diagnostics immediately. The writer
+        // streams each record and retains only the two boundary AUs needed later.
+        truehd_internal_timing_writer.write_item(
+            item,
+            split.report.truehd_access_units,
+            truehd_timelines.last().context("TrueHD timeline missing after PlayItem construction")?,
+        )?;
     }
 
     let mut truehd_plan = initial_pcm_selection_plan(&truehd_timelines)?;
@@ -1852,18 +1863,7 @@ pub fn build_playlist_timing_diagnostics(
     let truehd_pcm_boundary = build_truehd_pcm_boundary_diagnostics(
         &truehd_timelines, &truehd_plan, &truehd_pcm_edges,
     );
-    let truehd_internal_timing_json_path = output_dir.join("truehd-internal-timing.json");
-    let truehd_internal_timing_csv_path = output_dir.join("truehd-internal-timing.csv");
-    let truehd_internal_boundaries_csv_path = output_dir.join("truehd-internal-boundaries.csv");
-    crate::truehd_internal_timing::write_reports(
-        &scan.items,
-        truehd_internal_ranges,
-        &truehd_timelines,
-        &truehd_plan,
-        &truehd_internal_timing_json_path,
-        &truehd_internal_timing_csv_path,
-        &truehd_internal_boundaries_csv_path,
-    )?;
+    truehd_internal_timing_writer.finish(&truehd_plan, &truehd_timelines)?;
 
     let pusi_prefix_json_path = output_dir.join("pusi-prefix.json");
     let pusi_prefix_csv_path = output_dir.join("pusi-prefix.csv");
