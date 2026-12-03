@@ -300,6 +300,9 @@ struct Ac3PcmFrameEdge {
     source_offset: u64,
     sample_rate_hz: u32,
     channel_count: usize,
+    frame_complete: bool,
+    crc1_valid: Option<bool>,
+    crc2_valid: Option<bool>,
     pcm_channels: Vec<Vec<f32>>,
     decode_error: Option<String>,
 }
@@ -313,6 +316,9 @@ pub struct Ac3PcmFrameDiagnostic {
     pub duration_90khz_subticks: i64,
     pub sample_rate_hz: Option<u32>,
     pub channel_count: Option<usize>,
+    pub frame_complete: Option<bool>,
+    pub crc1_valid: Option<bool>,
+    pub crc2_valid: Option<bool>,
     pub decoded_samples_per_channel: Option<usize>,
     pub selected_for_output: bool,
     pub decode_error: Option<String>,
@@ -359,6 +365,9 @@ fn ac3_pcm_edges_for_timeline(
                 source_offset: frame.source_offset,
                 sample_rate_hz: candidate.header.sample_rate_hz,
                 channel_count: decoded.channels.len(),
+                frame_complete: candidate.complete,
+                crc1_valid: candidate.crc1_valid,
+                crc2_valid: candidate.crc2_valid,
                 pcm_channels: decoded.channels,
                 decode_error: None,
             },
@@ -366,6 +375,9 @@ fn ac3_pcm_edges_for_timeline(
                 source_offset: frame.source_offset,
                 sample_rate_hz: candidate.header.sample_rate_hz,
                 channel_count: 0,
+                frame_complete: candidate.complete,
+                crc1_valid: candidate.crc1_valid,
+                crc2_valid: candidate.crc2_valid,
                 pcm_channels: Vec::new(),
                 decode_error: Some(error.to_string()),
             },
@@ -496,6 +508,9 @@ fn ac3_pcm_frame_diagnostics(
             duration_90khz_subticks: frame.duration_90khz_subticks,
             sample_rate_hz: edge.map(|value| value.sample_rate_hz),
             channel_count: edge.map(|value| value.channel_count),
+            frame_complete: edge.map(|value| value.frame_complete),
+            crc1_valid: edge.and_then(|value| value.crc1_valid),
+            crc2_valid: edge.and_then(|value| value.crc2_valid),
             decoded_samples_per_channel: edge.and_then(|value| value.pcm_channels.first().map(Vec::len)),
             selected_for_output: selection.map(|value| value.selected_frame_indices.contains(&frame_index)).unwrap_or(false),
             decode_error: edge.and_then(|value| value.decode_error.clone()),
@@ -2073,6 +2088,7 @@ mod ac3_pcm_duplicate_tests {
     fn edge(offset: u64, samples: Vec<f32>) -> Ac3PcmFrameEdge {
         Ac3PcmFrameEdge {
             source_offset: offset, sample_rate_hz: 48_000, channel_count: 1,
+            frame_complete: true, crc1_valid: Some(true), crc2_valid: Some(true),
             pcm_channels: vec![samples], decode_error: None,
         }
     }
