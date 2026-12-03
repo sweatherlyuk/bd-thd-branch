@@ -1420,7 +1420,7 @@ pub fn build_playlist_candidates(
         ac3_decode_check,
         truehd_timeline_continuity,
         ac3_timeline_continuity,
-        warning: "PCM duplicate detection removes only confirmed duplicate TrueHD boundary AUs; retained AU bytes and embedded timing fields are not retimed. Reference-disc and player interoperability have not yet been validated.".to_string(),
+        warning: "TrueHD and AC-3 selection removes only confirmed PCM-matching boundary duplicates. Retained compressed frame/AU bytes and embedded timing fields are not retimed. AC-3 boundary PCM is decoded with a fresh decoder per frame; reference-disc and player interoperability have not yet been validated.".to_string(),
     })
 }
 
