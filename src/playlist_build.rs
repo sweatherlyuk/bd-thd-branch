@@ -1699,6 +1699,9 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
         .context("creating temporary diagnostic working directory")?;
     let working_dir = temporary_working_directory.path();
 
+    let mut video_demux_cache = crate::video_timing::VideoDemuxCache::new();
+    let mut audio_demux_cache: std::collections::HashMap<(String, u16, Option<(u16, u8)>), (std::path::PathBuf, crate::DemuxReport)> = std::collections::HashMap::new();
+
     let mut truehd_timelines = Vec::with_capacity(scan.items.len());
     let mut ac3_timelines = Vec::with_capacity(scan.items.len());
     let mut ac3_presence: Option<bool> = None;
@@ -1733,44 +1736,55 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
             "PlayItem {} clip {} has {} corroborated TrueHD PIDs; refusing to guess",
             item.index, item.clip_id, item.matched_truehd_pids.len());
         let pid = item.matched_truehd_pids[0];
-        let m2ts = fs::File::open(&item.stream_path).with_context(|| format!("opening {}", item.stream_path))?;
-        let es_path = working_dir.join(format!("{:03}-clip-{}-pid-{:04x}.es", item.index, item.clip_id, pid));
-        let es_output = fs::File::create(&es_path).with_context(|| format!("creating temporary diagnostic payload {}", es_path.display()))?;
-        let mut es_writer = BufWriter::new(es_output);
-
-        // When the MPLS identifies one primary-video PID and coding type, route
-        // audio and video packets from the same M2TS traversal. This avoids a
-        // second full source-file read for the video timing pass.
         let video_selection = (item.playlist_primary_video_pids.len() == 1
             && item.playlist_primary_video_coding_types.len() == 1)
             .then(|| (item.playlist_primary_video_pids[0], item.playlist_primary_video_coding_types[0]))
             .filter(|(video_pid, _)| *video_pid != pid);
-        let demux_report = if let Some((video_pid, coding_type)) = video_selection {
-            let video_es_path = working_dir.join(format!(
-                "{:03}-clip-{}-video-pid-{:04x}.es", item.index, item.clip_id, video_pid
-            ));
-            let video_es_output = fs::File::create(&video_es_path)
-                .with_context(|| format!("creating temporary video payload {}", video_es_path.display()))?;
-            let mut video_es_writer = BufWriter::new(video_es_output);
-            let (audio_report, video_report) = crate::demux_two_pids_to_writers(
-                BufReader::new(m2ts), pid, video_pid, 0, 0,
-                &mut es_writer, &mut video_es_writer,
-            ).with_context(|| format!(
-                "demuxing audio PID 0x{pid:04x} and video PID 0x{video_pid:04x} for PlayItem {}", item.index
-            ))?;
-            video_es_writer.flush().context("flushing temporary video payload")?;
-            drop(video_es_writer);
-            video_demux_cache.insert(
-                (item.stream_path.clone(), video_pid, coding_type),
-                (video_es_path, video_report),
-            );
-            audio_report
+        let cache_key = (item.stream_path.clone(), pid, video_selection);
+        let (es_path, demux_report) = if let Some((cached_path, cached_report)) = audio_demux_cache.get(&cache_key) {
+            (cached_path.clone(), cached_report.clone())
         } else {
-            crate::demux_pid_to_writer(BufReader::new(m2ts), pid, 0, &mut es_writer)
-                .with_context(|| format!("demuxing PlayItem {} PID 0x{pid:04x}", item.index))?
+            let m2ts = fs::File::open(&item.stream_path)
+                .with_context(|| format!("opening {}", item.stream_path))?;
+            let es_path = working_dir.join(format!(
+                "{:03}-clip-{}-pid-{:04x}.es", item.index, item.clip_id, pid
+            ));
+            let es_output = fs::File::create(&es_path)
+                .with_context(|| format!("creating temporary diagnostic payload {}", es_path.display()))?;
+            let mut es_writer = BufWriter::new(es_output);
+
+            // Route selected audio and primary-video packets from one M2TS
+            // traversal. Cache the resulting elementary spools for repeated
+            // PlayItems that reference the same clip and PID selection.
+            let demux_report = if let Some((video_pid, coding_type)) = video_selection {
+                let video_es_path = working_dir.join(format!(
+                    "{:03}-clip-{}-video-pid-{:04x}.es", item.index, item.clip_id, video_pid
+                ));
+                let video_es_output = fs::File::create(&video_es_path)
+                    .with_context(|| format!("creating temporary video payload {}", video_es_path.display()))?;
+                let mut video_es_writer = BufWriter::new(video_es_output);
+                let (audio_report, video_report) = crate::demux_two_pids_to_writers(
+                    BufReader::new(m2ts), pid, video_pid, 0, 0,
+                    &mut es_writer, &mut video_es_writer,
+                ).with_context(|| format!(
+                    "demuxing audio PID 0x{pid:04x} and video PID 0x{video_pid:04x} for PlayItem {}", item.index
+                ))?;
+                video_es_writer.flush().context("flushing temporary video payload")?;
+                drop(video_es_writer);
+                video_demux_cache.insert(
+                    (item.stream_path.clone(), video_pid, coding_type),
+                    (video_es_path, video_report),
+                );
+                audio_report
+            } else {
+                crate::demux_pid_to_writer(BufReader::new(m2ts), pid, 0, &mut es_writer)
+                    .with_context(|| format!("demuxing PlayItem {} PID 0x{pid:04x}", item.index))?
+            };
+            es_writer.flush().context("flushing temporary diagnostic payload")?;
+            drop(es_writer);
+            audio_demux_cache.insert(cache_key, (es_path.clone(), demux_report.clone()));
+            (es_path, demux_report)
         };
-        es_writer.flush().context("flushing temporary diagnostic payload")?;
-        drop(es_writer);
         let es_file = fs::File::open(&es_path).with_context(|| format!("opening temporary diagnostic payload {}", es_path.display()))?;
         // SAFETY: the elementary file is immutable while this mapping is alive.
         let es = unsafe { MmapOptions::new().map(&es_file) }
@@ -1890,6 +1904,12 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
             )?;
         }
     }
+
+    let video_timing = crate::video_timing::collect_with_demux_cache(&scan.items, &video_demux_cache);
+    crate::write_json(&video_timing, &video_timing_json_path)?;
+    crate::video_timing::write_boundaries_csv(&video_timing, &video_timing_csv_path)?;
+    crate::video_timing::write_pes_csv(&video_timing, &video_timing_pes_csv_path)?;
+    crate::video_timing::write_access_units_csv(&video_timing, &video_timing_access_units_csv_path)?;
 
     let mut truehd_plan = initial_pcm_selection_plan(&truehd_timelines)?;
     let duplicate_truehd_aus_removed = apply_pcm_duplicate_selection(
