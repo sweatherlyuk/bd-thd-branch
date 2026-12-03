@@ -308,7 +308,8 @@ fn write_au_csv_row(writer: &mut impl Write, au: &TrueHdInternalAuTiming) -> Res
         csv_json_field(&au.parser_branch_failed_conditions)?,
         au.branch_point_candidate.to_string(),
     ];
-    writeln!(writer, "{}", fields.join(","))
+    writeln!(writer, "{}", fields.join(","))?;
+    Ok(())
 }
 
 fn write_boundary_csv_rows(rows: &[TrueHdInternalBoundaryTiming], path: &Path) -> Result<()> {
