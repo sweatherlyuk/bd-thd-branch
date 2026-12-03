@@ -783,14 +783,33 @@ fn initial_pcm_selection_plan(
     })
 }
 
+#[derive(Debug, Clone, Copy)]
+struct TrueHdMajorSyncEdge {
+    source_offset: u64,
+    major_sync: bool,
+}
+
+fn major_sync_edges_for_timeline(
+    timeline: &crate::PlayItemAudioTimeline,
+    ranges: &[crate::audio_split::TrueHdRange],
+) -> Vec<TrueHdMajorSyncEdge> {
+    let mut edges = Vec::with_capacity(2);
+    for frame in timeline.frames.first().into_iter().chain(timeline.frames.last()) {
+        if let Some(au) = ranges.iter().find(|au| au.offset as u64 == frame.source_offset) {
+            edges.push(TrueHdMajorSyncEdge { source_offset: frame.source_offset, major_sync: au.major_sync });
+        }
+    }
+    edges
+}
+
 fn apply_pcm_duplicate_selection(
     timelines: &[crate::PlayItemAudioTimeline],
     edges: &[Vec<TrueHdPcmFrameEdge>],
-    source_ranges: &[Vec<crate::audio_split::TrueHdRange>],
+    major_sync_edges: &[Vec<TrueHdMajorSyncEdge>],
     plan: &mut PlaylistFrameSelectionPlan,
 ) -> Result<usize> {
     ensure!(timelines.len() == plan.play_items.len(), "TrueHD timeline/plan counts differ");
-    ensure!(source_ranges.len() == timelines.len(), "TrueHD source-range/timeline counts differ");
+    ensure!(major_sync_edges.len() == timelines.len(), "TrueHD major-sync/timeline counts differ");
     for (index, timeline) in timelines.iter().enumerate() {
         ensure!(!timeline.frames.is_empty(), "PlayItem {} has no retained TrueHD AUs", index + 1);
         if index > 0 {
@@ -822,11 +841,11 @@ fn apply_pcm_duplicate_selection(
         let Some(in_edge) = pcm_edge_for_frame(timelines, edges, in_index, 0) else { continue };
         if !pcm_duplicate_match(out_edge, in_edge) { continue; }
 
-        let out_major = source_ranges.get(out_index).and_then(|ranges|
-            ranges.iter().find(|range| range.offset as u64 == out_frame.source_offset))
+        let out_major = major_sync_edges.get(out_index).and_then(|ranges|
+            ranges.iter().find(|range| range.source_offset == out_frame.source_offset))
             .map(|range| range.major_sync);
-        let in_major = source_ranges.get(in_index).and_then(|ranges|
-            ranges.iter().find(|range| range.offset as u64 == in_frame.source_offset))
+        let in_major = major_sync_edges.get(in_index).and_then(|ranges|
+            ranges.iter().find(|range| range.source_offset == in_frame.source_offset))
             .map(|range| range.major_sync);
         // Preserve whichever copy is a major-sync AU. Prefer dropping the outgoing
         // minor AU; if it is a major sync, drop the incoming minor copy instead.
@@ -1301,7 +1320,7 @@ pub fn build_playlist_candidates(
     let mut truehd_timelines = Vec::with_capacity(scan.items.len());
     let mut ac3_timelines = Vec::with_capacity(scan.items.len());
     let mut ac3_presence: Option<bool> = None;
-    let mut truehd_internal_ranges = Vec::with_capacity(scan.items.len());
+    let mut truehd_major_sync_edges = Vec::with_capacity(scan.items.len());
     let mut truehd_pcm_edges: Vec<Vec<TrueHdPcmFrameEdge>> = Vec::with_capacity(scan.items.len());
     let mut ac3_pcm_edges: Vec<Vec<Ac3PcmFrameEdge>> = Vec::with_capacity(scan.items.len());
 
@@ -1346,7 +1365,6 @@ pub fn build_playlist_candidates(
             ac3_presence = Some(has_ac3);
         }
 
-        truehd_internal_ranges.push(split.report.truehd_access_units.clone());
         let source_path = es_path.canonicalize()
             .with_context(|| format!("resolving {}", es_path.display()))?;
         let mut truehd_timeline = truehd_timeline_from_frames(
@@ -1382,6 +1400,7 @@ pub fn build_playlist_candidates(
                 });
             }
         }
+        truehd_major_sync_edges.push(major_sync_edges_for_timeline(&truehd_timeline, &split.report.truehd_access_units));
         truehd_pcm_edges.push(item_pcm_edges);
         truehd_timelines.push(truehd_timeline);
 
@@ -1403,7 +1422,7 @@ pub fn build_playlist_candidates(
     // accumulator or timestamp adjustment participates in these decisions.
     let mut truehd_plan = initial_pcm_selection_plan(&truehd_timelines)?;
     let duplicate_truehd_aus_removed = apply_pcm_duplicate_selection(
-        &truehd_timelines, &truehd_pcm_edges, &truehd_internal_ranges, &mut truehd_plan,
+        &truehd_timelines, &truehd_pcm_edges, &truehd_major_sync_edges, &mut truehd_plan,
     )?;
 
     // AC-3 core frames use the same decoded-PCM duplicate test as TrueHD.
@@ -1660,6 +1679,7 @@ pub fn build_playlist_timing_diagnostics(
     let mut ac3_presence: Option<bool> = None;
     let mut play_item_reports = Vec::with_capacity(scan.items.len());
     let mut pusi_prefix_play_items = Vec::with_capacity(scan.items.len());
+    let mut truehd_major_sync_edges = Vec::with_capacity(scan.items.len());
     let mut truehd_internal_ranges = Vec::with_capacity(scan.items.len());
     let mut truehd_pcm_edges: Vec<Vec<TrueHdPcmFrameEdge>> = Vec::with_capacity(scan.items.len());
     let mut ac3_pcm_edges: Vec<Vec<Ac3PcmFrameEdge>> = Vec::with_capacity(scan.items.len());
@@ -1735,7 +1755,6 @@ pub fn build_playlist_timing_diagnostics(
         truehd_extractor_errors += split.report.extractor_errors;
         truehd_parse_errors += split.report.truehd_parse_errors;
         truehd_decode_errors += split.report.truehd_decode_errors;
-        truehd_internal_ranges.push(split.report.truehd_access_units.clone());
 
         let has_ac3 = !split.report.ac3_frames.is_empty();
         if let Some(previous) = ac3_presence {
@@ -1778,6 +1797,7 @@ pub fn build_playlist_timing_diagnostics(
                 });
             }
         }
+        truehd_major_sync_edges.push(major_sync_edges_for_timeline(&truehd_timeline, &split.report.truehd_access_units));
         truehd_pcm_edges.push(item_pcm_edges);
         truehd_timelines.push(truehd_timeline);
 
@@ -1797,6 +1817,8 @@ pub fn build_playlist_timing_diagnostics(
             0
         };
 
+        truehd_internal_ranges.push(split.report.truehd_access_units);
+
         play_item_reports.push(BuiltPlayItemReport {
             play_item_index: item.index,
             clip_id: item.clip_id.clone(),
@@ -1811,7 +1833,7 @@ pub fn build_playlist_timing_diagnostics(
 
     let mut truehd_plan = initial_pcm_selection_plan(&truehd_timelines)?;
     let duplicate_truehd_aus_removed = apply_pcm_duplicate_selection(
-        &truehd_timelines, &truehd_pcm_edges, &truehd_internal_ranges, &mut truehd_plan,
+        &truehd_timelines, &truehd_pcm_edges, &truehd_major_sync_edges, &mut truehd_plan,
     )?;
     let (ac3_plan, duplicate_ac3_frames_removed) = if ac3_presence.unwrap_or(false) {
         let mut plan = initial_pcm_selection_plan(&ac3_timelines)?;
@@ -1829,7 +1851,7 @@ pub fn build_playlist_timing_diagnostics(
         &truehd_timelines, &truehd_plan, &truehd_pcm_edges,
     );
     let truehd_internal_timing = crate::truehd_internal_timing::build(
-        &scan.items, &truehd_internal_ranges, &truehd_timelines, &truehd_plan,
+        &scan.items, truehd_internal_ranges, &truehd_timelines, &truehd_plan,
     )?;
 
     let pusi_prefix_json_path = output_dir.join("pusi-prefix.json");
@@ -2196,20 +2218,16 @@ mod pcm_duplicate_selection_tests {
         }
     }
 
-    fn source_ranges(out_major: bool, in_major: bool) -> Vec<Vec<crate::audio_split::TrueHdRange>> {
+    fn source_ranges(out_major: bool, in_major: bool) -> Vec<Vec<TrueHdMajorSyncEdge>> {
         vec![
-            vec![crate::audio_split::TrueHdRange {
-                offset: 20, major_sync: out_major, ..Default::default()
-            }],
-            vec![crate::audio_split::TrueHdRange {
-                offset: 30, major_sync: in_major, ..Default::default()
-            }],
+            vec![TrueHdMajorSyncEdge { source_offset: 20, major_sync: out_major }],
+            vec![TrueHdMajorSyncEdge { source_offset: 30, major_sync: in_major }],
         ]
     }
 
     fn fixture(out_major: bool, in_major: bool) -> (
         Vec<PlayItemAudioTimeline>, Vec<Vec<TrueHdPcmFrameEdge>>,
-        Vec<Vec<crate::audio_split::TrueHdRange>>, PlaylistFrameSelectionPlan
+        Vec<Vec<TrueHdMajorSyncEdge>>, PlaylistFrameSelectionPlan
     ) {
         let samples = matching_samples();
         (
