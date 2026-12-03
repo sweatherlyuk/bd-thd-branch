@@ -1085,15 +1085,24 @@ fn write_truehd_branch_timing_csv(
             ("incoming_first", &d.incoming_first),
             ("incoming_next", &d.incoming_next),
         ] {
-            csv.push_str(&format!(
-                "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
-                d.outgoing_play_item, d.incoming_play_item, d.outgoing_clip_id, d.incoming_clip_id,
-                d.connection_condition, d.outgoing_out_time_45khz, d.incoming_in_time_45khz,
-                role, f.frame_index, f.source_offset, f.byte_len, f.pts_90khz_subticks,
-                f.duration_90khz_subticks, f.selected_for_output,
+            let fields: [String; 28] = [
+                d.outgoing_play_item.to_string(),
+                d.incoming_play_item.to_string(),
+                csv_field(&d.outgoing_clip_id),
+                csv_field(&d.incoming_clip_id),
+                d.connection_condition.to_string(),
+                d.outgoing_out_time_45khz.to_string(),
+                d.incoming_in_time_45khz.to_string(),
+                role.to_string(),
+                f.frame_index.to_string(),
+                f.source_offset.to_string(),
+                f.byte_len.to_string(),
+                f.pts_90khz_subticks.to_string(),
+                f.duration_90khz_subticks.to_string(),
+                f.selected_for_output.to_string(),
                 f.containing_pes_pts_90khz.map(|v| v.to_string()).unwrap_or_default(),
                 f.containing_pes_unwrapped_pts_90khz.map(|v| v.to_string()).unwrap_or_default(),
-                f.pts_provenance.as_deref().unwrap_or(""),
+                csv_field(f.pts_provenance.as_deref().unwrap_or("")),
                 f.pts_anchor_pes_index.map(|v| v.to_string()).unwrap_or_default(),
                 f.pts_anchor_elementary_offset.map(|v| v.to_string()).unwrap_or_default(),
                 f.pts_anchor_unwrapped_90khz.map(|v| v.to_string()).unwrap_or_default(),
@@ -1102,9 +1111,12 @@ fn write_truehd_branch_timing_csv(
                 d.b_n_90khz_subticks.map(|v| v.to_string()).unwrap_or_default(),
                 d.outgoing_excess_90khz_subticks.map(|v| v.to_string()).unwrap_or_default(),
                 d.incoming_excess_90khz_subticks.map(|v| v.to_string()).unwrap_or_default(),
-                d.total_excess_before_90khz_subticks, d.total_excess_after_90khz_subticks,
-                d.decision.replace('"', "\"\"")
-            ));
+                d.total_excess_before_90khz_subticks.to_string(),
+                d.total_excess_after_90khz_subticks.to_string(),
+                csv_field(&d.decision),
+            ];
+            csv.push_str(&fields.join(","));
+            csv.push('\n');
         }
     }
     fs::write(path, csv).with_context(|| format!("writing {}", path.display()))
@@ -1202,7 +1214,7 @@ fn write_ac3_branch_timing_csv(
             ("incoming_first", &d.incoming_first),
             ("incoming_next", &d.incoming_next),
         ] {
-            let fields = [
+            let fields: [String; 28] = [
                 d.outgoing_play_item.to_string(),
                 d.incoming_play_item.to_string(),
                 csv_field(&d.outgoing_clip_id),
@@ -1230,7 +1242,7 @@ fn write_ac3_branch_timing_csv(
                 d.incoming_excess_90khz_subticks.map(|v| v.to_string()).unwrap_or_default(),
                 d.total_excess_before_90khz_subticks.to_string(),
                 d.total_excess_after_90khz_subticks.to_string(),
-                format!("\"{}\"", csv_field(&d.decision)),
+                csv_field(&d.decision),
             ];
             csv.push_str(&fields.join(","));
             csv.push('\n');
