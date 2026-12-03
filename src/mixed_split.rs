@@ -186,6 +186,31 @@ fn append_kept<W: Write>(
     Ok(())
 }
 
+fn spool_pcm_samples(file: &mut std::fs::File, samples: &[[i32; 16]]) -> Result<(u64, usize)> {
+    let offset = file.seek(SeekFrom::End(0)).context("seeking pending PCM spool")?;
+    for sample in samples {
+        for value in sample {
+            file.write_all(&value.to_le_bytes()).context("writing pending PCM spool")?;
+        }
+    }
+    Ok((offset, samples.len()))
+}
+
+fn load_pcm_samples(file: &mut std::fs::File, offset: u64, sample_count: usize) -> Result<Vec<[i32; 16]>> {
+    file.seek(SeekFrom::Start(offset)).context("seeking pending PCM spool for readback")?;
+    let mut samples = Vec::with_capacity(sample_count);
+    for _ in 0..sample_count {
+        let mut sample = [0i32; 16];
+        for value in &mut sample {
+            let mut bytes = [0u8; 4];
+            file.read_exact(&mut bytes).context("reading pending PCM spool")?;
+            *value = i32::from_le_bytes(bytes);
+        }
+        samples.push(sample);
+    }
+    Ok(samples)
+}
+
 fn original_offset(runs: &[KeptRun], filtered_offset: usize) -> Option<usize> {
     // Kept runs are appended in filtered-stream order.
     let index = runs.partition_point(|run| run.filtered_start <= filtered_offset);
@@ -382,7 +407,11 @@ fn split_mixed_clip_internal(
     let mut truehd_access_units = Vec::new();
     let mut pcm_capture = pcm_window.map(|(in_time, out_time)|
         PcmBoundaryCapture::new(in_time, out_time));
-    let mut pending_pcm_aus: Vec<(usize, Option<i64>, Option<Vec<[i32; 16]>>)> = Vec::new();
+    // PCM preceding the first usable PTS anchor is needed for backward
+    // propagation, but may span a long prefix. Keep those samples on disk and
+    // retain only offsets/lengths in RAM until the anchor is found.
+    let mut pending_pcm_file = tempfile::tempfile().context("creating pending PCM spool")?;
+    let mut pending_pcm_aus: Vec<(usize, Option<i64>, Option<(u64, usize)>)> = Vec::new();
     let mut first_pts_anchor_seen = false;
     let mut next_pts_subticks: Option<i128> = None;
     let mut extractor_errors = 0usize;
@@ -550,21 +579,27 @@ fn split_mixed_clip_internal(
                 if !first_pts_anchor_seen {
                     let mut back_pts = i128::from(pts);
                     let mut backfilled = Vec::new();
-                    for (pending_index, pending_duration, pending_samples) in pending_pcm_aus.drain(..).rev() {
+                    for (pending_index, pending_duration, pending_pcm_ref) in pending_pcm_aus.drain(..).rev() {
                         let Some(pending_duration) = pending_duration else { break };
                         back_pts -= i128::from(pending_duration);
                         let pending_pts = i64::try_from(back_pts)
                             .map_err(|_| anyhow::anyhow!("back-propagated PCM diagnostic PTS exceeds signed 64-bit range"))?;
-                        backfilled.push((pending_index, pending_pts, pending_samples));
+                        backfilled.push((pending_index, pending_pts, pending_pcm_ref));
                     }
-                    for (pending_index, pending_pts, pending_samples) in backfilled.into_iter().rev() {
+                    for (pending_index, pending_pts, pending_pcm_ref) in backfilled.into_iter().rev() {
+                        let pending_samples = pending_pcm_ref
+                            .map(|(offset, count)| load_pcm_samples(&mut pending_pcm_file, offset, count))
+                            .transpose()?;
                         capture.observe(pending_index, pending_pts, pending_samples);
                     }
                     first_pts_anchor_seen = true;
                 }
                 capture.observe(frame_index, pts, pcm_samples.take());
             } else if !first_pts_anchor_seen {
-                pending_pcm_aus.push((frame_index, duration, pcm_samples.take()));
+                let pending_pcm_ref = pcm_samples.take()
+                    .map(|samples| spool_pcm_samples(&mut pending_pcm_file, &samples))
+                    .transpose()?;
+                pending_pcm_aus.push((frame_index, duration, pending_pcm_ref));
             }
             next_pts_subticks = match (next_pts_subticks, duration) {
                 (Some(value), Some(duration)) => Some(value + i128::from(duration)),
@@ -698,6 +733,15 @@ fn split_mixed_clip_internal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_pcm_spool_round_trips_full_width_samples() {
+        let mut file = tempfile::tempfile().unwrap();
+        let samples = vec![[i32::MIN, -1, 0, 1, i32::MAX, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]; 3];
+        let (offset, count) = spool_pcm_samples(&mut file, &samples).unwrap();
+        let recovered = load_pcm_samples(&mut file, offset, count).unwrap();
+        assert_eq!(recovered, samples);
+    }
 
     #[test]
     fn bounded_playitem_split_matches_legacy_analysis_without_payload_copies() {
