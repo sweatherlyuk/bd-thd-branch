@@ -432,11 +432,13 @@ impl TrueHdInternalTimingWriter {
         let outgoing_previous_offset = timeline.frames.len().checked_sub(2)
             .and_then(|index| timeline.frames.get(index))
             .map(|frame| frame.source_offset);
+        let outgoing_last_offset = timeline.frames.last().map(|frame| frame.source_offset);
         let incoming_first_offset = timeline.frames.first().map(|frame| frame.source_offset);
+        let incoming_second_offset = timeline.frames.get(1).map(|frame| frame.source_offset);
         let mut boundary_item = TrueHdInternalPlayItemTiming {
             play_item_index: item.index,
             clip_id: item.clip_id.clone(),
-            access_units: Vec::with_capacity(2),
+            access_units: Vec::with_capacity(4),
         };
         let mut state = ClockState::default();
         let mut records_written = 0usize;
@@ -448,7 +450,9 @@ impl TrueHdInternalTimingWriter {
             let record = build_au_timing(item, au_index, au, &mut state);
             let source_offset = record.source_offset as u64;
             let is_boundary_au = outgoing_previous_offset == Some(source_offset)
-                || incoming_first_offset == Some(source_offset);
+                || outgoing_last_offset == Some(source_offset)
+                || incoming_first_offset == Some(source_offset)
+                || incoming_second_offset == Some(source_offset);
             if self.full_report || is_boundary_au {
                 if records_written > 0 { write!(self.json, ",")?; }
                 write!(self.json, "\n      ")?;
@@ -522,7 +526,7 @@ pub fn write_reports(
 pub fn write_aus_csv(report: &TrueHdInternalTimingReport, path: &Path) -> Result<()> {
     let file = std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
     let mut writer = BufWriter::new(file);
-    writeln!(writer, "play_item_index,clip_id,access_unit_index,source_offset,byte_length,major_sync,input_timing_16,input_delta_mod_65536,expected_input_delta_samples,input_delta_minus_expected_samples,decoded_samples,sample_rate_hz,major_sync_output_timing_16,samples_since_major_sync,expected_output_timing_16,expected_output_minus_input_mod_65536,restart_output_timing_16,restart_output_delta_mod_65536,restart_output_delta_signed_from_expected,parser_branch_advance_samples,parser_branch_valid,parser_branch_failed_conditions,branch_point_candidate")?;
+    writeln!(writer, "play_item_index,clip_id,access_unit_index,source_offset,byte_length,major_sync,input_timing_16,input_delta_mod_65536,expected_input_delta_samples,input_delta_minus_expected_samples,decoded_samples,sample_rate_hz,major_sync_output_timing_16,samples_since_major_sync,expected_output_timing_16,expected_output_minus_input_mod_65536,restart_output_timings_json,restart_output_delta_mod_65536_json,restart_output_delta_signed_from_expected_json,parser_branch_advance_samples,parser_branch_valid,parser_branch_failed_conditions_json,branch_point_candidate")?;
     for item in &report.play_items {
         for au in &item.access_units { write_au_csv_row(&mut writer, au)?; }
     }
