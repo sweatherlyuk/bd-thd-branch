@@ -1817,8 +1817,6 @@ pub fn build_playlist_timing_diagnostics(
             0
         };
 
-        truehd_internal_ranges.push(split.report.truehd_access_units);
-
         play_item_reports.push(BuiltPlayItemReport {
             play_item_index: item.index,
             clip_id: item.clip_id.clone(),
@@ -1829,6 +1827,10 @@ pub fn build_playlist_timing_diagnostics(
             truehd_timeline_frames,
             ac3_timeline_frames,
         });
+
+        // Transfer ownership to the diagnostic builder only after all playlist
+        // consumers have extracted their compact timeline and boundary data.
+        truehd_internal_ranges.push(split.report.truehd_access_units);
     }
 
     let mut truehd_plan = initial_pcm_selection_plan(&truehd_timelines)?;
