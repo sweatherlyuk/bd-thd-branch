@@ -272,49 +272,44 @@ pub fn build(
     })
 }
 
-pub fn write_aus_csv(report: &TrueHdInternalTimingReport, path: &Path) -> Result<()> {
-    let file = std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
-    let mut writer = BufWriter::new(file);
-    writeln!(writer, "play_item_index,clip_id,access_unit_index,source_offset,byte_length,major_sync,input_timing_16,input_delta_mod_65536,expected_input_delta_samples,input_delta_minus_expected_samples,decoded_samples,sample_rate_hz,major_sync_output_timing_16,samples_since_major_sync,expected_output_timing_16,expected_output_minus_input_mod_65536,restart_output_timing_16,restart_output_delta_mod_65536,restart_output_delta_signed_from_expected,parser_branch_advance_samples,parser_branch_valid,parser_branch_failed_conditions,branch_point_candidate")?;
-    for item in &report.play_items {
-        for au in &item.access_units {
-            if au.restart_output_timings.is_empty() {
-                writeln!(writer, "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},,,{},{},{},{}",
-                    au.play_item_index, au.clip_id, au.access_unit_index, au.source_offset, au.byte_length,
-                    au.major_sync, opt(au.input_timing_16), opt(au.input_delta_mod_65536),
-                    opt(au.expected_input_delta_samples), opt(au.input_delta_minus_expected_samples),
-                    opt(au.decoded_samples), opt(au.sample_rate_hz), opt(au.major_sync_output_timing_16),
-                    opt(au.samples_since_major_sync), opt(au.expected_output_timing_16),
-                    opt(au.expected_output_minus_input_mod_65536),
-                    opt(au.parser_branch_advance_samples), opt(au.parser_branch_valid),
-                    au.parser_branch_failed_conditions.join(";"), au.branch_point_candidate)?;
-            } else {
-                for ((header, delta_mod), delta) in au.restart_output_timings.iter()
-                    .zip(&au.restart_output_delta_mod_65536)
-                    .zip(&au.restart_output_delta_from_expected)
-                {
-                    writeln!(writer, "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
-                        au.play_item_index, au.clip_id, au.access_unit_index, au.source_offset, au.byte_length,
-                        au.major_sync, opt(au.input_timing_16), opt(au.input_delta_mod_65536),
-                        opt(au.expected_input_delta_samples), opt(au.input_delta_minus_expected_samples),
-                        opt(au.decoded_samples), opt(au.sample_rate_hz), opt(au.major_sync_output_timing_16),
-                        opt(au.samples_since_major_sync), opt(au.expected_output_timing_16),
-                        opt(au.expected_output_minus_input_mod_65536), header.output_timing_16,
-                        opt(*delta_mod), opt(*delta), opt(au.parser_branch_advance_samples),
-                        opt(au.parser_branch_valid), au.parser_branch_failed_conditions.join(";"),
-                        au.branch_point_candidate)?;
-                }
-            }
+const INTERNAL_TIMING_NOTE: &str = "Raw 16-bit TrueHD AU input_timing and restart-header output_timing values, with modular deltas and decoded-sample progression since each clip's preceding major sync. output_timing deviations from the major-sync sample progression are diagnostic candidates, not a new AU-drop rule. The truehdd parser's own branch-point advance and buffer-condition results are recorded separately. Boundary offsets implement the Media3 MAT-packer diagnostic arithmetic: previous offset = expected output clock at the outgoing AU before the final AU minus that AU's input clock; incoming offset = (incoming branch output clock - incoming input clock modulo 65536) - one incoming AU duration; estimated carried padding is max(previous offset - incoming offset, 0) * 64 bytes. This is an implementation of the observed diagnostic model, not a normative Blu-ray or Dolby requirement. Each clip's parser clock is initialized independently; cross-clip offsets are therefore compared as the published formula specifies, not as absolute clock values.";
+
+fn write_au_csv_row(writer: &mut impl Write, au: &TrueHdInternalAuTiming) -> Result<()> {
+    if au.restart_output_timings.is_empty() {
+        writeln!(writer, "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},,,{},{},{},{}",
+            au.play_item_index, au.clip_id, au.access_unit_index, au.source_offset, au.byte_length,
+            au.major_sync, opt(au.input_timing_16), opt(au.input_delta_mod_65536),
+            opt(au.expected_input_delta_samples), opt(au.input_delta_minus_expected_samples),
+            opt(au.decoded_samples), opt(au.sample_rate_hz), opt(au.major_sync_output_timing_16),
+            opt(au.samples_since_major_sync), opt(au.expected_output_timing_16),
+            opt(au.expected_output_minus_input_mod_65536),
+            opt(au.parser_branch_advance_samples), opt(au.parser_branch_valid),
+            au.parser_branch_failed_conditions.join(";"), au.branch_point_candidate)?;
+    } else {
+        for ((header, delta_mod), delta) in au.restart_output_timings.iter()
+            .zip(&au.restart_output_delta_mod_65536)
+            .zip(&au.restart_output_delta_from_expected)
+        {
+            writeln!(writer, "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                au.play_item_index, au.clip_id, au.access_unit_index, au.source_offset, au.byte_length,
+                au.major_sync, opt(au.input_timing_16), opt(au.input_delta_mod_65536),
+                opt(au.expected_input_delta_samples), opt(au.input_delta_minus_expected_samples),
+                opt(au.decoded_samples), opt(au.sample_rate_hz), opt(au.major_sync_output_timing_16),
+                opt(au.samples_since_major_sync), opt(au.expected_output_timing_16),
+                opt(au.expected_output_minus_input_mod_65536), header.output_timing_16,
+                opt(*delta_mod), opt(*delta), opt(au.parser_branch_advance_samples),
+                opt(au.parser_branch_valid), au.parser_branch_failed_conditions.join(";"),
+                au.branch_point_candidate)?;
         }
     }
-    writer.flush().with_context(|| format!("flushing {}", path.display()))
+    Ok(())
 }
 
-pub fn write_boundaries_csv(report: &TrueHdInternalTimingReport, path: &Path) -> Result<()> {
+fn write_boundary_csv_rows(rows: &[TrueHdInternalBoundaryTiming], path: &Path) -> Result<()> {
     let file = std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
     let mut writer = BufWriter::new(file);
     writeln!(writer, "outgoing_play_item,incoming_play_item,outgoing_clip_id,incoming_clip_id,outgoing_previous_au_index,outgoing_previous_input_timing_16,outgoing_previous_expected_output_timing_16,previous_offset_samples_mod_65536,incoming_first_au_index,incoming_first_input_timing_16,incoming_first_output_timing_16,incoming_first_duration_samples,incoming_offset_samples,previous_minus_incoming_offset_samples,estimated_carried_bytes,status")?;
-    for row in &report.boundaries {
+    for row in rows {
         writeln!(writer, "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             row.outgoing_play_item, row.incoming_play_item, row.outgoing_clip_id, row.incoming_clip_id,
             opt(row.outgoing_previous_au_index), opt(row.outgoing_previous_input_timing_16),
@@ -325,6 +320,107 @@ pub fn write_boundaries_csv(report: &TrueHdInternalTimingReport, path: &Path) ->
             opt(row.estimated_carried_bytes), row.status)?;
     }
     writer.flush().with_context(|| format!("flushing {}", path.display()))
+}
+
+/// Stream the per-AU JSON and CSV diagnostics as each AU is consumed. Only the
+/// first and outgoing-penultimate records per PlayItem are retained for the
+/// small cross-PlayItem boundary report.
+pub fn write_reports(
+    items: &[DiscPlayItemReport],
+    ranges: Vec<Vec<TrueHdRange>>,
+    timelines: &[PlayItemAudioTimeline],
+    plan: &PlaylistFrameSelectionPlan,
+    json_path: &Path,
+    aus_csv_path: &Path,
+    boundaries_csv_path: &Path,
+) -> Result<()> {
+    anyhow::ensure!(items.len() == ranges.len(), "TrueHD internal timing item/range counts differ");
+    anyhow::ensure!(items.len() == timelines.len(), "TrueHD internal timing item/timeline counts differ");
+
+    let json_file = std::fs::File::create(json_path)
+        .with_context(|| format!("creating {}", json_path.display()))?;
+    let mut json = BufWriter::new(json_file);
+    let csv_file = std::fs::File::create(aus_csv_path)
+        .with_context(|| format!("creating {}", aus_csv_path.display()))?;
+    let mut csv = BufWriter::new(csv_file);
+    writeln!(csv, "play_item_index,clip_id,access_unit_index,source_offset,byte_length,major_sync,input_timing_16,input_delta_mod_65536,expected_input_delta_samples,input_delta_minus_expected_samples,decoded_samples,sample_rate_hz,major_sync_output_timing_16,samples_since_major_sync,expected_output_timing_16,expected_output_minus_input_mod_65536,restart_output_timing_16,restart_output_delta_mod_65536,restart_output_delta_signed_from_expected,parser_branch_advance_samples,parser_branch_valid,parser_branch_failed_conditions,branch_point_candidate")?;
+
+    write!(json, "{{\n  \"note\": {},\n  \"clock_width_bits\": 16,\n  \"play_items\": [",
+        serde_json::to_string(INTERNAL_TIMING_NOTE)?)?;
+
+    let mut boundary_items = Vec::with_capacity(items.len());
+    for (item_index, ((item, item_ranges), timeline)) in
+        items.iter().zip(ranges).zip(timelines).enumerate()
+    {
+        if item_index > 0 { write!(json, ",")?; }
+        write!(json, "\n    {{\"play_item_index\":{},\"clip_id\":{},\"access_units\":[",
+            item.index, serde_json::to_string(&item.clip_id)?)?;
+
+        let outgoing_previous_offset = timeline.frames.len().checked_sub(2)
+            .and_then(|index| timeline.frames.get(index))
+            .map(|frame| frame.source_offset);
+        let incoming_first_offset = timeline.frames.first().map(|frame| frame.source_offset);
+        let mut boundary_item = TrueHdInternalPlayItemTiming {
+            play_item_index: item.index,
+            clip_id: item.clip_id.clone(),
+            access_units: Vec::with_capacity(2),
+        };
+        let mut state = ClockState::default();
+
+        for (au_index, au) in item_ranges.into_iter().enumerate() {
+            let record = build_au_timing(item, au_index, au, &mut state);
+            if au_index > 0 { write!(json, ",")?; }
+            write!(json, "\n      ")?;
+            serde_json::to_writer_pretty(&mut json, &record)
+                .with_context(|| format!("serializing TrueHD AU {} for PlayItem {}", au_index, item.index))?;
+            write_au_csv_row(&mut csv, &record)?;
+            let source_offset = record.source_offset as u64;
+            if outgoing_previous_offset == Some(source_offset)
+                || incoming_first_offset == Some(source_offset)
+            {
+                boundary_item.access_units.push(record);
+            }
+        }
+        write!(json, "]}}")?;
+        boundary_items.push(boundary_item);
+    }
+
+    let mut boundaries = Vec::with_capacity(plan.connections.len());
+    for connection in &plan.connections {
+        let outgoing_index = connection.outgoing_play_item.checked_sub(1)
+            .context("invalid outgoing PlayItem in TrueHD internal timing connection")?;
+        let incoming_index = connection.incoming_play_item.checked_sub(1)
+            .context("invalid incoming PlayItem in TrueHD internal timing connection")?;
+        boundaries.push(build_boundary(
+            boundary_items.get(outgoing_index).context("outgoing internal timing item missing")?,
+            boundary_items.get(incoming_index).context("incoming internal timing item missing")?,
+            timelines.get(outgoing_index).context("outgoing internal timing timeline missing")?,
+            timelines.get(incoming_index).context("incoming internal timing timeline missing")?,
+            outgoing_index,
+            incoming_index,
+        ));
+    }
+
+    write!(json, "\n  ],\n  \"boundaries\": ")?;
+    serde_json::to_writer_pretty(&mut json, &boundaries)?;
+    writeln!(json, "\n}}")?;
+    json.flush().with_context(|| format!("flushing {}", json_path.display()))?;
+    csv.flush().with_context(|| format!("flushing {}", aus_csv_path.display()))?;
+    write_boundary_csv_rows(&boundaries, boundaries_csv_path)
+}
+
+pub fn write_aus_csv(report: &TrueHdInternalTimingReport, path: &Path) -> Result<()> {
+    let file = std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
+    let mut writer = BufWriter::new(file);
+    writeln!(writer, "play_item_index,clip_id,access_unit_index,source_offset,byte_length,major_sync,input_timing_16,input_delta_mod_65536,expected_input_delta_samples,input_delta_minus_expected_samples,decoded_samples,sample_rate_hz,major_sync_output_timing_16,samples_since_major_sync,expected_output_timing_16,expected_output_minus_input_mod_65536,restart_output_timing_16,restart_output_delta_mod_65536,restart_output_delta_signed_from_expected,parser_branch_advance_samples,parser_branch_valid,parser_branch_failed_conditions,branch_point_candidate")?;
+    for item in &report.play_items {
+        for au in &item.access_units { write_au_csv_row(&mut writer, au)?; }
+    }
+    writer.flush().with_context(|| format!("flushing {}", path.display()))
+}
+
+pub fn write_boundaries_csv(report: &TrueHdInternalTimingReport, path: &Path) -> Result<()> {
+    write_boundary_csv_rows(&report.boundaries, path)
 }
 
 #[cfg(test)]
