@@ -174,4 +174,38 @@ mod tests {
         assert!(matches!(c.command,Command::Diagnose{..}));
         assert!(Cli::try_parse_from(["bd-thd-branch","generate-timings","/disc","00800","--output-dir","diagnostics"]).is_err());
     }
+    #[test]
+    fn expensive_diagnostic_reports_are_opt_in() {
+        let default = Cli::try_parse_from([
+            "bd-thd-branch", "diagnose", "/disc", "00800", "--output-dir", "diagnostics",
+        ]).unwrap();
+        match default.command {
+            Command::Diagnose {
+                truehd_internal_timing,
+                full_truehd_internal_timing,
+                full_audio_timing,
+                ..
+            } => {
+                assert!(!truehd_internal_timing);
+                assert!(!full_truehd_internal_timing);
+                assert!(!full_audio_timing);
+            }
+            _ => panic!("expected diagnose command"),
+        }
+
+        let compact = Cli::try_parse_from([
+            "bd-thd-branch", "diagnose", "/disc", "00800", "--output-dir", "diagnostics",
+            "--truehd-internal-timing",
+        ]).unwrap();
+        assert!(matches!(compact.command, Command::Diagnose { truehd_internal_timing: true, .. }));
+
+        let full = Cli::try_parse_from([
+            "bd-thd-branch", "diagnose", "/disc", "00800", "--output-dir", "diagnostics",
+            "--full-truehd-internal-timing", "--full-audio-timing",
+        ]).unwrap();
+        assert!(matches!(full.command, Command::Diagnose {
+            full_truehd_internal_timing: true, full_audio_timing: true, ..
+        }));
+    }
+
 }
