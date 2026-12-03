@@ -226,6 +226,13 @@ pub fn extract_truehd_fragment(
     let head = read_range(&mut elementary, 0, head_len)?;
     let tail = read_range(&mut elementary, es_bytes - tail_len as u64, tail_len)?;
     let final_bytes = read_range(&mut elementary, es_bytes - final_len as u64, final_len)?;
+    let leading_start = demux.leading_unanchored_elementary_start.unwrap_or(0);
+    let leading_len_u64 = demux.leading_unanchored_elementary_end
+        .unwrap_or(leading_start).saturating_sub(leading_start);
+    let leading_len = usize::try_from(leading_len_u64).context("leading unanchored fragment size overflow")?;
+    let leading_unanchored = if leading_len > 0 { read_range(&mut elementary, leading_start, leading_len)? } else { Vec::new() };
+    let leading_packet_json = serde_json::to_vec_pretty(&demux.leading_unanchored_packet_details)
+        .context("serializing leading unanchored packet provenance")?;
 
     let metadata = FragmentMetadata {
         schema_version: 1,
@@ -253,7 +260,7 @@ pub fn extract_truehd_fragment(
     let metadata_json = serde_json::to_vec_pretty(&metadata).context("serializing fragment metadata")?;
     let demux_json = serde_json::to_vec_pretty(&demux).context("serializing demux report")?;
     let pes_json = serde_json::to_vec_pretty(&demux.pes_segments).context("serializing PES segment metadata")?;
-    let readme = b"TrueHD fragment diagnostic bundle\n\nAll .bin files contain byte-for-byte payload copied from the selected TrueHD PID elementary stream. No decoding, filtering, or rewriting is performed.\n\nelementary-stream-first-64k.bin: first up to 64 KiB.\nelementary-stream-last-256k.bin: final up to 256 KiB.\nelementary-stream-final-351.bin: final up to 351 raw elementary-stream bytes.\npes-segments.json: PES payload boundaries and associated PTS values in elementary-stream coordinates.\ndemux-report.json: transport demux counters and complete PES segment metadata.\nmetadata.json: selected playlist, PlayItem, clip, PID, and source details.\n\nImportant: the previously reported 351 unclassified bytes were counted after AC-3 removal. The final-351 raw bytes in this archive are not necessarily that same region.\n";
+    let readme = b"TrueHD fragment diagnostic bundle\n\nAll .bin files contain byte-for-byte payload copied from the selected TrueHD PID elementary stream. No decoding, filtering, or rewriting is performed.\n\nelementary-stream-first-64k.bin: first up to 64 KiB of concatenated elementary payload; it INCLUDES any leading unanchored payload.\nelementary-stream-leading-unanchored.bin: separate copy of the initial PID payload carried by PUSI=0 packets before the first PES start. This is also present at its corresponding offset in the first-64k file.\nelementary-stream-last-256k.bin: final up to 256 KiB.\nelementary-stream-final-351.bin: final up to 351 raw elementary-stream bytes.\nleading-unanchored-packets.json: source M2TS packet offsets, packet indices, payload offsets/lengths, and elementary-stream coordinate ranges.\npes-segments.json: PES payload boundaries and associated PTS values in elementary-stream coordinates.\ndemux-report.json: transport demux counters and complete PES segment metadata.\nmetadata.json: selected playlist, PlayItem, clip, PID, and source details.\n\nImportant: the previously reported 351 unclassified bytes were counted after AC-3 removal. The final-351 raw bytes in this archive are not necessarily that same region.\n";
     write_zip(output_zip, vec![
         ("README.txt", readme.to_vec()),
         ("metadata.json", metadata_json),
@@ -262,6 +269,8 @@ pub fn extract_truehd_fragment(
         ("elementary-stream-first-64k.bin", head),
         ("elementary-stream-last-256k.bin", tail),
         ("elementary-stream-final-351.bin", final_bytes),
+        ("elementary-stream-leading-unanchored.bin", leading_unanchored),
+        ("leading-unanchored-packets.json", leading_packet_json),
     ])?;
 
     Ok(FragmentExtractionReport {
