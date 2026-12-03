@@ -1341,6 +1341,7 @@ pub fn build_playlist_candidates(
         .context("creating temporary processing directory")?;
     let working_dir = temporary_working_directory.path();
 
+    let mut video_demux_cache = crate::video_timing::VideoDemuxCache::new();
     let mut truehd_timelines = Vec::with_capacity(scan.items.len());
     let mut ac3_timelines = Vec::with_capacity(scan.items.len());
     let mut ac3_presence: Option<bool> = None;
@@ -1421,6 +1422,12 @@ pub fn build_playlist_candidates(
 
     // TrueHD selection is exclusively PCM-duplicate based. No duration-excess
     // accumulator or timestamp adjustment participates in these decisions.
+    let video_timing = crate::video_timing::collect_with_demux_cache(&scan.items, &video_demux_cache);
+    crate::write_json(&video_timing, &video_timing_json_path)?;
+    crate::video_timing::write_boundaries_csv(&video_timing, &video_timing_csv_path)?;
+    crate::video_timing::write_pes_csv(&video_timing, &video_timing_pes_csv_path)?;
+    crate::video_timing::write_access_units_csv(&video_timing, &video_timing_access_units_csv_path)?;
+
     let mut truehd_plan = initial_pcm_selection_plan(&truehd_timelines)?;
     let duplicate_truehd_aus_removed = apply_pcm_duplicate_selection(
         &truehd_timelines, &truehd_pcm_edges, &truehd_major_sync_edges, &mut truehd_plan,
@@ -1688,15 +1695,10 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
     fs::create_dir_all(output_dir)
         .with_context(|| format!("creating timing output directory {}", output_dir.display()))?;
 
-    let video_timing = crate::video_timing::collect(&scan.items);
     let video_timing_json_path = output_dir.join("video-timing.json");
     let video_timing_csv_path = output_dir.join("video-timing-boundaries.csv");
     let video_timing_pes_csv_path = output_dir.join("video-timing-pes.csv");
     let video_timing_access_units_csv_path = output_dir.join("video-timing-access-units.csv");
-    crate::write_json(&video_timing, &video_timing_json_path)?;
-    crate::video_timing::write_boundaries_csv(&video_timing, &video_timing_csv_path)?;
-    crate::video_timing::write_pes_csv(&video_timing, &video_timing_pes_csv_path)?;
-    crate::video_timing::write_access_units_csv(&video_timing, &video_timing_access_units_csv_path)?;
 
     let temporary_working_directory = tempfile::Builder::new()
         .prefix(".bd-thd-branch-diagnose-")
@@ -1742,8 +1744,38 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
         let es_path = working_dir.join(format!("{:03}-clip-{}-pid-{:04x}.es", item.index, item.clip_id, pid));
         let es_output = fs::File::create(&es_path).with_context(|| format!("creating temporary diagnostic payload {}", es_path.display()))?;
         let mut es_writer = BufWriter::new(es_output);
-        let demux_report = crate::demux_pid_to_writer(BufReader::new(m2ts), pid, 0, &mut es_writer)
-            .with_context(|| format!("demuxing PlayItem {} PID 0x{pid:04x}", item.index))?;
+
+        // When the MPLS identifies one primary-video PID and coding type, route
+        // audio and video packets from the same M2TS traversal. This avoids a
+        // second full source-file read for the video timing pass.
+        let video_selection = (item.playlist_primary_video_pids.len() == 1
+            && item.playlist_primary_video_coding_types.len() == 1)
+            .then(|| (item.playlist_primary_video_pids[0], item.playlist_primary_video_coding_types[0]))
+            .filter(|(video_pid, _)| *video_pid != pid);
+        let demux_report = if let Some((video_pid, coding_type)) = video_selection {
+            let video_es_path = working_dir.join(format!(
+                "{:03}-clip-{}-video-pid-{:04x}.es", item.index, item.clip_id, video_pid
+            ));
+            let video_es_output = fs::File::create(&video_es_path)
+                .with_context(|| format!("creating temporary video payload {}", video_es_path.display()))?;
+            let mut video_es_writer = BufWriter::new(video_es_output);
+            let (audio_report, video_report) = crate::demux_two_pids_to_writers(
+                BufReader::new(m2ts), pid, video_pid, 0, 0,
+                &mut es_writer, &mut video_es_writer,
+            ).with_context(|| format!(
+                "demuxing audio PID 0x{pid:04x} and video PID 0x{video_pid:04x} for PlayItem {}", item.index
+            ))?;
+            video_es_writer.flush().context("flushing temporary video payload")?;
+            drop(video_es_writer);
+            video_demux_cache.insert(
+                (item.stream_path.clone(), video_pid, coding_type),
+                (video_es_path, video_report),
+            );
+            audio_report
+        } else {
+            crate::demux_pid_to_writer(BufReader::new(m2ts), pid, 0, &mut es_writer)
+                .with_context(|| format!("demuxing PlayItem {} PID 0x{pid:04x}", item.index))?
+        };
         es_writer.flush().context("flushing temporary diagnostic payload")?;
         drop(es_writer);
         let es_file = fs::File::open(&es_path).with_context(|| format!("opening temporary diagnostic payload {}", es_path.display()))?;
