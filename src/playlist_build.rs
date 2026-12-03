@@ -1666,6 +1666,24 @@ pub fn build_playlist_timing_diagnostics_with_options(
     output_dir: &Path,
     full_truehd_internal_timing: bool,
 ) -> Result<PlaylistTimingReport> {
+    build_playlist_timing_diagnostics_with_report_options(
+        disc_root, playlist, output_dir,
+        full_truehd_internal_timing, full_truehd_internal_timing, false,
+    )
+}
+
+/// Collect diagnostics with explicit controls for expensive, high-volume reports.
+/// Internal TrueHD reports are absent by default; boundary-only output can be
+/// requested separately from the full per-AU dump. The all-frame audio CSV is
+/// independently opt-in.
+pub fn build_playlist_timing_diagnostics_with_report_options(
+    disc_root: &Path,
+    playlist: &Path,
+    output_dir: &Path,
+    include_truehd_internal_timing: bool,
+    full_truehd_internal_timing: bool,
+    full_audio_timing: bool,
+) -> Result<PlaylistTimingReport> {
     let scan = scan_disc_folder(disc_root, playlist)?;
     fs::create_dir_all(output_dir)
         .with_context(|| format!("creating timing output directory {}", output_dir.display()))?;
@@ -1696,12 +1714,16 @@ pub fn build_playlist_timing_diagnostics_with_options(
     let truehd_internal_timing_json_path = output_dir.join("truehd-internal-timing.json");
     let truehd_internal_timing_csv_path = output_dir.join("truehd-internal-timing.csv");
     let truehd_internal_boundaries_csv_path = output_dir.join("truehd-internal-boundaries.csv");
-    let mut truehd_internal_timing_writer = crate::truehd_internal_timing::TrueHdInternalTimingWriter::new(
-        &truehd_internal_timing_json_path,
-        &truehd_internal_timing_csv_path,
-        &truehd_internal_boundaries_csv_path,
-        full_truehd_internal_timing,
-    )?;
+    let mut truehd_internal_timing_writer = if include_truehd_internal_timing {
+        Some(crate::truehd_internal_timing::TrueHdInternalTimingWriter::new(
+            &truehd_internal_timing_json_path,
+            &truehd_internal_timing_csv_path,
+            &truehd_internal_boundaries_csv_path,
+            full_truehd_internal_timing,
+        )?)
+    } else {
+        None
+    };
     let mut ac3_pcm_edges: Vec<Vec<Ac3PcmFrameEdge>> = Vec::with_capacity(scan.items.len());
     let mut truehd_access_unit_count = 0usize;
     let mut ac3_frame_count = 0usize;
@@ -1737,9 +1759,15 @@ pub fn build_playlist_timing_diagnostics_with_options(
             "PlayItem {} PID 0x{pid:04x} has {} transport error indicators",
             item.index, demux_report.transport_errors);
 
-        let split = split_mixed_clip_for_playitem_diagnostics(
-            &es, &demux_report.pes_segments, item.in_time_45khz, item.out_time_45khz,
-        ).with_context(|| format!("splitting mixed audio for timing diagnostics on PlayItem {}", item.index))?;
+        let split = if include_truehd_internal_timing {
+            split_mixed_clip_for_playitem_diagnostics(
+                &es, &demux_report.pes_segments, item.in_time_45khz, item.out_time_45khz,
+            )
+        } else {
+            split_mixed_clip_for_playitem_bounded(
+                &es, &demux_report.pes_segments, item.in_time_45khz, item.out_time_45khz,
+            )
+        }.with_context(|| format!("splitting mixed audio for timing diagnostics on PlayItem {}", item.index))?;
         truehd_access_unit_count += split.report.truehd_timeline_frames.len();
         ac3_frame_count += split.report.ac3_frames.len();
 
@@ -1825,15 +1853,17 @@ pub fn build_playlist_timing_diagnostics_with_options(
             ac3_timeline_frames,
         });
 
-        // Consume this PlayItem's full AU diagnostics immediately. The writer
-        // streams each record and retains only the two boundary AUs needed later.
-        let diagnostic_spool = split.truehd_diagnostics_spool.as_ref()
-            .context("TrueHD diagnostic spool missing for diagnose path")?;
-        truehd_internal_timing_writer.write_item_from_reader(
-            item,
-            BufReader::new(diagnostic_spool.reopen().context("reopening TrueHD diagnostic spool")?),
-            truehd_timelines.last().context("TrueHD timeline missing after PlayItem construction")?,
-        )?;
+        // Internal-clock diagnostics are deliberately opt-in. When enabled,
+        // consume the spool immediately so only compact boundary records remain.
+        if let Some(writer) = truehd_internal_timing_writer.as_mut() {
+            let diagnostic_spool = split.truehd_diagnostics_spool.as_ref()
+                .context("TrueHD diagnostic spool missing when internal timing was requested")?;
+            writer.write_item_from_reader(
+                item,
+                BufReader::new(diagnostic_spool.reopen().context("reopening TrueHD diagnostic spool")?),
+                truehd_timelines.last().context("TrueHD timeline missing after PlayItem construction")?,
+            )?;
+        }
     }
 
     let mut truehd_plan = initial_pcm_selection_plan(&truehd_timelines)?;
@@ -1855,7 +1885,9 @@ pub fn build_playlist_timing_diagnostics_with_options(
     let truehd_pcm_boundary = build_truehd_pcm_boundary_diagnostics(
         &truehd_timelines, &truehd_plan, &truehd_pcm_edges,
     );
-    truehd_internal_timing_writer.finish(&truehd_plan, &truehd_timelines)?;
+    if let Some(writer) = truehd_internal_timing_writer {
+        writer.finish(&truehd_plan, &truehd_timelines)?;
+    }
 
     let pusi_prefix_json_path = output_dir.join("pusi-prefix.json");
     let pusi_prefix_csv_path = output_dir.join("pusi-prefix.csv");
@@ -1934,15 +1966,17 @@ pub fn build_playlist_timing_diagnostics_with_options(
     let audio_timing_json_path = output_dir.join("audio-timing.json");
     let audio_timing_csv_path = output_dir.join("audio-timing.csv");
     crate::write_json(&serde_json::json!({
-        "note": "Per-PlayItem audio timing summaries. The companion CSV contains one row per trimmed TrueHD/AC-3 AU.",
+        "note": if full_audio_timing { "Per-PlayItem audio timing summaries. The optional companion CSV contains one row per trimmed TrueHD/AC-3 AU." } else { "Per-PlayItem audio timing summaries. The all-frame audio-timing.csv is omitted unless --full-audio-timing is requested." },
         "timebase": av_timing.timebase,
         "truehd": av_timing.audio_play_items.iter().filter(|row| row.codec == "TrueHD").collect::<Vec<_>>(),
         "ac3": av_timing.audio_play_items.iter().filter(|row| row.codec == "AC-3").collect::<Vec<_>>()
     }), &audio_timing_json_path)?;
-    write_audio_timing_csv(
-        &audio_timing_csv_path, &truehd_timelines, &truehd_plan,
-        ac3_plan.as_ref().map(|_| ac3_timelines.as_slice()), ac3_plan.as_ref(),
-    )?;
+    if full_audio_timing {
+        write_audio_timing_csv(
+            &audio_timing_csv_path, &truehd_timelines, &truehd_plan,
+            ac3_plan.as_ref().map(|_| ac3_timelines.as_slice()), ac3_plan.as_ref(),
+        )?;
+    }
     let av_timing_json_path = output_dir.join("av-boundaries.json");
     crate::write_json(&av_timing, &av_timing_json_path)?;
 
@@ -1966,13 +2000,13 @@ pub fn build_playlist_timing_diagnostics_with_options(
         video_timing_pes_csv: video_timing_pes_csv_path.display().to_string(),
         video_timing_access_units_csv: video_timing_access_units_csv_path.display().to_string(),
         audio_timing_json: audio_timing_json_path.display().to_string(),
-        audio_timing_csv: audio_timing_csv_path.display().to_string(),
+        audio_timing_csv: if full_audio_timing { audio_timing_csv_path.display().to_string() } else { String::new() },
         truehd_branch_timing_json: truehd_branch_timing_json_path.display().to_string(),
         truehd_branch_timing_csv: truehd_branch_timing_csv_path.display().to_string(),
         truehd_pcm_boundary_json: truehd_pcm_boundary_json_path.display().to_string(),
-        truehd_internal_timing_json: truehd_internal_timing_json_path.display().to_string(),
-        truehd_internal_timing_csv: truehd_internal_timing_csv_path.display().to_string(),
-        truehd_internal_boundaries_csv: truehd_internal_boundaries_csv_path.display().to_string(),
+        truehd_internal_timing_json: if include_truehd_internal_timing { truehd_internal_timing_json_path.display().to_string() } else { String::new() },
+        truehd_internal_timing_csv: if include_truehd_internal_timing { truehd_internal_timing_csv_path.display().to_string() } else { String::new() },
+        truehd_internal_boundaries_csv: if include_truehd_internal_timing { truehd_internal_boundaries_csv_path.display().to_string() } else { String::new() },
         av_boundaries_json: av_timing_json_path.display().to_string(),
     })
 }
