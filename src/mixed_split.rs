@@ -156,18 +156,34 @@ fn valid_pcm_samples(pcm_data: &[[i32; 16]], sample_length: usize) -> Result<&[[
     ensure!(
         sample_length <= pcm_data.len(),
         "decoded sample_length {} exceeds PCM buffer capacity {}",
-      fn append_kept<W: Write>(source: &[u8], start: usize, end: usize, filtered: &mut W, filtered_len: &mut usize, runs: &mut Vec<KeptRun>) -> Result<()> {
-    if start >= end { return Ok(()); }
-    let filtered_start = *filtered_len;
-    filtered.write_all(&source[start..end]).context("writing filtered TrueHD payload spool")?;
-    *filtered_len = (*filtered_len).checked_add(end - start).context("filtered TrueHD payload length overflow")?;
-    runs.push(KeptRun { filtered_start, original_start: start, length: end - start });
-    Ok(())
+        sample_length,
+        pcm_data.len()
+    );
+    Ok(&pcm_data[..sample_length])
 }
-iltered_start,
+
+fn append_kept<W: Write>(
+    source: &[u8],
+    start: usize,
+    end: usize,
+    filtered: &mut W,
+    filtered_len: &mut usize,
+    runs: &mut Vec<KeptRun>,
+) -> Result<()> {
+    if start >= end {
+        return Ok(());
+    }
+    let filtered_start = *filtered_len;
+    filtered.write_all(&source[start..end])
+        .context("writing filtered TrueHD payload spool")?;
+    *filtered_len = (*filtered_len).checked_add(end - start)
+        .context("filtered TrueHD payload length overflow")?;
+    runs.push(KeptRun {
+        filtered_start,
         original_start: start,
         length: end - start,
     });
+    Ok(())
 }
 
 fn original_offset(runs: &[KeptRun], filtered_offset: usize) -> Option<usize> {
