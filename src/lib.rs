@@ -1060,8 +1060,8 @@ impl<'a> MultiPidDemuxState<'a> {
 
     fn finish(mut self) -> Result<DemuxReport> {
         self.flush_pes()?;
-        ensure!(self.report.pes_packets > 0 || self.report.leading_unanchored_bytes > 0,
-            "no PES packets or leading elementary payload found for PID 0x{:04x}", self.report.pid);
+        // An absent secondary PID is returned as an empty report so callers
+        // can record a video-probe failure without aborting audio diagnostics.
         self.report.unwrapped_pts_90khz = crate::timing::unwrap_pts_33(&self.report.pts_90khz)?;
         let mut unwrapped_index = 0usize;
         for segment in &mut self.report.pes_segments {
