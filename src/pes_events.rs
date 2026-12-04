@@ -248,8 +248,40 @@ where
 /// Variant used by playlist readers to reset transport continuity accounting at
 /// logical PlayItem changes without finalising an in-flight PES or codec frame.
 pub fn demux_pid_with_events_at_boundaries<R, F>(
-    mut reader: R,
+    reader: R,
     pid: u16,
+    pes_payload_prefix: usize,
+    play_item_boundary_offsets: &[u64],
+    callback: F,
+) -> Result<DemuxReport>
+where
+    R: Read,
+    F: for<'a> FnMut(PesEvent<'a>) -> Result<()>,
+{
+    demux_pid_with_events_for_playlist(reader, &[(0, pid)], pes_payload_prefix, play_item_boundary_offsets, callback)
+}
+
+/// Demultiplex a playlist whose selected audio PID may change at PlayItem
+/// boundaries. PES and codec state remain continuous while packet routing and
+/// continuity-counter accounting switch to the PID selected for each source range.
+/// Schedule entries contain a logical source byte offset and its selected PID.
+pub fn demux_pid_with_events_for_playlist<R, F>(
+    reader: R,
+    pid_schedule: &[(u64, u16)],
+    pes_payload_prefix: usize,
+    play_item_boundary_offsets: &[u64],
+    callback: F,
+) -> Result<DemuxReport>
+where
+    R: Read,
+    F: for<'a> FnMut(PesEvent<'a>) -> Result<()>,
+{
+    demux_pid_with_events_with_schedule(reader, pid_schedule, pes_payload_prefix, play_item_boundary_offsets, callback)
+}
+
+fn demux_pid_with_events_with_schedule<R, F>(
+    mut reader: R,
+    pid_schedule: &[(u64, u16)],
     pes_payload_prefix: usize,
     play_item_boundary_offsets: &[u64],
     mut callback: F,
@@ -258,7 +290,11 @@ where
     R: Read,
     F: for<'a> FnMut(PesEvent<'a>) -> Result<()>,
 {
-    ensure!(pid <= 0x1fff, "PID must be in 0..=0x1fff");
+    ensure!(!pid_schedule.is_empty(), "playlist PID schedule is empty");
+    ensure!(pid_schedule[0].0 == 0, "playlist PID schedule must start at logical offset zero");
+    ensure!(pid_schedule.iter().all(|(_, pid)| *pid <= 0x1fff), "playlist PID schedule contains a PID outside the TS range");
+    ensure!(pid_schedule.windows(2).all(|pair| pair[0].0 < pair[1].0), "playlist PID schedule offsets must be strictly increasing");
+    let pid = pid_schedule[0].1;
     let mut first = [0u8; 5];
     reader.read_exact(&mut first).context("reading initial transport packet bytes")?;
     let packet_size = if first[4] == 0x47 { 192 } else if first[0] == 0x47 { 188 }
@@ -285,6 +321,8 @@ where
     let mut last_cc = None;
     let mut packet_index = 0u64;
     let mut next_play_item_boundary = 0usize;
+    let mut schedule_index = 0usize;
+    let mut active_pid = pid;
     ensure!(play_item_boundary_offsets.windows(2).all(|pair| pair[0] < pair[1]),
         "PlayItem boundary offsets must be strictly increasing");
 
@@ -292,6 +330,14 @@ where
         let packet_start = packet_index.checked_mul(packet_size as u64)
             .context("transport packet logical offset overflow")?;
         let previous_packet_start = packet_start.saturating_sub(packet_size as u64);
+        while pid_schedule.get(schedule_index + 1).is_some_and(|(offset, _)| *offset <= packet_start) {
+            schedule_index += 1;
+            let next_pid = pid_schedule[schedule_index].1;
+            if next_pid != active_pid {
+                active_pid = next_pid;
+                last_cc = None;
+            }
+        }
         while let Some(boundary) = play_item_boundary_offsets.get(next_play_item_boundary) {
             if *boundary > packet_start {
                 break;
@@ -309,7 +355,7 @@ where
         let pusi = ts[1] & 0x40 != 0;
         let packet_pid = (((ts[1] & 0x1f) as u16) << 8) | ts[2] as u16;
 
-        if packet_pid == pid {
+        if packet_pid == active_pid {
             if tei { report.transport_errors += 1; }
             let adaptation_control = (ts[3] >> 4) & 0x03;
             ensure!(adaptation_control != 0, "reserved adaptation_control on PID 0x{pid:04x}");
