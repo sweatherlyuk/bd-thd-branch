@@ -746,6 +746,32 @@ mod tests {
     }
 
     #[test]
+    fn playlist_pts_mapper_uses_each_playitems_initial_timestamp_prefix_anchor() {
+        let timings = vec![
+            PlayItemTiming { play_item_index: 1, in_time_45khz: 100, out_time_45khz: 200 },
+            PlayItemTiming { play_item_index: 2, in_time_45khz: 50, out_time_45khz: 100 },
+        ];
+        let provenance = FrameProvenance {
+            elementary_start: 1_016,
+            elementary_end: 1_020,
+            pes_anchors: vec![crate::PesFrameAnchor {
+                index: 2,
+                elementary_start: 1_000,
+                pts_90khz: Some(100),
+                pts_unwrapped_90khz: Some(100),
+            }],
+            physical_sources: Vec::new(),
+        };
+        let mut mapper = PlaylistPtsMapper::new(timings.clone()).unwrap();
+        assert_eq!(
+            mapper.map_frame_with_initial_prefix(2, Some(100), &provenance, true).unwrap(),
+            Some(200 * crate::PTS_SUBTICKS_PER_TICK as i64),
+        );
+        let mut unmarked = PlaylistPtsMapper::new(timings).unwrap();
+        assert_eq!(unmarked.map_frame(2, Some(100), &provenance).unwrap(), None);
+    }
+
+    #[test]
     fn playlist_pts_mapper_does_not_guess_without_anchor_or_continuous_clock() {
         let mut mapper = PlaylistPtsMapper::new(vec![
             PlayItemTiming { play_item_index: 1, in_time_45khz: 100, out_time_45khz: 200 },
