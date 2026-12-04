@@ -30,7 +30,17 @@ pub mod fragment_extract;
 pub mod segmented_reader;
 pub mod pes_events;
 pub mod stream_processor;
-pub use stream_processor::{demux_pid_to_mixed_processors, demux_segmented_pid_to_mixed_processors, MixedAudioStreamProcessor, MixedAudioStreamSummary};
+pub use stream_processor::{
+    demux_pid_to_mixed_processors,
+    demux_pid_to_mixed_processors_with_provenance,
+    demux_segmented_pid_to_mixed_processors,
+    demux_segmented_pid_to_mixed_processors_with_provenance,
+    FrameProvenance,
+    MixedAudioStreamProcessor,
+    MixedAudioStreamSummary,
+    PesFrameAnchor,
+    PhysicalSourceSpan,
+};
 pub use pes_events::{demux_pid_with_events, PesEvent, PesSourcePosition};
 pub mod truehd_stream;
 pub use truehd_stream::{TrueHdAccessUnit, TrueHdStreamProcessor, TrueHdStreamSummary};
