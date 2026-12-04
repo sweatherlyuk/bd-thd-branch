@@ -254,7 +254,7 @@ impl PlaylistDiagnosticCapture {
                         }
                     });
                     serde_json::to_writer(&mut self.provenance_writer, &value)?;
-                    self.provenance_writer.write_all(b"\\n")?;
+                    self.provenance_writer.write_all(b"\n")?;
                 }
             }
             crate::PesEvent::Payload {
@@ -728,7 +728,7 @@ impl PlaylistDiagnosticCapture {
                 "reason": decision.reason
             });
             serde_json::to_writer(&mut self.provenance_writer, &value)?;
-            self.provenance_writer.write_all(b"\\n")?;
+            self.provenance_writer.write_all(b"\n")?;
         }
         Ok(())
     }
