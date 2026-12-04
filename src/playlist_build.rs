@@ -1654,25 +1654,6 @@ fn initial_pcm_selection_plan(
     })
 }
 
-#[derive(Debug, Clone, Copy)]
-struct TrueHdMajorSyncEdge {
-    source_offset: u64,
-    major_sync: bool,
-}
-
-fn major_sync_edges_for_timeline(
-    timeline: &crate::PlayItemAudioTimeline,
-    ranges: &[crate::audio_split::TrueHdTimelineFrame],
-) -> Vec<TrueHdMajorSyncEdge> {
-    let mut edges = Vec::with_capacity(2);
-    for frame in timeline.frames.first().into_iter().chain(timeline.frames.last()) {
-        if let Some(au) = ranges.iter().find(|au| au.offset as u64 == frame.source_offset) {
-            edges.push(TrueHdMajorSyncEdge { source_offset: frame.source_offset, major_sync: au.major_sync });
-        }
-    }
-    edges
-}
-
 fn pcm_edge_frame_indices(frame_count: usize) -> Vec<usize> {
     let mut indices: Vec<usize> = (0..frame_count.min(2)).collect();
     for index in frame_count.saturating_sub(2)..frame_count {
@@ -2644,7 +2625,6 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
     let mut ac3_timelines = Vec::with_capacity(scan.items.len());
     let mut truehd_pcm_edges = Vec::with_capacity(scan.items.len());
     let mut ac3_pcm_edges = Vec::with_capacity(scan.items.len());
-    let mut truehd_major_sync_edges = Vec::with_capacity(scan.items.len());
     let mut truehd_ranges = Vec::with_capacity(scan.items.len());
     let mut play_item_reports = Vec::with_capacity(scan.items.len());
     let mut ac3_presence: Option<bool> = None;
@@ -2702,9 +2682,6 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
 
             let truehd_timeline_frames = truehd_timeline.frames.len();
             let ac3_timeline_frames = ac3_timeline.as_ref().map_or(0, |timeline| timeline.frames.len());
-            truehd_major_sync_edges.push(major_sync_edges_for_timeline(
-                &truehd_timeline, &item_capture.truehd_timeline_frames,
-            ));
             truehd_pcm_edges.push(std::mem::take(&mut item_capture.truehd_pcm_first));
             ac3_pcm_edges.push(std::mem::take(&mut item_capture.ac3_pcm_first));
             truehd_ranges.push(std::mem::take(&mut item_capture.truehd_ranges));
