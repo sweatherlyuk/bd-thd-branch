@@ -51,11 +51,12 @@ struct CurrentPes {
     index: u64,
     pts: Option<u64>,
     elementary_start: u64,
+    start_source: PesSourcePosition,
     started: bool,
 }
 
 impl CurrentPes {
-    fn new(index: u64, prefix: usize, elementary_start: u64) -> Self {
+    fn new(index: u64, prefix: usize, elementary_start: u64, start_source: PesSourcePosition) -> Self {
         Self {
             header: Vec::with_capacity(32),
             header_end: None,
@@ -65,6 +66,7 @@ impl CurrentPes {
             index,
             pts: None,
             elementary_start,
+            start_source,
             started: false,
         }
     }
@@ -135,7 +137,7 @@ where
                 index: pes.index,
                 pts_90khz: pes.pts,
                 elementary_offset: pes.elementary_start,
-                source,
+                source: pes.start_source,
             })?;
             pes.started = true;
         } else if input.is_empty() {
@@ -246,7 +248,7 @@ where
                         previous.elementary_end = report.elementary_bytes;
                     }
                     seen_pusi = true;
-                    current = Some(CurrentPes::new(next_pes_index, pes_payload_prefix, report.elementary_bytes));
+                    current = Some(CurrentPes::new(next_pes_index, pes_payload_prefix, report.elementary_bytes, source));
                     next_pes_index = next_pes_index.checked_add(1).context("PES index overflow")?;
                 }
 
@@ -329,4 +331,94 @@ where
     ensure!(report.pes_packets > 0 || report.leading_unanchored_bytes > 0,
         "no PES packets or leading elementary payload found for PID 0x{pid:04x}");
     Ok(report)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn packet(pid: u16, cc: u8, pusi: bool, payload: &[u8]) -> Vec<u8> {
+        assert!(payload.len() <= 184);
+        let mut packet = vec![0xff; 188];
+        packet[0] = 0x47;
+        packet[1] = (((pid >> 8) as u8) & 0x1f) | if pusi { 0x40 } else { 0 };
+        packet[2] = pid as u8;
+        if payload.len() == 184 {
+            packet[3] = 0x10 | (cc & 0x0f);
+            packet[4..].copy_from_slice(payload);
+        } else {
+            packet[3] = 0x30 | (cc & 0x0f);
+            let adaptation_len = 183 - payload.len();
+            packet[4] = adaptation_len as u8;
+            if adaptation_len > 0 { packet[5] = 0; }
+            let start = 5 + adaptation_len;
+            packet[start..start + payload.len()].copy_from_slice(payload);
+        }
+        packet
+    }
+
+    #[test]
+    fn emits_pes_start_payload_and_end_without_buffering_complete_pes() {
+        let pid = 0x1100;
+        let elementary = (0..80).map(|value| value as u8).collect::<Vec<_>>();
+        let mut pes = vec![0, 0, 1, 0xbd, 0, (3 + elementary.len()) as u8, 0x80, 0, 0];
+        pes.extend_from_slice(&elementary);
+        let first = 17;
+        let mut ts = packet(pid, 0, true, &pes[..first]);
+        ts.extend_from_slice(&packet(pid, 1, false, &pes[first..]));
+
+        let mut starts = Vec::new();
+        let mut payloads = Vec::new();
+        let mut ends = Vec::new();
+        let report = demux_pid_with_events(Cursor::new(ts), pid, 0, |event| {
+            match event {
+                PesEvent::Start { index, elementary_offset, source, .. } => {
+                    starts.push((index, elementary_offset, source.packet_index));
+                }
+                PesEvent::Payload { index, elementary_offset, bytes, source } => {
+                    payloads.push((index, elementary_offset, source.packet_index, bytes.to_vec()));
+                }
+                PesEvent::End { index, elementary_end } => ends.push((index, elementary_end)),
+                PesEvent::UnanchoredPayload { .. } => panic!("unexpected unanchored payload"),
+            }
+            Ok(())
+        }).unwrap();
+
+        assert_eq!(starts, vec![(0, 0, 0)]);
+        assert_eq!(payloads.iter().map(|entry| entry.3.as_slice()).flatten().copied().collect::<Vec<_>>(), elementary);
+        assert_eq!(payloads[0].2, 0);
+        assert_eq!(payloads[1].2, 1);
+        assert_eq!(ends, vec![(0, elementary.len() as u64)]);
+        assert_eq!(report.pes_packets, 1);
+        assert_eq!(report.elementary_bytes, elementary.len() as u64);
+        assert_eq!(report.pes_segments.len(), 1);
+        assert_eq!(report.pes_segments[0].elementary_end, elementary.len() as u64);
+    }
+
+    #[test]
+    fn declared_pes_length_excludes_transport_stuffing() {
+        let pid = 0x1101;
+        let elementary = b"payload";
+        let mut pes = vec![0, 0, 1, 0xbd, 0, (3 + elementary.len()) as u8, 0x80, 0, 0];
+        pes.extend_from_slice(elementary);
+        pes.extend_from_slice(b"STUFFING");
+        let ts = packet(pid, 0, true, &pes);
+        let mut output = Vec::new();
+        let report = demux_pid_with_events(Cursor::new(ts), pid, 0, |event| {
+            if let PesEvent::Payload { bytes, .. } = event { output.extend_from_slice(bytes); }
+            Ok(())
+        }).unwrap();
+        assert_eq!(output, elementary);
+        assert_eq!(report.elementary_bytes, elementary.len() as u64);
+    }
+
+    #[test]
+    fn incomplete_pes_header_is_not_reported_as_elementary_payload() {
+        let pid = 0x1102;
+        let ts = packet(pid, 0, true, &[0, 0, 1, 0xbd, 0]);
+        let result = demux_pid_with_events(Cursor::new(ts), pid, 0, |_| Ok(()));
+        assert!(result.is_err());
+    }
 }
