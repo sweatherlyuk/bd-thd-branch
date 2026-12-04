@@ -741,6 +741,19 @@ where
 mod tests {
     use super::*;
 
+    #[test]
+    fn playlist_pts_unwrap_handles_rollover_and_explicit_clip_clock_reset() {
+        let modulus = crate::timing::PTS_MODULUS;
+        let before_wrap = modulus - 3;
+        let after_wrap = unwrap_playlist_pts(4, Some((before_wrap, before_wrap as i64))).unwrap();
+        assert_eq!(after_wrap, modulus as i64 + 4);
+
+        // A new PlayItem starts a fresh local clock rather than extending the
+        // preceding clip's unwrapped value.
+        let restarted = unwrap_playlist_pts(120, None).unwrap();
+        assert_eq!(restarted, 120);
+    }
+
     fn ts_packet(pid: u16, cc: u8, pusi: bool, payload: &[u8]) -> Vec<u8> {
         assert!(payload.len() <= 184);
         let mut packet = vec![0xff; 188];
