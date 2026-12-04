@@ -10,8 +10,8 @@ use std::io::Write;
 
 use crate::{
     Ac3Candidate, FrameDisposition, FrameProvenance, FrameSelectionDecision,
-    PcmFrame, PlayItemTiming, PlaylistPtsMapper, StreamCodec, StreamFrame,
-    StreamSelectionReport, TrueHdAccessUnit,
+    PesFrameAnchor, PhysicalSourceSpan, PlayItemTiming, PlaylistPtsMapper,
+    StreamCodec, StreamFrame, TrueHdAccessUnit,
 };
 
 #[derive(Debug, Clone)]
@@ -340,3 +340,115 @@ impl<W: Write> PlaylistStreamWriter<W> {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(item: usize, index: usize, raw_pts: i64) -> StreamFrame {
+        let clip_id = format!("clip-{item}");
+        let offset = (item as u64) * 10_000 + (index as u64) * 2;
+        let bytes = vec![item as u8, index as u8];
+        let end = offset + bytes.len() as u64;
+        StreamFrame {
+            codec: StreamCodec::TrueHd,
+            play_item_index: item,
+            clip_id: clip_id.clone(),
+            connection_condition: Some(5),
+            source_offset: offset,
+            pts_90khz_subticks: None,
+            duration_90khz_subticks: Some(20 * crate::PTS_SUBTICKS_PER_TICK),
+            major_sync: Some(true),
+            pcm: None,
+            pcm_decode_error: None,
+            provenance: FrameProvenance {
+                elementary_start: offset,
+                elementary_end: end,
+                pes_anchors: vec![PesFrameAnchor {
+                    index: index as u64,
+                    elementary_start: offset,
+                    pts_90khz: Some(raw_pts as u64),
+                    pts_unwrapped_90khz: Some(raw_pts),
+                }],
+                physical_sources: vec![PhysicalSourceSpan {
+                    elementary_start: offset,
+                    elementary_end: end,
+                    segment_index: item - 1,
+                    path: format!("{item:05}.m2ts"),
+                    play_item_index: Some(item),
+                    clip_id: Some(clip_id),
+                    source_byte_start: offset,
+                    source_byte_end: end,
+                }],
+            },
+            compressed_bytes: bytes,
+        }
+    }
+
+    fn playlist_items() -> Vec<StreamPlaylistItem> {
+        vec![
+            StreamPlaylistItem {
+                timing: PlayItemTiming {
+                    play_item_index: 1,
+                    in_time_45khz: 0,
+                    out_time_45khz: 100,
+                },
+                clip_id: "clip-1".into(),
+                connection_condition: Some(5),
+            },
+            StreamPlaylistItem {
+                timing: PlayItemTiming {
+                    play_item_index: 2,
+                    in_time_45khz: 0,
+                    out_time_45khz: 100,
+                },
+                clip_id: "clip-2".into(),
+                connection_condition: Some(5),
+            },
+        ]
+    }
+
+    #[test]
+    fn trims_each_playitem_online_and_writes_selected_frames_in_playlist_order() {
+        let mut writer = PlaylistStreamWriter::new(
+            StreamCodec::TrueHd, playlist_items(), Vec::new(),
+        ).unwrap();
+
+        for item in 1..=2 {
+            for index in 0..=11 {
+                writer.push_frame(frame(item, index, index as i64 * 20)).unwrap();
+            }
+        }
+        let report = writer.finish().unwrap();
+        let output = writer.into_inner().unwrap();
+
+        assert_eq!(report.selected_frame_count, 22);
+        assert_eq!(report.dropped_frame_count, 0);
+        assert_eq!(output.len(), 44);
+        assert_eq!(report.max_pending_frames, 2);
+        assert!(report.max_pending_payload_bytes <= 4);
+        assert_eq!(
+            output.chunks_exact(2).map(|bytes| (bytes[0], bytes[1])).collect::<Vec<_>>(),
+            (1u8..=2).flat_map(|item| (0u8..=10).map(move |index| (item, index))).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn refuses_to_guess_when_a_frame_has_no_exact_or_propagated_playlist_pts() {
+        let mut writer = PlaylistStreamWriter::new(
+            StreamCodec::TrueHd, playlist_items(), Vec::new(),
+        ).unwrap();
+        let mut unknown = frame(1, 0, 0);
+        unknown.provenance.pes_anchors.clear();
+        assert!(writer.push_frame(unknown).is_err());
+    }
+
+    #[test]
+    fn rejects_non_monotonic_pts_within_a_playitem() {
+        let mut writer = PlaylistStreamWriter::new(
+            StreamCodec::TrueHd, playlist_items(), Vec::new(),
+        ).unwrap();
+        writer.push_frame(frame(1, 0, 20)).unwrap();
+        assert!(writer.push_frame(frame(1, 1, 10)).is_err());
+    }
+}
