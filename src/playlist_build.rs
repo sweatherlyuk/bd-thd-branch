@@ -491,7 +491,7 @@ fn ac3_pcm_duplicate_match(a: &Ac3PcmFrameEdge, b: &Ac3PcmFrameEdge) -> bool {
 
 /// AC-3 uses the same decoded-PCM duplicate test as TrueHD, but has no major-sync
 /// restriction: on a confirmed duplicate, drop the outgoing copy and retain the
-/// incoming frame. Only CC=5 boundaries are tested; CC=6 remains untouched.
+/// incoming frame. Both CC=5 and CC=6 boundaries are evaluated.
 fn apply_ac3_pcm_duplicate_selection(
     timelines: &[crate::PlayItemAudioTimeline],
     edges: &[Vec<Ac3PcmFrameEdge>],
