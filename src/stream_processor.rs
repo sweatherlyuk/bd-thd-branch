@@ -287,6 +287,7 @@ pub struct MixedAudioStreamProcessor {
     allow_incomplete_truehd_tail: bool,
     initial_prefix_probes: HashMap<usize, (usize, Vec<u8>)>,
     initial_prefix_end_by_item: HashMap<usize, usize>,
+    initial_pes_anchor_by_item: HashMap<usize, PesFrameAnchor>,
     prefix_checked_items: HashSet<usize>,
     pending_truehd_prefix: Option<PendingTrueHdPrefix>,
     finished: bool,
@@ -309,6 +310,7 @@ impl MixedAudioStreamProcessor {
             allow_incomplete_truehd_tail: false,
             initial_prefix_probes: HashMap::new(),
             initial_prefix_end_by_item: HashMap::new(),
+            initial_pes_anchor_by_item: HashMap::new(),
             prefix_checked_items: HashSet::new(),
             pending_truehd_prefix: None,
             finished: false,
@@ -349,6 +351,14 @@ impl MixedAudioStreamProcessor {
         let end = source_offset.checked_add(bytes.len() as u64)
             .context("demuxed byte range overflow")?;
         if !bytes.is_empty() {
+            if let Some(anchor) = pes.as_ref() {
+                for span in &physical_sources {
+                    if let Some(item_index) = span.play_item_index {
+                        self.initial_pes_anchor_by_item.entry(item_index)
+                            .or_insert_with(|| anchor.clone());
+                    }
+                }
+            }
             self.payload_provenance.push_back(PayloadProvenanceSpan {
                 elementary_start: source_offset,
                 elementary_end: end,
