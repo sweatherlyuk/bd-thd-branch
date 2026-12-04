@@ -2294,7 +2294,7 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
     }
     let truehd_extractor_error_json_path = output_dir.join("truehd-extractor-errors.json");
     crate::write_json(&serde_json::json!({
-        "note": "Extractor error events are attached to their PlayItem and clip. filtered_input_end_offset is the end of bytes supplied to the extractor; last_complete_au_end_offset is the end of the last complete AU accepted by the caller. unconsumed_filtered_bytes is the remaining filtered input between those offsets. Source offsets are supplied only where the filtered-to-source run map covers the relevant byte; these values identify the input frontier/tail, not an asserted exact failing byte. Terminal InsufficientData results are recorded when extraction reaches logical EOF.",
+        "note": "Unexpected extractor errors and incomplete EOF tails are attached to their PlayItem and clip. A terminal InsufficientData result is treated as normal termination and omitted when the last complete AU ends exactly at the filtered input frontier. filtered_input_end_offset is the end of bytes supplied to the extractor; last_complete_au_end_offset is the end of the last complete AU accepted by the caller. unconsumed_filtered_bytes is the remaining filtered input between those offsets. Source offsets are supplied only where the filtered-to-source run map covers the relevant byte; these values identify the input frontier/tail, not an asserted exact failing byte.",
         "extractor_error_count": truehd_extractor_errors,
         "events_omitted_after_per_play_item_cap": truehd_extractor_error_events_omitted,
         "events": &truehd_extractor_error_events
