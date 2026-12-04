@@ -45,7 +45,9 @@ pub struct TrueHdExtractorErrorEvent {
     pub error_debug: String,
     pub filtered_input_end_offset: usize,
     pub last_complete_au_end_offset: usize,
+    pub unconsumed_filtered_bytes: usize,
     pub last_complete_source_end_offset: Option<usize>,
+    pub unconsumed_source_start_offset: Option<usize>,
     pub at_logical_eof: bool,
 }
 
@@ -537,11 +539,14 @@ fn record_extractor_error_event(
         .checked_sub(1)
         .and_then(|offset| original_offset(runs, offset))
         .and_then(|offset| offset.checked_add(1));
+    let unconsumed_source_start_offset = original_offset(runs, last_complete_au_end_offset);
     events.push(TrueHdExtractorErrorEvent {
         error_debug,
         filtered_input_end_offset,
         last_complete_au_end_offset,
+        unconsumed_filtered_bytes: filtered_input_end_offset.saturating_sub(last_complete_au_end_offset),
         last_complete_source_end_offset,
+        unconsumed_source_start_offset,
         at_logical_eof,
     });
 }
@@ -1425,7 +1430,9 @@ mod extractor_error_diagnostic_tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].filtered_input_end_offset, 140);
         assert_eq!(events[0].last_complete_au_end_offset, 120);
+        assert_eq!(events[0].unconsumed_filtered_bytes, 20);
         assert_eq!(events[0].last_complete_source_end_offset, Some(520));
+        assert_eq!(events[0].unconsumed_source_start_offset, Some(520));
         assert!(events[0].at_logical_eof);
         assert_eq!(omitted, 0);
     }
