@@ -131,6 +131,10 @@ fn run()->Result<()> {
             ).with_context(||format!("diagnosing playlist {}",playlist.display()))?;
             println!("Playlist: {}",playlist.display());
             println!("PlayItems: {}",report.play_item_count);
+            match report.video_frame_count {
+                Some(count) => println!("Video frames retained after MPLS IN/OUT trimming: {count}"),
+                None => println!("Video frames retained after MPLS IN/OUT trimming: unavailable (incomplete picture timing); {} timestamp-anchored pictures counted", report.video_timestamp_anchored_picture_count),
+            }
             println!("TrueHD access units extracted before MPLS IN/OUT trimming: {}",report.truehd_access_unit_count);
             println!("TrueHD access units retained after MPLS IN/OUT trimming: {}",report.truehd_trimmed_access_unit_count);
             println!("AC-3 frames extracted before MPLS IN/OUT trimming: {}",report.ac3_frame_count);
