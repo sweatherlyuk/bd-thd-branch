@@ -939,6 +939,7 @@ mod tests {
         let frame = valid_448kbps_ac3_frame();
         let partial = &frame[..351];
         assert_eq!(frame.len() - partial.len(), 1441);
+        let truehd = truehd::process::EXAMPLE_DATA;
 
         // The current PlayItem's two-source look-ahead ends part-way through
         // this AC-3 frame. Keep the original bytes, but do not feed this
@@ -946,20 +947,33 @@ mod tests {
         let source_writer = tempfile::tempfile().unwrap();
         let mut source_reader = source_writer.try_clone().unwrap();
         let mut writer = MixedClipStreamWriter::with_source_spool(Vec::new(), source_writer);
+        writer.write_all(truehd).unwrap();
         writer.write_all(partial).unwrap();
         let (filtered, index) = writer.finish_deferred().unwrap();
-        assert!(filtered.is_empty());
-        assert_eq!(index.source_len(), partial.len());
-        assert_eq!(index.filtered_len(), 0);
+        assert_eq!(filtered, truehd);
+        assert_eq!(index.source_len(), truehd.len() + partial.len());
+        assert_eq!(index.filtered_len(), truehd.len());
         let deferred = index.deferred_ac3_candidate().unwrap();
-        assert_eq!(deferred.offset, 0);
+        assert_eq!(deferred.offset, truehd.len());
         assert!(!deferred.complete);
         assert!(!deferred.crc_valid());
+
+        // The bounded TrueHD parser must see a fully accounted AU stream, not
+        // a false trailing-byte failure caused by the deferred look-ahead tail.
+        let split = split_mixed_clip_for_playitem_bounded_stream(
+            std::io::Cursor::new(filtered),
+            &[],
+            0,
+            100,
+            index,
+        ).unwrap();
+        assert!(!split.report.truehd_timeline_frames.is_empty());
+        assert!(split.report.ac3_frames.is_empty());
 
         source_reader.seek(SeekFrom::Start(0)).unwrap();
         let mut preserved_source = Vec::new();
         source_reader.read_to_end(&mut preserved_source).unwrap();
-        assert_eq!(preserved_source, partial);
+        assert_eq!(preserved_source, [truehd.as_slice(), partial].concat());
 
         // The next PlayItem's overlapping window re-reads the frame with its
         // continuation. Only now do both CRC regions pass and the frame vanish
@@ -972,7 +986,6 @@ mod tests {
         assert!(next_index.candidates[0].crc_valid());
         assert!(next_index.deferred_ac3_candidate().is_none());
     }
-
     #[test]
     fn deferred_finish_without_a_recognised_incomplete_frame_is_normal_eof() {
         let source = b"ordinary trailing bytes";
