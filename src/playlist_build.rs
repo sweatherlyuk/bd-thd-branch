@@ -6,7 +6,7 @@
 
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{cell::RefCell, collections::{HashMap, VecDeque}, fs, io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write}, path::Path, rc::Rc};
+use std::{cell::RefCell, collections::{HashMap, VecDeque}, fs, io::{BufRead, BufReader, BufWriter, Read, Write}, path::Path, rc::Rc};
 
 use crate::{
     ac3_timeline_from_frames, assemble_interleaved_track_to_writer, assemble_selected_track_to_writer, find_ac3_candidates,
@@ -94,6 +94,8 @@ const MAX_DIAGNOSTIC_FRAME_METADATA: usize = 500_000;
 struct PlaylistDiagnosticItemCapture {
     truehd_all_frames: usize,
     ac3_all_frames: usize,
+    truehd_trimmed_frames: usize,
+    ac3_trimmed_frames: usize,
     truehd_timeline_frames: Vec<crate::audio_split::TrueHdTimelineFrame>,
     truehd_ranges: Vec<crate::audio_split::TrueHdRange>,
     truehd_pcm_first: Vec<TrueHdPcmFrameEdge>,
@@ -101,6 +103,21 @@ struct PlaylistDiagnosticItemCapture {
     ac3_candidates: Vec<crate::audio_split::Ac3Candidate>,
     ac3_pcm_first: Vec<Ac3PcmFrameEdge>,
     ac3_pcm_last: VecDeque<Ac3PcmFrameEdge>,
+}
+
+impl PlaylistDiagnosticItemCapture {
+    /// Return a codec-local index that advances only for frames delivered after
+    /// MPLS IN/OUT trimming. Candidate frames outside the PlayItem window must
+    /// never consume one of the first-two PCM boundary slots.
+    fn next_trimmed_frame_index(&mut self, codec: StreamCodec) -> usize {
+        let counter = match codec {
+            StreamCodec::TrueHd => &mut self.truehd_trimmed_frames,
+            StreamCodec::Ac3 => &mut self.ac3_trimmed_frames,
+        };
+        let index = *counter;
+        *counter = counter.saturating_add(1);
+        index
+    }
 }
 
 struct PlaylistDiagnosticCapture {
@@ -623,10 +640,8 @@ impl PlaylistDiagnosticCapture {
 
     fn observe_trimmed_frame(&mut self, frame: &StreamFrame) -> Result<()> {
         let (item_index, local_offset) = self.local_offset(frame)?;
-        let frame_index = match frame.codec {
-            StreamCodec::TrueHd => self.item_captures[item_index].truehd_timeline_frames.len(),
-            StreamCodec::Ac3 => self.item_captures[item_index].ac3_candidates.len(),
-        };
+        let frame_index = self.item_captures[item_index]
+            .next_trimmed_frame_index(frame.codec);
         let all_frame_index = match frame.codec {
             StreamCodec::TrueHd => self.item_captures[item_index].truehd_all_frames,
             StreamCodec::Ac3 => self.item_captures[item_index].ac3_all_frames,
@@ -761,6 +776,16 @@ impl PlaylistDiagnosticCapture {
 
     fn finish(&mut self) -> Result<()> {
         for index in 0..self.items.len() {
+            ensure!(
+                self.item_captures[index].truehd_trimmed_frames
+                    == self.item_captures[index].truehd_timeline_frames.len(),
+                "TrueHD trimmed-frame observer count does not match its diagnostic timeline"
+            );
+            ensure!(
+                self.item_captures[index].ac3_trimmed_frames
+                    == self.item_captures[index].ac3_candidates.len(),
+                "AC-3 trimmed-frame observer count does not match its diagnostic timeline"
+            );
             let base = self.elementary_bases[index].unwrap_or(0);
             let (prefix_start, prefix_end) = self.pusi_global_ranges[index];
             if let Some(start) = prefix_start {
@@ -809,6 +834,39 @@ impl PlaylistFrameObserver for PlaylistDiagnosticObserver {
 
     fn on_selection_decision(&mut self, decision: &FrameSelectionDecision) -> Result<()> {
         self.0.borrow_mut().observe_decision(decision)
+    }
+}
+
+#[cfg(test)]
+mod playlist_diagnostic_capture_tests {
+    use super::*;
+
+    #[test]
+    fn first_two_pcm_edge_indices_start_after_any_untrimmed_candidates() {
+        let mut capture = PlaylistDiagnosticItemCapture::default();
+
+        // These represent candidates observed before the MPLS IN point. They
+        // must not advance either codec's post-trim PCM edge window.
+        capture.truehd_all_frames = 9;
+        capture.ac3_all_frames = 7;
+
+        let truehd = [
+            capture.next_trimmed_frame_index(StreamCodec::TrueHd),
+            capture.next_trimmed_frame_index(StreamCodec::TrueHd),
+            capture.next_trimmed_frame_index(StreamCodec::TrueHd),
+        ];
+        let ac3 = [
+            capture.next_trimmed_frame_index(StreamCodec::Ac3),
+            capture.next_trimmed_frame_index(StreamCodec::Ac3),
+            capture.next_trimmed_frame_index(StreamCodec::Ac3),
+        ];
+
+        assert_eq!(truehd, [0, 1, 2]);
+        assert_eq!(ac3, [0, 1, 2]);
+        assert!(truehd[..2].iter().all(|index| *index < 2));
+        assert!(ac3[..2].iter().all(|index| *index < 2));
+        assert_eq!(capture.truehd_all_frames, 9);
+        assert_eq!(capture.ac3_all_frames, 7);
     }
 }
 
@@ -1172,47 +1230,6 @@ pub struct Ac3PcmBoundaryDiagnostic {
     pub status: String,
 }
 
-fn ac3_pcm_edges_for_timeline_from_reader<R: Read + Seek>(
-    elementary_stream: &mut R,
-    candidates: &[crate::audio_split::Ac3Candidate],
-    timeline: &crate::PlayItemAudioTimeline,
-) -> Result<Vec<Ac3PcmFrameEdge>> {
-    let mut edges = Vec::new();
-    for frame_index in pcm_edge_frame_indices(timeline.frames.len()) {
-        let Some(frame) = timeline.frames.get(frame_index) else { continue };
-        let Some(candidate) = candidates.iter().find(|candidate| candidate.offset as u64 == frame.source_offset) else { continue };
-        let mut bytes = vec![0u8; candidate.header.frame_size_bytes];
-        elementary_stream.seek(SeekFrom::Start(candidate.offset as u64))
-            .context("seeking original ES spool to AC-3 frame")?;
-        elementary_stream.read_exact(&mut bytes)
-            .context("reading AC-3 frame from original ES spool")?;
-        let decoded = filmcraft_ac3::Decoder::new().decode(&bytes);
-        edges.push(match decoded {
-            Ok(decoded) => Ac3PcmFrameEdge {
-                source_offset: frame.source_offset,
-                sample_rate_hz: candidate.header.sample_rate_hz,
-                channel_count: decoded.channels.len(),
-                frame_complete: candidate.complete,
-                crc1_valid: candidate.crc1_valid,
-                crc2_valid: candidate.crc2_valid,
-                pcm_channels: decoded.channels,
-                decode_error: None,
-            },
-            Err(error) => Ac3PcmFrameEdge {
-                source_offset: frame.source_offset,
-                sample_rate_hz: candidate.header.sample_rate_hz,
-                channel_count: 0,
-                frame_complete: candidate.complete,
-                crc1_valid: candidate.crc1_valid,
-                crc2_valid: candidate.crc2_valid,
-                pcm_channels: Vec::new(),
-                decode_error: Some(error.to_string()),
-            },
-        });
-    }
-    Ok(edges)
-}
-
 fn ac3_pcm_edge_for_frame<'a>(
     timelines: &[crate::PlayItemAudioTimeline],
     edges: &'a [Vec<Ac3PcmFrameEdge>],
@@ -1277,63 +1294,6 @@ fn ac3_pcm_comparison(
         return None;
     }
     Some((relative_rms, correlation))
-}
-
-fn ac3_pcm_duplicate_match(a: &Ac3PcmFrameEdge, b: &Ac3PcmFrameEdge) -> bool {
-    ac3_pcm_comparison(a, b)
-        .map(|(relative_rms, correlation)| relative_rms < 0.001 && correlation > 0.999)
-        .unwrap_or(false)
-}
-
-/// AC-3 uses the same decoded-PCM duplicate test as TrueHD, but has no major-sync
-/// restriction: on a confirmed duplicate, drop the outgoing copy and retain the
-/// incoming frame. Both CC=5 and CC=6 boundaries are evaluated.
-fn apply_ac3_pcm_duplicate_selection(
-    timelines: &[crate::PlayItemAudioTimeline],
-    edges: &[Vec<Ac3PcmFrameEdge>],
-    plan: &mut PlaylistFrameSelectionPlan,
-) -> Result<usize> {
-    ensure!(timelines.len() == plan.play_items.len(), "AC-3 timeline/plan counts differ");
-    ensure!(edges.len() == timelines.len(), "AC-3 PCM/timeline counts differ");
-    let mut removed = 0usize;
-    for (index, (selection, timeline)) in plan.play_items.iter_mut().zip(timelines).enumerate() {
-        ensure!(!timeline.frames.is_empty(), "PlayItem {} has no AC-3 frames", index + 1);
-        if index > 0 {
-            let condition = timeline.connection_condition
-                .with_context(|| format!("PlayItem {} has no connection-condition metadata", index + 1))?;
-            ensure!(condition == 5 || condition == 6,
-                "PlayItem {} has unsupported/non-seamless connection condition {}; refusing to flatten it",
-                index + 1, condition);
-        }
-        selection.selected_frame_indices = (0..timeline.frames.len()).collect();
-        selection.dropped_frame_indices.clear();
-    }
-    for connection in &mut plan.connections {
-        connection.selection = None;
-        if !matches!(connection.connection_condition, 5 | 6) { continue; }
-        let out_index = connection.outgoing_play_item.saturating_sub(1);
-        let in_index = connection.incoming_play_item.saturating_sub(1);
-        let Some(out_frame_index) = timelines.get(out_index).and_then(|item| item.frames.len().checked_sub(1)) else { continue };
-        if timelines.get(in_index).is_none_or(|item| item.frames.is_empty()) { continue; }
-        let distinct_pts = boundary_has_distinct_presentation_pts(
-            timelines, out_index, out_frame_index, in_index, 0,
-        );
-        let same_presentation_unit = boundary_is_same_presentation_unit(
-            timelines, out_index, out_frame_index, in_index, 0,
-        );
-        if !distinct_pts && !same_presentation_unit { continue; }
-        let Some(out_edge) = ac3_pcm_edge_for_frame(timelines, edges, out_index, out_frame_index) else { continue };
-        let Some(in_edge) = ac3_pcm_edge_for_frame(timelines, edges, in_index, 0) else { continue };
-        if ac3_pcm_duplicate_match(out_edge, in_edge) {
-            let selection = &mut plan.play_items[out_index];
-            selection.selected_frame_indices.retain(|index| *index != out_frame_index);
-            selection.dropped_frame_indices.push(out_frame_index);
-            removed += 1;
-        }
-    }
-    plan.total_excess_before_90khz_subticks = 0;
-    plan.total_excess_after_90khz_subticks = 0;
-    Ok(removed)
 }
 
 fn ac3_pcm_frame_diagnostics(
@@ -1574,51 +1534,6 @@ fn write_audio_timing_csv_from_stream(
     Ok(())
 }
 
-fn write_audio_timing_csv(
-    path: &Path,
-    truehd: &[crate::PlayItemAudioTimeline],
-    truehd_plan: &PlaylistFrameSelectionPlan,
-    ac3: Option<&[crate::PlayItemAudioTimeline]>,
-    ac3_plan: Option<&PlaylistFrameSelectionPlan>,
-) -> Result<()> {
-    let file = fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
-    let mut writer = BufWriter::new(file);
-    writeln!(writer, "codec,play_item_index,clip_id,mpls_in_time_45khz,mpls_out_time_45khz,access_unit_index,source_elementary_offset,byte_length,pts_90khz_subticks,duration_90khz_subticks,containing_pes_pts_90khz,containing_pes_unwrapped_pts_90khz,pts_provenance,pts_anchor_pes_index,pts_anchor_elementary_offset,pts_anchor_unwrapped_90khz,pts_anchor_frame_delta,selected_for_output")?;
-    let write_rows = |writer: &mut BufWriter<fs::File>, codec: &str,
-        timelines: &[crate::PlayItemAudioTimeline], plan: &PlaylistFrameSelectionPlan| -> Result<()> {
-        for (item_index, timeline) in timelines.iter().enumerate() {
-            let selected = plan.play_items.get(item_index)
-                .map(|item| item.selected_frame_indices.as_slice()).unwrap_or(&[]);
-            for (frame_index, frame) in timeline.frames.iter().enumerate() {
-                let fields = [
-                    csv_field(codec),
-                    timeline.play_item_index.map(|v| v.to_string()).unwrap_or_default(),
-                    csv_field(&timeline.clip_id),
-                    timeline.in_time_45khz.to_string(), timeline.out_time_45khz.to_string(),
-                    frame_index.to_string(), frame.source_offset.to_string(), frame.byte_len.to_string(),
-                    frame.pts_90khz_subticks.to_string(), frame.duration_90khz_subticks.to_string(),
-                    frame.containing_pes_pts_90khz.map(|v| v.to_string()).unwrap_or_default(),
-                    frame.containing_pes_unwrapped_pts_90khz.map(|v| v.to_string()).unwrap_or_default(),
-                    csv_field(frame.pts_provenance.as_deref().unwrap_or("")),
-                    frame.pts_anchor_pes_index.map(|v| v.to_string()).unwrap_or_default(),
-                    frame.pts_anchor_elementary_offset.map(|v| v.to_string()).unwrap_or_default(),
-                    frame.pts_anchor_unwrapped_90khz.map(|v| v.to_string()).unwrap_or_default(),
-                    frame.pts_anchor_frame_delta.map(|v| v.to_string()).unwrap_or_default(),
-                    selected.contains(&frame_index).to_string(),
-                ];
-                writeln!(writer, "{}", fields.join(","))?;
-            }
-        }
-        Ok(())
-    };
-    write_rows(&mut writer, "TrueHD", truehd, truehd_plan)?;
-    if let (Some(timelines), Some(plan)) = (ac3, ac3_plan) {
-        write_rows(&mut writer, "AC-3", timelines, plan)?;
-    }
-    writer.flush().with_context(|| format!("flushing {}", path.display()))?;
-    Ok(())
-}
-
 /// The outgoing final frame and incoming first frame are consecutive boundary
 /// candidates. Compare their PCM only when their playlist-mapped PTS values
 /// differ; equal PTS means the two PlayItem views refer to one presentation unit.
@@ -1633,17 +1548,6 @@ fn boundary_presentation_pts(
         crate::mkv_timecodes::playlist_pts(timelines, outgoing_item, outgoing_frame).ok()?,
         crate::mkv_timecodes::playlist_pts(timelines, incoming_item, incoming_frame).ok()?,
     ))
-}
-
-fn boundary_has_distinct_presentation_pts(
-    timelines: &[crate::PlayItemAudioTimeline],
-    outgoing_item: usize,
-    outgoing_frame: usize,
-    incoming_item: usize,
-    incoming_frame: usize,
-) -> bool {
-    boundary_presentation_pts(timelines, outgoing_item, outgoing_frame, incoming_item, incoming_frame)
-        .is_some_and(|(outgoing, incoming)| outgoing != incoming)
 }
 
 /// Two adjacent PlayItem edge records can be separate source views of one
@@ -1767,101 +1671,6 @@ fn major_sync_edges_for_timeline(
         }
     }
     edges
-}
-
-fn apply_pcm_duplicate_selection(
-    timelines: &[crate::PlayItemAudioTimeline],
-    edges: &[Vec<TrueHdPcmFrameEdge>],
-    major_sync_edges: &[Vec<TrueHdMajorSyncEdge>],
-    plan: &mut PlaylistFrameSelectionPlan,
-) -> Result<usize> {
-    ensure!(timelines.len() == plan.play_items.len(), "TrueHD timeline/plan counts differ");
-    ensure!(major_sync_edges.len() == timelines.len(), "TrueHD major-sync/timeline counts differ");
-    for (index, timeline) in timelines.iter().enumerate() {
-        ensure!(!timeline.frames.is_empty(), "PlayItem {} has no retained TrueHD AUs", index + 1);
-        if index > 0 {
-            let condition = timeline.connection_condition
-                .with_context(|| format!("PlayItem {} has no connection-condition metadata", index + 1))?;
-            ensure!(condition == 5 || condition == 6,
-                "PlayItem {} has unsupported/non-seamless connection condition {}; refusing to flatten it",
-                index + 1, condition);
-        }
-    }
-    let mut removed = 0usize;
-
-    for (selection, timeline) in plan.play_items.iter_mut().zip(timelines) {
-        selection.selected_frame_indices = (0..timeline.frames.len()).collect();
-        selection.dropped_frame_indices.clear();
-    }
-    for connection in &mut plan.connections {
-        connection.selection = None;
-        if !matches!(connection.connection_condition, 5 | 6) { continue; }
-        let out_index = connection.outgoing_play_item.saturating_sub(1);
-        let in_index = connection.incoming_play_item.saturating_sub(1);
-        let Some(out_timeline) = timelines.get(out_index) else { continue };
-        let Some(in_timeline) = timelines.get(in_index) else { continue };
-        let Some(out_frame_index) = out_timeline.frames.len().checked_sub(1) else { continue };
-        if in_timeline.frames.is_empty() { continue; }
-        let out_frame = &out_timeline.frames[out_frame_index];
-        let in_frame = &in_timeline.frames[0];
-        let distinct_pts = boundary_has_distinct_presentation_pts(
-            timelines, out_index, out_frame_index, in_index, 0,
-        );
-        let same_presentation_unit = boundary_is_same_presentation_unit(
-            timelines, out_index, out_frame_index, in_index, 0,
-        );
-        if !distinct_pts && !same_presentation_unit { continue; }
-        let Some(out_edge) = pcm_edge_for_frame(timelines, edges, out_index, out_frame_index) else { continue };
-        let Some(in_edge) = pcm_edge_for_frame(timelines, edges, in_index, 0) else { continue };
-        if !pcm_duplicate_match(out_edge, in_edge) { continue; }
-
-        let out_major = major_sync_edges.get(out_index).and_then(|ranges|
-            ranges.iter().find(|range| range.source_offset == out_frame.source_offset))
-            .map(|range| range.major_sync);
-        let in_major = major_sync_edges.get(in_index).and_then(|ranges|
-            ranges.iter().find(|range| range.source_offset == in_frame.source_offset))
-            .map(|range| range.major_sync);
-        // Preserve whichever copy is a major-sync AU. Prefer dropping the outgoing
-        // minor AU; if it is a major sync, drop the incoming minor copy instead.
-        let drop_location = match (out_major, in_major) {
-            (Some(false), _) => Some((out_index, out_frame_index)),
-            (Some(true), Some(false)) => Some((in_index, 0)),
-            _ => None,
-        };
-        if let Some((item_index, frame_index)) = drop_location {
-            let selection = &mut plan.play_items[item_index];
-            selection.selected_frame_indices.retain(|index| *index != frame_index);
-            selection.dropped_frame_indices.push(frame_index);
-            removed += 1;
-        }
-    }
-    plan.total_excess_before_90khz_subticks = 0;
-    plan.total_excess_after_90khz_subticks = 0;
-    Ok(removed)
-}
-
-fn truehd_pcm_edges_for_timeline(
-    timeline: &crate::PlayItemAudioTimeline,
-    evidence: &[crate::mixed_split::TrueHdPcmEdgeEvidence],
-) -> Vec<TrueHdPcmFrameEdge> {
-    pcm_edge_frame_indices(timeline.frames.len()).into_iter().filter_map(|frame_index| {
-        let frame = timeline.frames.get(frame_index)?;
-        let edge = evidence.iter().find(|entry| entry.source_offset == frame.source_offset)?;
-        Some(TrueHdPcmFrameEdge {
-            source_offset: edge.source_offset,
-            sample_rate_hz: edge.sample_rate_hz,
-            channel_count: edge.channel_count,
-            first_sample: edge.first_sample,
-            last_sample: edge.last_sample,
-            head_local_peak_abs_delta: edge.head_local_peak_abs_delta,
-            head_local_sum_squares: edge.head_local_sum_squares,
-            head_local_delta_count: edge.head_local_delta_count,
-            tail_local_peak_abs_delta: edge.tail_local_peak_abs_delta,
-            tail_local_sum_squares: edge.tail_local_sum_squares,
-            tail_local_delta_count: edge.tail_local_delta_count,
-            pcm_samples: edge.pcm_samples.clone(),
-        })
-    }).collect()
 }
 
 fn pcm_edge_frame_indices(frame_count: usize) -> Vec<usize> {
@@ -3297,347 +3106,9 @@ mod pcm_edge_diagnostic_tests {
 
 
 #[cfg(test)]
-mod pcm_duplicate_selection_tests {
+mod streamed_audio_timing_tests {
     use super::*;
-    use crate::{PlaylistAudioFrame, PlayItemAudioTimeline, PlayItemFrameSelection};
 
-    fn timeline(clip: &str, item: usize, offsets: [u64; 2]) -> PlayItemAudioTimeline {
-        PlayItemAudioTimeline {
-            clip_id: clip.into(),
-            play_item_index: Some(item),
-            connection_condition: Some(5),
-            source_path: None,
-            in_time_45khz: 0,
-            out_time_45khz: 100,
-            frames: offsets.into_iter().enumerate().map(|(index, offset)| PlaylistAudioFrame {
-                source_offset: offset,
-                byte_len: 16,
-                pts_90khz_subticks: index as i64 * 75 * PTS_SUBTICKS_PER_TICK,
-                duration_90khz_subticks: 75 * PTS_SUBTICKS_PER_TICK,
-                containing_pes_pts_90khz: None,
-                containing_pes_unwrapped_pts_90khz: None,
-                pts_provenance: None,
-                pts_anchor_pes_index: None,
-                pts_anchor_elementary_offset: None,
-                pts_anchor_unwrapped_90khz: None,
-                pts_anchor_frame_delta: None,
-            }).collect(),
-        }
-    }
-
-    fn matching_samples() -> Vec<[i32; 16]> {
-        (0..40).map(|index| {
-            let mut sample = [0; 16];
-            sample[0] = 10_000 + index;
-            sample[1] = -5_000 + index * 2;
-            sample
-        }).collect()
-    }
-
-    fn edge(offset: u64, samples: Vec<[i32; 16]>) -> TrueHdPcmFrameEdge {
-        TrueHdPcmFrameEdge {
-            source_offset: offset,
-            sample_rate_hz: Some(48_000),
-            channel_count: Some(2),
-            first_sample: samples.first().copied(),
-            last_sample: samples.last().copied(),
-            head_local_peak_abs_delta: None,
-            head_local_sum_squares: None,
-            head_local_delta_count: 0,
-            tail_local_peak_abs_delta: None,
-            tail_local_sum_squares: None,
-            tail_local_delta_count: 0,
-            pcm_samples: Some(samples),
-        }
-    }
-
-    fn selection_plan() -> PlaylistFrameSelectionPlan {
-        PlaylistFrameSelectionPlan {
-            play_items: vec![
-                PlayItemFrameSelection {
-                    clip_id: "out".into(), play_item_index: Some(1),
-                    selected_frame_indices: vec![0, 1], dropped_frame_indices: vec![],
-                },
-                PlayItemFrameSelection {
-                    clip_id: "in".into(), play_item_index: Some(2),
-                    selected_frame_indices: vec![0, 1], dropped_frame_indices: vec![],
-                },
-            ],
-            connections: vec![ConnectionPlanEntry {
-                outgoing_play_item: 1, incoming_play_item: 2,
-                connection_condition: 5, selection: None,
-            }],
-            total_excess_before_90khz_subticks: 0,
-            total_excess_after_90khz_subticks: 0,
-        }
-    }
-
-    fn source_ranges(out_major: bool, in_major: bool) -> Vec<Vec<TrueHdMajorSyncEdge>> {
-        vec![
-            vec![TrueHdMajorSyncEdge { source_offset: 20, major_sync: out_major }],
-            vec![TrueHdMajorSyncEdge { source_offset: 30, major_sync: in_major }],
-        ]
-    }
-
-    fn fixture(out_major: bool, in_major: bool) -> (
-        Vec<PlayItemAudioTimeline>, Vec<Vec<TrueHdPcmFrameEdge>>,
-        Vec<Vec<TrueHdMajorSyncEdge>>, PlaylistFrameSelectionPlan
-    ) {
-        let samples = matching_samples();
-        (
-            vec![timeline("out", 1, [10, 20]), timeline("in", 2, [30, 40])],
-            vec![vec![edge(20, samples.clone())], vec![edge(30, samples)]],
-            source_ranges(out_major, in_major),
-            selection_plan(),
-        )
-    }
-
-    #[test]
-    fn removes_outgoing_minor_duplicate_and_preserves_incoming_copy() {
-        let (timelines, edges, ranges, mut plan) = fixture(false, true);
-        let removed = apply_pcm_duplicate_selection(&timelines, &edges, &ranges, &mut plan).unwrap();
-        assert_eq!(removed, 1);
-        assert_eq!(plan.play_items[0].selected_frame_indices, vec![0]);
-        assert_eq!(plan.play_items[0].dropped_frame_indices, vec![1]);
-        assert_eq!(plan.play_items[1].selected_frame_indices, vec![0, 1]);
-    }
-
-    #[test]
-    fn removes_incoming_minor_copy_when_outgoing_is_major_sync() {
-        let (timelines, edges, ranges, mut plan) = fixture(true, false);
-        let removed = apply_pcm_duplicate_selection(&timelines, &edges, &ranges, &mut plan).unwrap();
-        assert_eq!(removed, 1);
-        assert_eq!(plan.play_items[0].selected_frame_indices, vec![0, 1]);
-        assert_eq!(plan.play_items[1].selected_frame_indices, vec![1]);
-        assert_eq!(plan.play_items[1].dropped_frame_indices, vec![0]);
-    }
-
-    #[test]
-    fn retains_both_copies_when_both_are_major_syncs() {
-        let (timelines, edges, ranges, mut plan) = fixture(true, true);
-        let removed = apply_pcm_duplicate_selection(&timelines, &edges, &ranges, &mut plan).unwrap();
-        assert_eq!(removed, 0);
-        assert_eq!(plan.play_items[0].selected_frame_indices, vec![0, 1]);
-        assert_eq!(plan.play_items[1].selected_frame_indices, vec![0, 1]);
-    }
-
-    #[test]
-    fn does_not_remove_a_near_match_that_exceeds_the_pcm_error_threshold() {
-        let (timelines, mut edges, ranges, mut plan) = fixture(false, false);
-        edges[1][0].pcm_samples.as_mut().unwrap()[0][0] += 1_000;
-        let removed = apply_pcm_duplicate_selection(&timelines, &edges, &ranges, &mut plan).unwrap();
-        assert_eq!(removed, 0);
-        assert_eq!(plan.play_items[0].selected_frame_indices, vec![0, 1]);
-        assert_eq!(plan.play_items[1].selected_frame_indices, vec![0, 1]);
-    }
-
-    #[test]
-    fn does_not_remove_when_full_pcm_is_unavailable() {
-        let (timelines, mut edges, ranges, mut plan) = fixture(false, false);
-        edges[1][0].pcm_samples = None;
-        let removed = apply_pcm_duplicate_selection(&timelines, &edges, &ranges, &mut plan).unwrap();
-        assert_eq!(removed, 0);
-    }
-
-    #[test]
-    fn applies_pcm_duplicate_selection_to_cc6_when_pts_are_distinct() {
-        let (mut timelines, edges, ranges, mut plan) = fixture(false, true);
-        timelines[1].connection_condition = Some(6);
-        plan.connections[0].connection_condition = 6;
-        let removed = apply_pcm_duplicate_selection(&timelines, &edges, &ranges, &mut plan).unwrap();
-        assert_eq!(removed, 1);
-        assert_eq!(plan.play_items[0].dropped_frame_indices, vec![1]);
-    }
-
-    fn configure_cc6(
-        timelines: &mut [PlayItemAudioTimeline],
-        plan: &mut PlaylistFrameSelectionPlan,
-    ) {
-        timelines[1].connection_condition = Some(6);
-        plan.connections[0].connection_condition = 6;
-    }
-
-    #[test]
-    fn cc6_drops_outgoing_minor_copy_when_incoming_is_major_sync() {
-        let (mut timelines, edges, ranges, mut plan) = fixture(false, true);
-        configure_cc6(&mut timelines, &mut plan);
-        let removed = apply_pcm_duplicate_selection(&timelines, &edges, &ranges, &mut plan).unwrap();
-        assert_eq!(removed, 1);
-        assert_eq!(plan.play_items[0].dropped_frame_indices, vec![1]);
-        assert!(plan.play_items[1].selected_frame_indices.contains(&0));
-    }
-
-    #[test]
-    fn cc6_drops_incoming_minor_copy_when_outgoing_is_major_sync() {
-        let (mut timelines, edges, ranges, mut plan) = fixture(true, false);
-        configure_cc6(&mut timelines, &mut plan);
-        let removed = apply_pcm_duplicate_selection(&timelines, &edges, &ranges, &mut plan).unwrap();
-        assert_eq!(removed, 1);
-        assert!(plan.play_items[0].selected_frame_indices.contains(&1));
-        assert_eq!(plan.play_items[1].dropped_frame_indices, vec![0]);
-    }
-
-    #[test]
-    fn cc6_retains_both_matching_copies_when_both_are_major_syncs() {
-        let (mut timelines, edges, ranges, mut plan) = fixture(true, true);
-        configure_cc6(&mut timelines, &mut plan);
-        let removed = apply_pcm_duplicate_selection(&timelines, &edges, &ranges, &mut plan).unwrap();
-        assert_eq!(removed, 0);
-        assert!(plan.play_items[0].selected_frame_indices.contains(&1));
-        assert!(plan.play_items[1].selected_frame_indices.contains(&0));
-    }
-
-    #[test]
-    fn cc6_retains_both_matching_copies_when_major_sync_status_is_unknown() {
-        let (mut timelines, edges, mut ranges, mut plan) = fixture(true, false);
-        configure_cc6(&mut timelines, &mut plan);
-        ranges[1].clear();
-        let removed = apply_pcm_duplicate_selection(&timelines, &edges, &ranges, &mut plan).unwrap();
-        assert_eq!(removed, 0);
-        assert!(plan.play_items[0].selected_frame_indices.contains(&1));
-        assert!(plan.play_items[1].selected_frame_indices.contains(&0));
-    }
-
-    #[test]
-    fn removes_one_view_of_the_same_presentation_unit_when_pcm_matches() {
-        let (mut timelines, edges, ranges, mut plan) = fixture(false, false);
-        timelines[1].frames[0].pts_90khz_subticks = -125 * PTS_SUBTICKS_PER_TICK;
-        let removed = apply_pcm_duplicate_selection(&timelines, &edges, &ranges, &mut plan).unwrap();
-        assert_eq!(removed, 1);
-        assert_eq!(plan.play_items[0].dropped_frame_indices, vec![1]);
-        assert!(plan.play_items[1].selected_frame_indices.contains(&0));
-    }
-
-    #[test]
-    fn retains_same_presentation_pts_when_pcm_differs() {
-        let (mut timelines, mut edges, ranges, mut plan) = fixture(false, false);
-        timelines[1].frames[0].pts_90khz_subticks = -125 * PTS_SUBTICKS_PER_TICK;
-        edges[1][0].pcm_samples.as_mut().unwrap()[0][0] += 1_000;
-        let removed = apply_pcm_duplicate_selection(&timelines, &edges, &ranges, &mut plan).unwrap();
-        assert_eq!(removed, 0);
-        assert!(plan.play_items[0].dropped_frame_indices.is_empty());
-        assert!(plan.play_items[1].dropped_frame_indices.is_empty());
-    }
-
-    #[test]
-    fn retains_same_presentation_pts_when_durations_differ() {
-        let (mut timelines, edges, ranges, mut plan) = fixture(false, false);
-        timelines[1].frames[0].pts_90khz_subticks = -125 * PTS_SUBTICKS_PER_TICK;
-        timelines[1].frames[0].duration_90khz_subticks += 1;
-        let removed = apply_pcm_duplicate_selection(&timelines, &edges, &ranges, &mut plan).unwrap();
-        assert_eq!(removed, 0);
-        assert!(plan.play_items[0].dropped_frame_indices.is_empty());
-    }
-}
-
-#[cfg(test)]
-mod ac3_pcm_duplicate_tests {
-    use super::*;
-    use crate::{PlaylistAudioFrame, PlayItemAudioTimeline, PTS_SUBTICKS_PER_TICK};
-
-    fn timeline(clip: &str, play_item_index: usize, condition: u8, offset: u64) -> PlayItemAudioTimeline {
-        PlayItemAudioTimeline {
-            clip_id: clip.into(),
-            play_item_index: Some(play_item_index),
-            connection_condition: Some(condition),
-            source_path: None,
-            in_time_45khz: 1_000,
-            out_time_45khz: 2_000,
-            frames: vec![
-                PlaylistAudioFrame {
-                    source_offset: offset, byte_len: 128,
-                    pts_90khz_subticks: 1_900 * PTS_SUBTICKS_PER_TICK,
-                    duration_90khz_subticks: 2_880 * PTS_SUBTICKS_PER_TICK,
-                    containing_pes_pts_90khz: None, containing_pes_unwrapped_pts_90khz: None,
-                    pts_provenance: None, pts_anchor_pes_index: None,
-                    pts_anchor_elementary_offset: None, pts_anchor_unwrapped_90khz: None,
-                    pts_anchor_frame_delta: None,
-                },
-                PlaylistAudioFrame {
-                    source_offset: offset + 128, byte_len: 128,
-                    pts_90khz_subticks: 1_975 * PTS_SUBTICKS_PER_TICK,
-                    duration_90khz_subticks: 2_880 * PTS_SUBTICKS_PER_TICK,
-                    containing_pes_pts_90khz: None, containing_pes_unwrapped_pts_90khz: None,
-                    pts_provenance: None, pts_anchor_pes_index: None,
-                    pts_anchor_elementary_offset: None, pts_anchor_unwrapped_90khz: None,
-                    pts_anchor_frame_delta: None,
-                },
-            ],
-        }
-    }
-
-    fn edge(offset: u64, samples: Vec<f32>) -> Ac3PcmFrameEdge {
-        Ac3PcmFrameEdge {
-            source_offset: offset, sample_rate_hz: 48_000, channel_count: 1,
-            frame_complete: true, crc1_valid: Some(true), crc2_valid: Some(true),
-            pcm_channels: vec![samples], decode_error: None,
-        }
-    }
-
-    #[test]
-    fn drops_outgoing_ac3_frame_only_when_pcm_matches() {
-        let a = timeline("00001", 1, 5, 100);
-        let b = timeline("00002", 2, 5, 500);
-        let samples: Vec<f32> = (0..256).map(|i| ((i as f32) * 0.071).sin()).collect();
-        let edges = vec![
-            vec![edge(228, samples.clone())],
-            vec![edge(500, samples)],
-        ];
-        let mut plan = initial_pcm_selection_plan(&[a.clone(), b.clone()]).unwrap();
-        let removed = apply_ac3_pcm_duplicate_selection(&[a, b], &edges, &mut plan).unwrap();
-        assert_eq!(removed, 1);
-        assert_eq!(plan.play_items[0].dropped_frame_indices, vec![1]);
-        assert!(plan.play_items[1].selected_frame_indices.contains(&0));
-    }
-
-    #[test]
-    fn preserves_ac3_frames_when_pcm_differs() {
-        let a = timeline("00001", 1, 5, 100);
-        let b = timeline("00002", 2, 5, 500);
-        let left: Vec<f32> = (0..256).map(|i| ((i as f32) * 0.071).sin()).collect();
-        let right: Vec<f32> = (0..256).map(|i| ((i as f32) * 0.113).cos()).collect();
-        let edges = vec![vec![edge(228, left)], vec![edge(500, right)]];
-        let mut plan = initial_pcm_selection_plan(&[a.clone(), b.clone()]).unwrap();
-        assert_eq!(apply_ac3_pcm_duplicate_selection(&[a.clone(), b.clone()], &edges, &mut plan).unwrap(), 0);
-        assert!(plan.play_items[0].dropped_frame_indices.is_empty());
-    }
-
-    #[test]
-    fn applies_pcm_duplicate_selection_to_cc6_when_pts_are_distinct() {
-        let a = timeline("00001", 1, 5, 100);
-        let b = timeline("00002", 2, 6, 500);
-        let samples: Vec<f32> = (0..256).map(|i| ((i as f32) * 0.071).sin()).collect();
-        let edges = vec![vec![edge(228, samples.clone())], vec![edge(500, samples)]];
-        let mut plan = initial_pcm_selection_plan(&[a.clone(), b.clone()]).unwrap();
-        assert_eq!(apply_ac3_pcm_duplicate_selection(&[a, b], &edges, &mut plan).unwrap(), 1);
-        assert_eq!(plan.play_items[0].dropped_frame_indices, vec![1]);
-    }
-
-    #[test]
-    fn removes_one_ac3_view_of_the_same_presentation_unit_when_pcm_matches() {
-        let a = timeline("00001", 1, 5, 100);
-        let mut b = timeline("00002", 2, 6, 500);
-        b.frames[0].pts_90khz_subticks = -25 * PTS_SUBTICKS_PER_TICK;
-        b.frames[1].pts_90khz_subticks = 1_975 * PTS_SUBTICKS_PER_TICK;
-        let samples: Vec<f32> = (0..256).map(|i| ((i as f32) * 0.071).sin()).collect();
-        let edges = vec![vec![edge(228, samples.clone())], vec![edge(500, samples)]];
-        let mut plan = initial_pcm_selection_plan(&[a.clone(), b.clone()]).unwrap();
-        assert_eq!(apply_ac3_pcm_duplicate_selection(&[a, b], &edges, &mut plan).unwrap(), 1);
-        assert_eq!(plan.play_items[0].dropped_frame_indices, vec![1]);
-    }
-
-    #[test]
-    fn retains_ac3_frames_at_same_pts_when_pcm_differs() {
-        let a = timeline("00001", 1, 5, 100);
-        let mut b = timeline("00002", 2, 6, 500);
-        b.frames[0].pts_90khz_subticks = -25 * PTS_SUBTICKS_PER_TICK;
-        b.frames[1].pts_90khz_subticks = 1_975 * PTS_SUBTICKS_PER_TICK;
-        let left: Vec<f32> = (0..256).map(|i| ((i as f32) * 0.071).sin()).collect();
-        let right: Vec<f32> = (0..256).map(|i| ((i as f32) * 0.113).cos()).collect();
-        let edges = vec![vec![edge(228, left)], vec![edge(500, right)]];
-        let mut plan = initial_pcm_selection_plan(&[a.clone(), b.clone()]).unwrap();
-        assert_eq!(apply_ac3_pcm_duplicate_selection(&[a, b], &edges, &mut plan).unwrap(), 0);
-    }
     #[test]
     fn streamed_audio_timing_csv_uses_authoritative_drop_decisions() {
         let directory = tempfile::tempdir().unwrap();
