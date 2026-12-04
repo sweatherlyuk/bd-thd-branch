@@ -256,6 +256,30 @@ impl<W: Write> InterleavedFrameMergeHandle<W> {
     }
 }
 
+pub(crate) struct TeePlaylistFrameSink<A, B> {
+    first: A,
+    second: B,
+}
+
+impl<A, B> TeePlaylistFrameSink<A, B> {
+    pub(crate) fn new(first: A, second: B) -> Self {
+        Self { first, second }
+    }
+
+    pub(crate) fn into_parts(self) -> (A, B) {
+        (self.first, self.second)
+    }
+}
+
+impl<A: PlaylistFrameSink, B: PlaylistFrameSink> PlaylistFrameSink
+    for TeePlaylistFrameSink<A, B>
+{
+    fn write_frame(&mut self, frame: StreamFrame) -> Result<()> {
+        self.first.write_frame(frame.clone())?;
+        self.second.write_frame(frame)
+    }
+}
+
 impl<W: Write> PlaylistFrameSink for InterleavedFrameSink<W> {
     fn write_frame(&mut self, mut frame: StreamFrame) -> Result<()> {
         // PCM and provenance have already served their purpose in the
