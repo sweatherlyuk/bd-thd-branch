@@ -23,6 +23,10 @@ pub struct TrueHdAccessUnit<'a> {
     pub bytes: &'a [u8],
     pub major_sync: bool,
     pub input_timing_16: Option<u16>,
+    pub restart_output_timings: Vec<crate::audio_split::TrueHdRestartTiming>,
+    pub parser_branch_advance_samples: Option<usize>,
+    pub parser_branch_valid: Option<bool>,
+    pub parser_branch_failed_conditions: Vec<String>,
     pub decoded_samples: Option<usize>,
     pub sample_rate_hz: Option<u32>,
     pub channel_count: Option<usize>,
@@ -143,8 +147,41 @@ impl TrueHdStreamProcessor {
             }
 
             let parsed = self.parser.parse_recovering(&frame);
+            let mut restart_output_timings = Vec::new();
+            let mut parser_branch_advance_samples = None;
+            let mut parser_branch_valid = None;
+            let mut parser_branch_failed_conditions = Vec::new();
             let (input_timing_16, decoded) = if let Some(access_unit) = parsed.as_ref() {
                 let timing = Some(access_unit.input_timing);
+                if let Some(branch) = self.parser.branches().last()
+                    .filter(|branch| branch.byte_offset == frame.offset)
+                {
+                    parser_branch_advance_samples = Some(branch.advance);
+                    parser_branch_valid = Some(
+                        branch.conditions.advance_step
+                            && branch.conditions.fifo_duration
+                            && branch.conditions.within_75ms
+                            && branch.conditions.data_rate,
+                    );
+                    parser_branch_failed_conditions = [
+                        (!branch.conditions.advance_step).then_some("advance step"),
+                        (!branch.conditions.fifo_duration).then_some("FIFO duration"),
+                        (!branch.conditions.within_75ms).then_some("75 ms limit"),
+                        (!branch.conditions.data_rate).then_some("peak data rate"),
+                    ].into_iter().flatten().map(str::to_owned).collect();
+                }
+                for (presentation_index, segment) in access_unit.substream_segment.iter().enumerate() {
+                    for (block_index, block) in segment.block.iter().enumerate() {
+                        if let Some(header) = &block.restart_header {
+                            restart_output_timings.push(crate::audio_split::TrueHdRestartTiming {
+                                presentation_index,
+                                block_index,
+                                restart_sync_word: u16::from(header.restart_sync_word),
+                                output_timing_16: header.output_timing,
+                            });
+                        }
+                    }
+                }
                 match self.decoder.decode_presentation(access_unit, 0) {
                     Ok(decoded) => (timing, Some(decoded)),
                     Err(_) => {
@@ -169,6 +206,10 @@ impl TrueHdStreamProcessor {
                 bytes: &frame.data,
                 major_sync: frame.is_major_sync(),
                 input_timing_16,
+                restart_output_timings,
+                parser_branch_advance_samples,
+                parser_branch_valid,
+                parser_branch_failed_conditions,
                 decoded_samples: decoded.as_ref().map(|value| value.sample_length),
                 sample_rate_hz: decoded.as_ref().map(|value| value.sampling_frequency),
                 channel_count: decoded.as_ref().map(|value| value.channel_count),
