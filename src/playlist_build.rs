@@ -2958,10 +2958,11 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
         "ac3": av_timing.audio_play_items.iter().filter(|row| row.codec == "AC-3").collect::<Vec<_>>()
     }), &audio_timing_json_path)?;
     if full_audio_timing {
-        write_audio_timing_csv(
-            &audio_timing_csv_path, &truehd_timelines, &truehd_plan,
-            ac3_plan.as_ref().map(|_| ac3_timelines.as_slice()), ac3_plan.as_ref(),
+        write_audio_timing_csv_from_stream(
+            &audio_timing_csv_path, &audio_timing_stream_path, &selection_decisions,
         )?;
+        fs::remove_file(&audio_timing_stream_path)
+            .with_context(|| format!("removing streamed timing scratch file {}", audio_timing_stream_path.display()))?;
     }
     let truehd_extractor_error_json_path = output_dir.join("truehd-extractor-errors.json");
     crate::write_json(&serde_json::json!({
