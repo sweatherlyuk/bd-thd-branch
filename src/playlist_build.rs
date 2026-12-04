@@ -6,7 +6,7 @@
 
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{cell::RefCell, collections::{HashMap, VecDeque}, fs, io::{BufRead, BufReader, BufWriter, Read, Write}, path::Path, rc::Rc};
+use std::{cell::RefCell, collections::{HashMap, VecDeque}, fs, io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write}, path::Path, rc::Rc};
 
 use crate::{
     ac3_timeline_from_frames, assemble_interleaved_track_to_writer, assemble_selected_track_to_writer, find_ac3_candidates,
@@ -86,7 +86,6 @@ struct PlaylistDiagnosticItemCapture {
     truehd_trimmed_frames: usize,
     ac3_trimmed_frames: usize,
     truehd_timeline_edges: Vec<crate::audio_split::TrueHdTimelineFrame>,
-    truehd_ranges: Vec<crate::audio_split::TrueHdRange>,
     truehd_pcm_first: Vec<TrueHdPcmFrameEdge>,
     truehd_pcm_last: VecDeque<TrueHdPcmFrameEdge>,
     ac3_candidates: Vec<crate::audio_split::Ac3Candidate>,
@@ -127,11 +126,20 @@ struct PlaylistDiagnosticCapture {
     ac3_decision_count: usize,
     truehd_recent_filtered_items: Vec<VecDeque<(usize, u64, usize)>>,
     include_truehd_internal_timing: bool,
+    truehd_internal_timing_spool: Option<tempfile::NamedTempFile>,
+    truehd_internal_timing_writer: Option<BufWriter<fs::File>>,
+    truehd_internal_item_ranges: Vec<Option<(u64, u64)>>,
+    truehd_internal_spool_offset: u64,
     audio_timing_writer: Option<BufWriter<fs::File>>,
 }
 
 impl PlaylistDiagnosticCapture {
-    fn new(items: &[DiscPlayItemReport], timing_path: Option<&Path>, include_truehd_internal_timing: bool) -> Result<Self> {
+    fn new(
+        items: &[DiscPlayItemReport],
+        audio_timing_writer: Option<BufWriter<fs::File>>,
+        include_truehd_internal_timing: bool,
+        truehd_internal_timing_spool: Option<tempfile::NamedTempFile>,
+    ) -> Result<Self> {
         let mut source_ranges = Vec::with_capacity(items.len());
         let mut playlist_bases = Vec::with_capacity(items.len());
         let mut source_offset = 0u64;
@@ -151,10 +159,10 @@ impl PlaylistDiagnosticCapture {
             ).context("playlist diagnostic PTS base overflow")?;
         }
 
-        let audio_timing_writer = timing_path.map(|path| {
-            fs::File::create(path).with_context(|| format!("creating {}", path.display()))
-                .map(BufWriter::new)
-        }).transpose()?;
+        let truehd_internal_timing_writer = truehd_internal_timing_spool.as_ref()
+            .map(|spool| spool.reopen().map(BufWriter::new))
+            .transpose()
+            .context("opening TrueHD internal-timing metadata scratch file")?;
         let pusi_prefix = items.iter().map(|item| PusiPrefixPlayItemDiagnostic {
             play_item_index: item.index,
             clip_id: item.clip_id.clone(),
@@ -475,7 +483,7 @@ impl PlaylistDiagnosticCapture {
                 let (first_sample, last_sample, head_peak, head_sum, head_count,
                     tail_peak, tail_sum, tail_count, channel_count) =
                     Self::truehd_pcm_summary(frame)?;
-                self.item_captures[item_index].truehd_ranges.push(crate::audio_split::TrueHdRange {
+                let range = crate::audio_split::TrueHdRange {
                     offset: local_offset,
                     length: frame.compressed_bytes.len(),
                     major_sync: frame.major_sync.unwrap_or(false),
@@ -505,7 +513,24 @@ impl PlaylistDiagnosticCapture {
                     pcm_tail_local_sum_squares: tail_sum,
                     pcm_tail_local_delta_count: tail_count,
                     pcm_channel_count: channel_count,
-                });
+                };
+                let encoded = serde_json::to_vec(&range)
+                    .context("serializing streamed TrueHD internal-timing metadata")?;
+                let writer = self.truehd_internal_timing_writer.as_mut()
+                    .context("TrueHD internal-timing scratch writer is unavailable")?;
+                writer.write_all(&encoded)
+                    .context("writing streamed TrueHD internal-timing metadata")?;
+                writer.write_all(b"\\n")
+                    .context("terminating streamed TrueHD internal-timing metadata row")?;
+                let start = self.truehd_internal_spool_offset;
+                let end = start.checked_add(encoded.len() as u64 + 1)
+                    .context("TrueHD internal-timing scratch offset overflow")?;
+                if let Some((_, item_end)) = &mut self.truehd_internal_item_ranges[item_index] {
+                    *item_end = end;
+                } else {
+                    self.truehd_internal_item_ranges[item_index] = Some((start, end));
+                }
+                self.truehd_internal_spool_offset = end;
             }
             self.item_captures[item_index].truehd_all_frames += 1;
 
@@ -698,7 +723,20 @@ impl PlaylistDiagnosticCapture {
         if let Some(writer) = self.audio_timing_writer.as_mut() {
             writer.flush().context("flushing streamed audio timing rows")?;
         }
+        if let Some(writer) = self.truehd_internal_timing_writer.as_mut() {
+            writer.flush().context("flushing streamed TrueHD internal-timing metadata")?;
+        }
         Ok(())
+    }
+
+    fn take_truehd_internal_timing_spool(
+        &mut self,
+    ) -> (Option<tempfile::NamedTempFile>, Vec<(u64, u64)>) {
+        self.truehd_internal_timing_writer.take();
+        let ranges = self.truehd_internal_item_ranges.iter()
+            .map(|range| (*range).unwrap_or((0, 0)))
+            .collect();
+        (self.truehd_internal_timing_spool.take(), ranges)
     }
 }
 
@@ -2380,7 +2418,8 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
     let video_timing_pes_csv_path = output_dir.join("video-timing-pes.csv");
     let video_timing_access_units_csv_path = output_dir.join("video-timing-access-units.csv");
     let audio_timing_csv_path = output_dir.join("audio-timing.csv");
-    let audio_timing_stream_path = output_dir.join(".audio-timing-stream.jsonl.tmp");
+    let audio_timing_stream_file = tempfile::NamedTempFile::new_in(output_dir)
+        .context("creating streamed audio timing metadata scratch file")?;
     let truehd_internal_timing_json_path = output_dir.join("truehd-internal-timing.json");
     let truehd_internal_timing_csv_path = output_dir.join("truehd-internal-timing.csv");
     let truehd_internal_boundaries_csv_path = output_dir.join("truehd-internal-boundaries.csv");
@@ -2393,6 +2432,8 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
     if !full_audio_timing {
         remove_optional_report_if_present(&audio_timing_csv_path)?;
     }
+    // Remove stale output from versions that emitted one record per PES/frame.
+    remove_optional_report_if_present(&output_dir.join("audio-source-provenance.jsonl"))?;
 
     let mut truehd_internal_timing_writer = if include_truehd_internal_timing {
         Some(crate::truehd_internal_timing::TrueHdInternalTimingWriter::new(
@@ -2406,12 +2447,20 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
     };
 
     // Both diagnostic observers and the PES event callback feed one compact
-    // collector. Frame payloads/PCM are copied only into the bounded boundary
-    // edge windows; source/PES provenance is written incrementally as JSONL.
+    // collector. Frame payloads/PCM are copied only into bounded boundary
+    // windows; per-AU timing metadata is streamed to temporary files.
+    let audio_timing_writer = Some(BufWriter::new(audio_timing_stream_file.reopen()
+        .context("opening audio timing metadata scratch file")?));
+    let truehd_internal_timing_spool = if include_truehd_internal_timing {
+        Some(tempfile::NamedTempFile::new_in(output_dir)
+            .context("creating TrueHD internal-timing metadata scratch file")?)
+    } else {
+        None
+    };
     let capture = Rc::new(RefCell::new(
         PlaylistDiagnosticCapture::new(
-            &scan.items, Some(audio_timing_stream_path.as_path()),
-            include_truehd_internal_timing,
+            &scan.items, audio_timing_writer,
+            include_truehd_internal_timing, truehd_internal_timing_spool,
         )?
     ));
     let stream_items = scan.items.iter().map(|item| {
@@ -2499,12 +2548,13 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
         "playlist audio PID schedule has {} transport error indicators",
         stream_report.demux.transport_errors);
     capture.borrow_mut().finish()?;
+    let (truehd_internal_timing_spool, truehd_internal_item_ranges) =
+        capture.borrow_mut().take_truehd_internal_timing_spool();
 
     let mut truehd_timelines = Vec::with_capacity(scan.items.len());
     let mut ac3_timelines = Vec::with_capacity(scan.items.len());
     let mut truehd_pcm_edges = Vec::with_capacity(scan.items.len());
     let mut ac3_pcm_edges = Vec::with_capacity(scan.items.len());
-    let mut truehd_ranges = Vec::with_capacity(scan.items.len());
     let mut play_item_reports = Vec::with_capacity(scan.items.len());
     let mut ac3_presence: Option<bool> = None;
     let mut truehd_access_unit_count = 0usize;
@@ -2565,7 +2615,6 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
             let ac3_timeline_frames = ac3_timeline.as_ref().map_or(0, |timeline| timeline.frame_count);
             truehd_pcm_edges.push(std::mem::take(&mut item_capture.truehd_pcm_first));
             ac3_pcm_edges.push(std::mem::take(&mut item_capture.ac3_pcm_first));
-            truehd_ranges.push(std::mem::take(&mut item_capture.truehd_ranges));
             truehd_timelines.push(truehd_timeline);
             if let Some(timeline) = ac3_timeline.take() {
                 ac3_timelines.push(timeline);
@@ -2654,13 +2703,21 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
         (None, 0)
     };
 
-    if let Some(writer) = truehd_internal_timing_writer.as_mut() {
-        for ((item, ranges), timeline) in scan.items.iter()
-            .zip(truehd_ranges.iter().cloned())
-            .zip(&truehd_timelines)
+    if let Some(mut writer) = truehd_internal_timing_writer.take() {
+        let spool = truehd_internal_timing_spool.as_ref()
+            .context("TrueHD internal-timing scratch file is unavailable")?;
+        let mut reader = BufReader::new(spool.reopen()
+            .context("reopening TrueHD internal-timing metadata scratch file")?);
+        for (index, (item, timeline)) in scan.items.iter()
+            .zip(&truehd_timelines).enumerate()
         {
-            writer.write_item(item, ranges, timeline)?;
+            let (start, end) = truehd_internal_item_ranges[index];
+            reader.seek(SeekFrom::Start(start))
+                .context("seeking to PlayItem TrueHD internal-timing metadata")?;
+            let item_reader = reader.by_ref().take(end.saturating_sub(start));
+            writer.write_item_from_reader(item, item_reader, timeline)?;
         }
+        writer.finish(&truehd_plan, &truehd_timelines)?;
     }
 
     let ac3_pcm_boundary = ac3_plan.as_ref().map(|plan|
@@ -2756,14 +2813,25 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
     }), &audio_timing_json_path)?;
     if full_audio_timing {
         write_audio_timing_csv_from_stream(
-            &audio_timing_csv_path, &audio_timing_stream_path, &selection_decisions,
+            &audio_timing_csv_path, audio_timing_stream_file.path(), &selection_decisions,
         )?;
     }
-    fs::remove_file(&audio_timing_stream_path)
-        .with_context(|| format!("removing streamed timing scratch file {}", audio_timing_stream_path.display()))?;
+    drop(audio_timing_stream_file);
     let audio_selection_json_path = output_dir.join("audio-selection.json");
     crate::write_json(&serde_json::json!({
-        "note": "Dropped-frame details are the exact decisions emitted by the shared playlist selector; no diagnostic selector is run independently.",
+        "note": "Dropped-frame details are the exact decisions emitted by the shared playlist selector; no diagnostic selector is run independently. Counts include every kept and dropped decision.",
+        "decision_counts": {
+            "truehd": {
+                "total": truehd_decision_count,
+                "kept": truehd_decision_count.saturating_sub(duplicate_truehd_aus_removed),
+                "dropped": duplicate_truehd_aus_removed
+            },
+            "ac3": {
+                "total": ac3_decision_count,
+                "kept": ac3_decision_count.saturating_sub(duplicate_ac3_frames_removed),
+                "dropped": duplicate_ac3_frames_removed
+            }
+        },
         "dropped_frames": &selection_decisions
     }), &audio_selection_json_path)?;
     let truehd_extractor_error_json_path = output_dir.join("truehd-extractor-errors.json");
@@ -3030,4 +3098,19 @@ mod streamed_audio_timing_tests {
         assert!(lines[2].ends_with(",true"));
     }
 
+}
+
+
+#[cfg(test)]
+mod bounded_diagnostic_retention_tests {
+    use super::*;
+
+    #[test]
+    fn boundary_context_stays_at_four_frames_for_a_million_aus() {
+        let mut retained = Vec::new();
+        for index in 0..1_000_000usize {
+            retain_first_last_two(&mut retained, index, index);
+        }
+        assert_eq!(retained, vec![0, 1, 999_998, 999_999]);
+    }
 }

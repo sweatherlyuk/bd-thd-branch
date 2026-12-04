@@ -8,7 +8,7 @@ Diagnostics must scale with the number of PlayItems and meaningful boundary/erro
 - Keep exact PES anchors attached to live frame provenance internally for PTS reconstruction and boundary diagnostics. Do not serialize every timestamp-bearing PES start as a separate default report row.
 - Record only actual dropped-frame decisions in `audio-selection.json`, including codec, PlayItem, source offset, and the shared selector's reason. Aggregate total selector decision counts; do not retain a per-frame list of kept decisions or selected-frame indices.
 - Retain bounded boundary context only: the first and last two trimmed AUs per PlayItem, together with the metadata and PCM needed to explain decisions involving those frames.
-- Stream per-AU timing rows to the disk-backed scratch metadata file. Produce the all-frame `audio-timing.csv` only when `--full-audio-timing` is requested; otherwise remove the scratch file after ordinary summaries have been written.
+- Stream per-AU timing rows to disk-backed scratch metadata files. Produce the all-frame `audio-timing.csv` only when `--full-audio-timing` is requested; otherwise remove the scratch file after ordinary summaries have been written. The optional TrueHD internal-clock report also processes AUs incrementally, retaining only four boundary records per PlayItem unless its explicit full mode is requested.
 - Map extractor errors incrementally from a small recent source-mapping window per PlayItem. Do not retain a source-mapping tuple for every AU in anticipation of a possible later error.
 - Aggregate leading unanchored/PUSI payload byte and packet counts per PlayItem in the prefix diagnostics.
 - Keep parser/extractor failures and incomplete-tail evidence in the dedicated bounded error report.

@@ -693,7 +693,16 @@ mod tests {
         let mut writer = TrueHdInternalTimingWriter::new(
             &json_path, &csv_path, &boundaries_path, false,
         ).unwrap();
-        writer.write_item(&item, ranges, &timeline).unwrap();
+        let mut streamed_ranges = Vec::new();
+        for range in &ranges {
+            serde_json::to_writer(&mut streamed_ranges, range).unwrap();
+            streamed_ranges.push(b'\n');
+        }
+        writer.write_item_from_reader(
+            &item,
+            std::io::Cursor::new(streamed_ranges),
+            &timeline,
+        ).unwrap();
         let plan = PlaylistFrameSelectionPlan {
             play_items: Vec::new(),
             connections: Vec::new(),
