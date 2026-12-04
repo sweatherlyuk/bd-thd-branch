@@ -89,14 +89,14 @@ pub struct PlaylistStreamRunReport {
     pub mixed_audio: MixedAudioStreamSummary,
     pub truehd: TrueHdStreamSummary,
     pub truehd_writer: PlaylistStreamWriterReport,
-    pub ac3_writer: Option<PlaylistStreamWriterReport>,
+    pub ac3_writer: PlaylistStreamWriterReport,
 }
 
 /// Output sinks and reports from a completed playlist-wide streaming pass.
 pub struct PlaylistStreamRunOutput<TrueHdOutput, Ac3Output> {
     pub report: PlaylistStreamRunReport,
     pub truehd_output: TrueHdOutput,
-    pub ac3_output: Option<Ac3Output>,
+    pub ac3_output: Ac3Output,
 }
 
 impl PlaylistStreamPlan {
@@ -109,7 +109,7 @@ impl PlaylistStreamPlan {
     pub fn run<TrueHdOutput, Ac3Output, EventCallback>(
         self,
         truehd_output: TrueHdOutput,
-        ac3_output: Option<Ac3Output>,
+        ac3_output: Ac3Output,
         mut on_event: EventCallback,
     ) -> Result<PlaylistStreamRunOutput<TrueHdOutput, Ac3Output>>
     where
@@ -121,9 +121,8 @@ impl PlaylistStreamPlan {
         let mut reader = SegmentedReader::with_sources(self.sources());
         let mut truehd_writer =
             PlaylistStreamWriter::new(StreamCodec::TrueHd, items.clone(), truehd_output)?;
-        let mut ac3_writer = ac3_output.map(|output|
-            PlaylistStreamWriter::new(StreamCodec::Ac3, items, output)
-        ).transpose()?;
+        let mut ac3_writer =
+            PlaylistStreamWriter::new(StreamCodec::Ac3, items, ac3_output)?;
 
         let (demux, mixed_audio, truehd) =
             crate::demux_segmented_pid_to_mixed_processors_with_provenance(
@@ -137,24 +136,15 @@ impl PlaylistStreamPlan {
                     Ok(())
                 },
                 |candidate, bytes, provenance| {
-                    let writer = ac3_writer.as_mut().context(
-                        "CRC-valid AC-3 frame encountered but no AC-3 output sink was configured"
-                    )?;
-                    writer.push_ac3_frame(&candidate, bytes, provenance)?;
+                    ac3_writer.push_ac3_frame(&candidate, bytes, provenance)?;
                     Ok(())
                 },
             ).context("processing playlist-wide segmented audio stream")?;
 
         let truehd_writer_report = truehd_writer.finish()?;
         let truehd_output = truehd_writer.into_inner()?;
-        let (ac3_writer_report, ac3_output) = match ac3_writer {
-            Some(mut writer) => {
-                let report = writer.finish()?;
-                let output = writer.into_inner()?;
-                (Some(report), Some(output))
-            }
-            None => (None, None),
-        };
+        let ac3_writer_report = ac3_writer.finish()?;
+        let ac3_output = ac3_writer.into_inner()?;
 
         Ok(PlaylistStreamRunOutput {
             report: PlaylistStreamRunReport {
