@@ -103,10 +103,10 @@ where
 
     let mut first = [0u8; 5];
     reader.read_exact(&mut first).context("reading first transport packet")?;
-    let (packet_size, sync_offset) = if first[0] == 0x47 {
-        (188usize, 0usize)
-    } else if first[4] == 0x47 {
+    let (packet_size, sync_offset) = if first[4] == 0x47 {
         (192usize, 4usize)
+    } else if first[0] == 0x47 {
+        (188usize, 0usize)
     } else {
         bail!("input is not aligned to 188-byte TS or 192-byte M2TS packets");
     };
@@ -436,6 +436,7 @@ mod tests {
         second.extend_from_slice(&encode_pts(second_pts));
         second.extend_from_slice(&[4, 5, 6]);
         let mut transport = ts_packets(pid, &first, 192);
+        transport[0] = 0x47; // The M2TS arrival timestamp may itself begin with the TS sync value.
         transport.extend_from_slice(&ts_packets(pid, &second, 192));
 
         let mut reader = Cursor::new(transport);
