@@ -1990,7 +1990,6 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
         // The mmap and file handle must be closed before deleting the spool
         // (notably on Windows). Preserve it only while a later PlayItem reuses
         // this exact demux selection.
-        drop(es);
         drop(es_file);
         if let Some(remaining) = audio_demux_remaining_uses.get_mut(&cache_key) {
             *remaining = remaining.saturating_sub(1);
@@ -1998,6 +1997,7 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
                 audio_demux_remaining_uses.remove(&cache_key);
                 audio_demux_cache.remove(&cache_key);
                 remove_optional_report_if_present(&es_path)?;
+                remove_optional_report_if_present(&filtered_path)?;
             }
         }
     }
