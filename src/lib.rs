@@ -874,6 +874,20 @@ pub fn demux_pid(data: &[u8], pid: u16, pes_payload_prefix: usize) -> Result<(Ve
     let report = demux_pid_to_writer(std::io::Cursor::new(data), pid, pes_payload_prefix, &mut elementary)?;
     Ok((elementary, report))
 }
+/// Demultiplex a segmented source and attach the physical M2TS transition map
+/// collected while the demuxer consumes it. The reader remains the sole source
+/// of transport bytes; callers retain boundary provenance in the report.
+pub fn demux_segmented_pid_to_writer<W: Write>(
+    reader: &mut crate::SegmentedReader,
+    pid: u16,
+    pes_payload_prefix: usize,
+    output: &mut W,
+) -> Result<DemuxReport> {
+    let mut report = demux_pid_to_writer(&mut *reader, pid, pes_payload_prefix, output)?;
+    report.source_segment_boundaries = reader.segment_boundaries().to_vec();
+    Ok(report)
+}
+
 pub fn demux_pid_to_writer<R: Read, W: Write>(mut reader: R, pid: u16, pes_payload_prefix: usize, output: &mut W) -> Result<DemuxReport> {
     ensure!(pid <= 0x1fff, "PID must be in 0..=0x1fff");
     let mut first = [0u8; 5];
