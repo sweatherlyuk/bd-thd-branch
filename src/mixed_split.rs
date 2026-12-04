@@ -141,7 +141,11 @@ impl<W: Write> Write for MixedClipStreamWriter<W> {
         Ok(bytes.len())
     }
 
-    fn flush(&mut self) -> std::io::Result<()> { self.output.flush() }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.output.flush()?;
+        if let Some(source) = self.source_output.as_mut() { source.flush()?; }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
