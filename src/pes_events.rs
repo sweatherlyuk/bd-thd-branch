@@ -113,6 +113,7 @@ fn feed_pes<'a, F>(
 where
     F: for<'b> FnMut(PesEvent<'b>) -> Result<()>,
 {
+    let mut consumed_from_packet = 0usize;
     while !input.is_empty() && !pes.started {
         let target = pes.header_end.unwrap_or(9);
         let needed = target.saturating_sub(pes.header.len());
