@@ -53,7 +53,10 @@ pub struct PlayItemAudioTimeline {
     pub source_path: Option<PathBuf>,
     pub in_time_45khz: u64,
     pub out_time_45khz: u64,
-    /// Frames in presentation order, already trimmed/mapped for this PlayItem.
+    /// Total trimmed frames. Diagnostic timelines may retain only boundary frames.
+    #[serde(default)]
+    pub frame_count: usize,
+    /// Frames in presentation order, or bounded first/last-two context in diagnostics.
     pub frames: Vec<PlaylistAudioFrame>,
 }
 
@@ -124,6 +127,7 @@ pub fn truehd_timeline_from_frames(
         })
     }).collect::<Result<Vec<_>>>()?;
     validate_contiguous_timeline(&frames)?;
+    let frame_count = frames.len();
     Ok(PlayItemAudioTimeline {
         clip_id: clip_id.into(),
         play_item_index: None,
@@ -131,6 +135,7 @@ pub fn truehd_timeline_from_frames(
         source_path: None,
         in_time_45khz,
         out_time_45khz,
+        frame_count,
         frames,
     })
 }
@@ -160,7 +165,9 @@ pub fn truehd_timeline_from_compact_frames(
             pts_anchor_frame_delta: frame.pts_anchor_frame_delta,
         })
     }).collect::<Result<Vec<_>>>()?;
-    validate_contiguous_timeline(&frames)?;
+    // This constructor is also used with a bounded first/last-two diagnostic
+    // window, whose omitted middle frames are intentionally not contiguous here.
+    let frame_count = frames.len();
     Ok(PlayItemAudioTimeline {
         clip_id: clip_id.into(),
         play_item_index: None,
@@ -168,6 +175,7 @@ pub fn truehd_timeline_from_compact_frames(
         source_path: None,
         in_time_45khz,
         out_time_45khz,
+        frame_count,
         frames,
     })
 }
@@ -197,7 +205,8 @@ pub fn ac3_timeline_from_frames(
             pts_anchor_frame_delta: None,
         })
     }).collect::<Result<Vec<_>>>()?;
-    validate_contiguous_timeline(&frames)?;
+    // Diagnostic AC-3 timelines may contain only boundary context.
+    let frame_count = frames.len();
     Ok(PlayItemAudioTimeline {
         clip_id: clip_id.into(),
         play_item_index: None,
@@ -205,6 +214,7 @@ pub fn ac3_timeline_from_frames(
         source_path: None,
         in_time_45khz,
         out_time_45khz,
+        frame_count,
         frames,
     })
 }
@@ -240,6 +250,7 @@ pub fn trim_playitem_timeline(timeline: &PlayItemAudioTimeline) -> Result<PlayIt
     ensure!(overlaps_interval, "no audio frame overlaps the PlayItem IN/OUT interval");
     let frames = timeline.frames[start..=end].to_vec();
     ensure!(frames.len() >= 2, "PlayItem boundary window contains fewer than two frames");
+    let frame_count = frames.len();
     Ok(PlayItemAudioTimeline {
         clip_id: timeline.clip_id.clone(),
         play_item_index: timeline.play_item_index,
@@ -247,6 +258,7 @@ pub fn trim_playitem_timeline(timeline: &PlayItemAudioTimeline) -> Result<PlayIt
         source_path: timeline.source_path.clone(),
         in_time_45khz: timeline.in_time_45khz,
         out_time_45khz: timeline.out_time_45khz,
+        frame_count,
         frames,
     })
 }
@@ -364,6 +376,7 @@ mod tests {
             source_path: None,
             in_time_45khz: in_time,
             out_time_45khz: out_time,
+            frame_count,
             frames: (0..frame_count).map(|index| PlaylistAudioFrame {
                 source_offset: (index * 84) as u64,
                 byte_len: 84,

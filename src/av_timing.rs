@@ -81,11 +81,12 @@ fn playlist_pts(pts: i64, in_time_45khz: u64, segment_start: i64) -> Option<i64>
 fn summarize_audio(codec: &str, timelines: &[PlayItemAudioTimeline], plan: &PlaylistFrameSelectionPlan,
     items: &[BuiltPlayItemReport], video: &VideoTimingReport) -> Vec<AudioPlayItemSummary> {
     timelines.iter().enumerate().map(|(i, timeline)| {
-        let selected = plan.play_items.get(i).map(|p| p.selected_frame_indices.as_slice()).unwrap_or(&[]);
-        let first = timeline.frames.first();
-        let last = timeline.frames.last();
-        let first_selected = selected.first().and_then(|index| timeline.frames.get(*index));
-        let last_selected = selected.last().and_then(|index| timeline.frames.get(*index));
+        let selection = plan.play_items.get(i);
+        let selected = selection.map(|p| p.selected_frame_indices.as_slice()).unwrap_or(&[]);
+        let first = timeline.frame_at(0);
+        let last = timeline.frame_at(timeline.frame_count.saturating_sub(1));
+        let first_selected = selected.first().and_then(|index| timeline.frame_at(*index));
+        let last_selected = selected.last().and_then(|index| timeline.frame_at(*index));
         let segment_start = video.play_items.get(i).map(|v| v.segment_start_playlist_90khz_subticks).unwrap_or(0);
         let in_pts = i128::from(timeline.in_time_45khz) * 2 * SUBTICKS_PER_90KHZ_TICK;
         let out_pts = i128::from(timeline.out_time_45khz) * 2 * SUBTICKS_PER_90KHZ_TICK;
@@ -96,8 +97,8 @@ fn summarize_audio(codec: &str, timelines: &[PlayItemAudioTimeline], plan: &Play
             audio_pid: items.get(i).map(|item| item.pid),
             mpls_in_time_45khz: timeline.in_time_45khz,
             mpls_out_time_45khz: timeline.out_time_45khz,
-            timeline_access_unit_count: timeline.frames.len(),
-            selected_access_unit_count: selected.len(),
+            timeline_access_unit_count: timeline.frame_count,
+            selected_access_unit_count: timeline.frame_count.saturating_sub(selection.map_or(0, |p| p.dropped_frame_indices.len())),
             first_selected_au_pts_clip_90khz_subticks: first_selected.map(|f| f.pts_90khz_subticks),
             first_selected_au_start_playlist_90khz_subticks: first_selected.and_then(|f| playlist_pts(f.pts_90khz_subticks, timeline.in_time_45khz, segment_start)),
             last_selected_au_pts_clip_90khz_subticks: last_selected.map(|f| f.pts_90khz_subticks),
@@ -123,14 +124,14 @@ fn summarize_audio(codec: &str, timelines: &[PlayItemAudioTimeline], plan: &Play
 fn boundary_track(timelines: &[PlayItemAudioTimeline], plan: &PlaylistFrameSelectionPlan,
     outgoing_index: usize, incoming_index: usize, outgoing_start: i64, incoming_start: i64) -> AudioBoundaryTrack {
     let outgoing = timelines.get(outgoing_index).and_then(|t| {
-        let indices = plan.play_items.get(outgoing_index)?.selected_frame_indices.as_slice();
-        let index = *indices.last()?;
-        t.frames.get(index).map(|f| (t, f))
+        let selection = plan.play_items.get(outgoing_index)?;
+        let index = *selection.selected_frame_indices.last()?;
+        t.frame_at(index).map(|f| (t, f))
     });
     let incoming = timelines.get(incoming_index).and_then(|t| {
-        let indices = plan.play_items.get(incoming_index)?.selected_frame_indices.as_slice();
-        let index = *indices.first()?;
-        t.frames.get(index).map(|f| (t, f))
+        let selection = plan.play_items.get(incoming_index)?;
+        let index = *selection.selected_frame_indices.first()?;
+        t.frame_at(index).map(|f| (t, f))
     });
     let out_start = outgoing.and_then(|(t,f)| playlist_pts(f.pts_90khz_subticks, t.in_time_45khz, outgoing_start));
     let out_end = out_start.zip(outgoing.map(|(_,f)| f.duration_90khz_subticks)).and_then(|(s,d)| s.checked_add(d));
