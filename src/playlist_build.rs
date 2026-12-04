@@ -1389,8 +1389,11 @@ pub fn build_playlist_candidates(
         );
         let demux_report = crate::demux_pid_to_writer(BufReader::new(m2ts), pid, 0, &mut es_writer)
             .with_context(|| format!("demuxing PlayItem {} PID 0x{pid:04x}", item.index))?;
-        let (filtered_writer, stream_index) = es_writer
-            .finish().context("finishing incremental mixed-audio filtering")?;
+        let (filtered_writer, stream_index) = if source_segments.len() > 1 {
+            es_writer.finish_deferred()
+        } else {
+            es_writer.finish()
+        }.context("finishing incremental mixed-audio filtering")?;
         drop(filtered_writer);
         ensure!(stream_index.source_len() as u64 == demux_report.elementary_bytes,
             "incremental filter received {} source bytes but demux reported {}",
@@ -1853,8 +1856,11 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
                 crate::demux_pid_to_writer(BufReader::new(m2ts), pid, 0, &mut es_writer)
                     .with_context(|| format!("demuxing PlayItem {} PID 0x{pid:04x}", item.index))?
             };
-            let (es_writer, stream_index) = es_writer
-                .finish().context("finishing incremental mixed-audio filtering")?;
+            let (es_writer, stream_index) = if source_segments.len() > 1 {
+                es_writer.finish_deferred()
+            } else {
+                es_writer.finish()
+            }.context("finishing incremental mixed-audio filtering")?;
             drop(es_writer);
             audio_demux_cache.insert(cache_key.clone(), (es_path.clone(), filtered_path.clone(), demux_report.clone(), stream_index.clone()));
             (es_path, filtered_path, demux_report, stream_index)
