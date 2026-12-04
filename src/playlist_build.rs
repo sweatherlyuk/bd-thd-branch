@@ -1504,10 +1504,12 @@ pub fn build_playlist_candidates(
         let source_segments = scan.items.iter()
             .skip_while(|candidate| candidate.index != item.index)
             .take(2)
-            .map(|candidate| candidate.stream_path.clone())
+            .map(|candidate| crate::segmented_reader::SegmentedSource::for_play_item(
+                &candidate.stream_path, candidate.index, candidate.clip_id.clone(),
+            ))
             .collect::<Vec<_>>();
         ensure!(!source_segments.is_empty(), "no source segments found for PlayItem {}", item.index);
-        let mut m2ts = crate::SegmentedReader::new(source_segments.iter());
+        let mut m2ts = crate::SegmentedReader::with_sources(source_segments.iter().cloned());
         let stem = format!("{:03}-clip-{}-pid-{:04x}", item.index, item.clip_id, pid);
         let es_path = working_dir.join(format!("{stem}.source.es"));
         let filtered_path = working_dir.join(format!("{stem}.truehd.es"));
