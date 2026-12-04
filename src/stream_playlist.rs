@@ -123,9 +123,7 @@ impl<W: Write> InterleavedFrameMergeWriter<W> {
         self.pending.sort_by_key(Self::frame_key);
     }
 
-    fn emit_one(&mut self) -> Result<()> {
-        let frame = self.pending.remove(0);
-        self.pending_bytes = self.pending_bytes.saturating_sub(frame.compressed_bytes.len());
+    fn emit_frame(&mut self, frame: StreamFrame) -> Result<()> {
         self.writer.write_all(&frame.compressed_bytes)
             .context("writing PTS-ordered interleaved frame")?;
         self.output_bytes = self.output_bytes.checked_add(frame.compressed_bytes.len() as u64)
@@ -134,6 +132,18 @@ impl<W: Write> InterleavedFrameMergeWriter<W> {
         match frame.codec {
             StreamCodec::TrueHd => self.selected_truehd_frame_count += 1,
             StreamCodec::Ac3 => self.selected_ac3_frame_count += 1,
+        }
+        Ok(())
+    }
+
+    fn emit_ready_before(&mut self, watermark: i64) -> Result<()> {
+        self.sort_pending();
+        let ready_count = self.pending.partition_point(|frame|
+            frame.pts_90khz_subticks.expect("validated PTS") < watermark
+        );
+        for frame in self.pending.drain(..ready_count) {
+            self.pending_bytes = self.pending_bytes.saturating_sub(frame.compressed_bytes.len());
+            self.emit_frame(frame)?;
         }
         Ok(())
     }
@@ -178,12 +188,7 @@ impl<W: Write> InterleavedFrameMergeWriter<W> {
             && self.latest_item[0] == self.latest_item[1]
         {
             let watermark = self.latest_pts[0].unwrap().min(self.latest_pts[1].unwrap());
-            self.sort_pending();
-            while self.pending.first().is_some_and(|frame|
-                frame.pts_90khz_subticks.expect("validated PTS") < watermark
-            ) {
-                self.emit_one()?;
-            }
+            self.emit_ready_before(watermark)?;
         }
 
         self.max_pending_frames = self.max_pending_frames.max(self.pending.len());
@@ -201,8 +206,9 @@ impl<W: Write> InterleavedFrameMergeWriter<W> {
         ensure!(self.first_pts[0].is_some(), "interleaved output contains no selected TrueHD frames");
         ensure!(self.first_pts[1].is_some(), "interleaved output contains no selected AC-3 frames");
         self.sort_pending();
-        while !self.pending.is_empty() {
-            self.emit_one()?;
+        self.pending_bytes = 0;
+        for frame in std::mem::take(&mut self.pending) {
+            self.emit_frame(frame)?;
         }
         self.writer.flush().context("flushing interleaved output")?;
         Ok(InterleavedStreamMergeReport {
@@ -630,7 +636,7 @@ mod tests {
         merge.push(frame(StreamCodec::Ac3, 2, 7, 230, b'h')).unwrap();
 
         merge.finish().unwrap();
-        assert_eq!(merge.writer, b"acefb dgh".replace(' ', "").as_bytes());
+        assert_eq!(merge.writer, b"acefbdgh");
     }
 
     #[test]
