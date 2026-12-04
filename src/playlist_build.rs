@@ -314,8 +314,9 @@ impl PlaylistDiagnosticCapture {
     fn anchor_fields(&mut self, item_index: usize, frame_index: usize, frame: &StreamFrame)
         -> (Option<String>, Option<usize>, Option<u64>, Option<i64>, Option<i64>)
     {
-        let active = self.active_pes_anchors[item_index].clone()
-            .filter(|anchor| anchor.elementary_start <= frame.provenance.elementary_start);
+        let active = frame.provenance.initial_timestamp_prefix_anchor.clone()
+            .or_else(|| self.active_pes_anchors[item_index].clone()
+                .filter(|anchor| anchor.elementary_start <= frame.provenance.elementary_start));
         let is_truehd = frame.codec == StreamCodec::TrueHd;
         let (last_id, last_frame) = if is_truehd {
             (&mut self.truehd_anchor_ids[item_index], &mut self.truehd_anchor_frame_indices[item_index])
@@ -542,7 +543,8 @@ impl PlaylistDiagnosticCapture {
             ensure!(self.truehd_total_frames < MAX_DIAGNOSTIC_FRAME_METADATA,
                 "diagnostic TrueHD frame metadata exceeded the bounded limit of {MAX_DIAGNOSTIC_FRAME_METADATA}");
             let pcm = frame.pcm.as_ref();
-            let containing = frame.provenance.pes_anchors.first();
+            let containing = frame.provenance.initial_timestamp_prefix_anchor.as_ref()
+                .or_else(|| frame.provenance.pes_anchors.first());
             let local_pts = self.local_pts(item_index, frame)?;
             if let Some(filtered_offset) = frame.truehd_filtered_offset {
                 self.truehd_filtered_items.push((
@@ -631,7 +633,8 @@ impl PlaylistDiagnosticCapture {
         let local_pts = self.local_pts(item_index, frame)?;
         let duration = frame.duration_90khz_subticks
             .context("trimmed diagnostic frame has no decoded/header-derived duration")?;
-        let containing = frame.provenance.pes_anchors.first();
+        let containing = frame.provenance.initial_timestamp_prefix_anchor.as_ref()
+            .or_else(|| frame.provenance.pes_anchors.first());
 
         match frame.codec {
             StreamCodec::TrueHd => {
