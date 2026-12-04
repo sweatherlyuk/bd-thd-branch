@@ -144,7 +144,7 @@ struct PlaylistDiagnosticCapture {
 }
 
 impl PlaylistDiagnosticCapture {
-
+    fn new(items: &[DiscPlayItemReport], timing_path: Option<&Path>, include_truehd_internal_timing: bool) -> Result<Self> {
         let mut source_ranges = Vec::with_capacity(items.len());
         let mut playlist_bases = Vec::with_capacity(items.len());
         let mut source_offset = 0u64;
@@ -220,10 +220,7 @@ impl PlaylistDiagnosticCapture {
 
     fn observe_pes_event(&mut self, event: crate::PesEvent<'_>) -> Result<()> {
         match event {
-            crate::PesEvent::Start {
-                index, pts_90khz, pts_unwrapped_90khz, elementary_offset, source,
-            } => {
-            }
+            crate::PesEvent::Start { .. } => {}
             crate::PesEvent::Payload {
                 index, pts_90khz, pts_unwrapped_90khz, pes_payload_start,
                 elementary_offset, bytes: _, source,
