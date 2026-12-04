@@ -203,8 +203,9 @@ pub fn extract_truehd_fragment(
         .with_context(|| format!("reading source metadata for {}", source_path.display()))?
         .len();
 
-    let source = File::open(source_path)
-        .with_context(|| format!("opening source M2TS {}", source_path.display()))?;
+    // Source transport-stream reads go through the shared segmented reader,
+    // even when this diagnostic command selects a single physical M2TS file.
+    let source = crate::SegmentedReader::new([source_path]);
     let mut elementary = tempfile::tempfile().context("creating temporary TrueHD elementary-stream spool")?;
     let demux = crate::demux_pid_to_writer(BufReader::new(source), pid, 0, &mut elementary)
         .with_context(|| format!("demultiplexing TrueHD PID 0x{pid:04x} from {}", source_path.display()))?;
