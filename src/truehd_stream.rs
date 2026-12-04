@@ -362,6 +362,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn diagnostic_finish_reports_unclassified_leading_bytes() {
+        let mut data = vec![0xaa; 16];
+        data.extend_from_slice(truehd::process::EXAMPLE_DATA);
+        let mut processor = TrueHdStreamProcessor::new_diagnostic();
+        processor.push_bytes(&data, |_| Ok(())).unwrap();
+        let summary = processor.finish_diagnostic(|_| Ok(())).unwrap();
+        assert!(summary.access_units > 0);
+        assert!(summary.extractor_error_events.iter().any(|event|
+            event.error_debug.contains("unclassified bytes before the first")
+        ));
+    }
+
+    #[test]
     fn diagnostic_finish_reports_incomplete_eof_tail_without_hiding_complete_aus() {
         let data = &truehd::process::EXAMPLE_DATA[..truehd::process::EXAMPLE_DATA.len() - 1];
         let mut processor = TrueHdStreamProcessor::new();
