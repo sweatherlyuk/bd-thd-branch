@@ -666,6 +666,53 @@ mod tests {
     }
 
     #[test]
+    fn demux_report_retains_only_first_and_last_pes_metadata_samples() {
+        let pid = 0x1104;
+        let mut transport = Vec::new();
+        for index in 0..20u64 {
+            let pes = pes_with_pts(1_000 + index, &[index as u8]);
+            transport.extend_from_slice(&packet(pid, (index as u8) & 0x0f, true, &pes));
+        }
+
+        let report = demux_pid_with_events(Cursor::new(transport), pid, 0, |_| Ok(())).unwrap();
+
+        assert_eq!(report.pes_packets, 20);
+        assert_eq!(report.pes_segments.len(), 4);
+        assert_eq!(report.pes_segments_omitted, 16);
+        assert_eq!(report.pts_90khz, vec![1_000, 1_001, 1_018, 1_019]);
+        assert_eq!(report.unwrapped_pts_90khz, vec![1_000, 1_001, 1_018, 1_019]);
+        assert_eq!(report.pts_values_omitted, 16);
+        assert_eq!(report.pes_segments[0].elementary_start, 0);
+        assert_eq!(report.pes_segments[1].elementary_start, 1);
+        assert_eq!(report.pes_segments[2].elementary_start, 18);
+        assert_eq!(report.pes_segments[3].elementary_start, 19);
+    }
+
+    #[test]
+    fn leading_unanchored_packet_evidence_is_bounded_but_totals_remain_exact() {
+        let pid = 0x1105;
+        let mut transport = Vec::new();
+        let mut boundaries = Vec::new();
+        for index in 0..20u64 {
+            if index > 0 { boundaries.push(index * 188); }
+            transport.extend_from_slice(&packet(pid, (index as u8) & 0x0f, false, &[index as u8]));
+        }
+
+        let report = demux_pid_with_events_for_playlist(
+            Cursor::new(transport), &[(0, pid)], 0, &boundaries, |_| Ok(()),
+        ).unwrap();
+
+        assert_eq!(report.leading_unanchored_packets, 20);
+        assert_eq!(report.leading_unanchored_bytes, 20);
+        assert_eq!(report.leading_unanchored_packet_details.len(), 4);
+        assert_eq!(report.leading_unanchored_packet_details_omitted, 16);
+        assert_eq!(report.leading_unanchored_packet_details[0].source_packet_index, 0);
+        assert_eq!(report.leading_unanchored_packet_details[1].source_packet_index, 1);
+        assert_eq!(report.leading_unanchored_packet_details[2].source_packet_index, 18);
+        assert_eq!(report.leading_unanchored_packet_details[3].source_packet_index, 19);
+    }
+
+    #[test]
     fn emits_pes_start_payload_and_end_without_buffering_complete_pes() {
         let pid = 0x1100;
         let elementary = (0..80).map(|value| value as u8).collect::<Vec<_>>();
