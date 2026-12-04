@@ -179,14 +179,22 @@ impl<W: Write> MixedClipStreamWriter<W> {
 
     fn finish_inner(mut self, defer_incomplete_candidate: bool) -> Result<(W, MixedClipStreamIndex)> {
         let deferred_candidate = if defer_incomplete_candidate {
-            let scan = self.scanner.push_bytes(&[]);
+            let scan = if self.ac3_frame_callback.is_some() {
+                self.scanner.push_bytes_with_frame_payloads(&[])
+            } else {
+                self.scanner.push_bytes(&[])
+            };
             self.accept_scan(scan).context("writing filtered TrueHD bytes before deferred AC-3 suffix")?;
             self.scanner.pending_incomplete_candidate()
         } else {
             None
         };
         if deferred_candidate.is_none() {
-            let final_scan = self.scanner.finish();
+            let final_scan = if self.ac3_frame_callback.is_some() {
+                self.scanner.finish_with_frame_payloads()
+            } else {
+                self.scanner.finish()
+            };
             self.accept_scan(final_scan).context("writing final filtered TrueHD suffix")?;
         }
         self.output.flush().context("flushing incremental filtered TrueHD spool")?;
@@ -207,7 +215,11 @@ impl<W: Write> MixedClipStreamWriter<W> {
 impl<W: Write> Write for MixedClipStreamWriter<W> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         if let Some(source) = self.source_output.as_mut() { source.write_all(bytes)?; }
-        let scan = self.scanner.push_bytes(bytes);
+        let scan = if self.ac3_frame_callback.is_some() {
+            self.scanner.push_bytes_with_frame_payloads(bytes)
+        } else {
+            self.scanner.push_bytes(bytes)
+        };
         self.accept_scan(scan)?;
         self.source_len = self.source_len.checked_add(bytes.len())
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "source payload length overflow"))?;

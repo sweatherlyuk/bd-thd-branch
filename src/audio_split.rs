@@ -199,25 +199,37 @@ impl Ac3StreamScanner {
 
     pub fn push_bytes(&mut self, bytes: &[u8]) -> Ac3StreamScanOutput {
         self.pending.extend_from_slice(bytes);
-        self.scan(false, true)
+        self.scan(false, true, false)
+    }
+
+    /// As `push_bytes`, but also returns the complete compressed bytes for each
+    /// CRC-valid AC-3 frame. The returned payloads are bounded by this push.
+    pub fn push_bytes_with_frame_payloads(&mut self, bytes: &[u8]) -> Ac3StreamScanOutput {
+        self.pending.extend_from_slice(bytes);
+        self.scan(false, true, true)
     }
 
     /// Classification-only path for streaming sinks that do not need copied
     /// non-AC-3 payload runs. This avoids copying every demux chunk a second time.
     pub fn push_candidates(&mut self, bytes: &[u8]) -> Ac3StreamScanOutput {
         self.pending.extend_from_slice(bytes);
-        self.scan(false, false)
+        self.scan(false, false, false)
     }
 
     /// Mark the logical stream EOF. Any truncated syncframe candidate is
     /// surfaced as incomplete and its bytes remain in the payload output.
     pub fn finish(&mut self) -> Ac3StreamScanOutput {
-        self.scan(true, true)
+        self.scan(true, true, false)
+    }
+
+    /// Finish and also return any complete CRC-valid AC-3 frame payloads.
+    pub fn finish_with_frame_payloads(&mut self) -> Ac3StreamScanOutput {
+        self.scan(true, true, true)
     }
 
     /// Finish classification without materialising payload-run copies.
     pub fn finish_candidates(&mut self) -> Ac3StreamScanOutput {
-        self.scan(true, false)
+        self.scan(true, false, false)
     }
 
     /// Describe a recognised AC-3 frame whose header is present but whose
@@ -244,7 +256,7 @@ impl Ac3StreamScanner {
         })
     }
 
-    fn scan(&mut self, eof: bool, emit_payload: bool) -> Ac3StreamScanOutput {
+    fn scan(&mut self, eof: bool, emit_payload: bool, emit_frame_payloads: bool) -> Ac3StreamScanOutput {
         let mut output = Ac3StreamScanOutput::default();
         let mut cursor = 0usize;
         let mut pos = 0usize;
@@ -283,7 +295,9 @@ impl Ac3StreamScanner {
             };
             output.candidates.push(candidate.clone());
             if candidate.crc_valid() {
-                output.ac3_frame_payloads.push((candidate.clone(), self.pending[pos..end].to_vec()));
+                if emit_frame_payloads {
+                    output.ac3_frame_payloads.push((candidate.clone(), self.pending[pos..end].to_vec()));
+                }
                 if emit_payload && cursor < pos {
                     output.payload_runs.push((
                         self.pending_offset.saturating_add(cursor as u64),
@@ -703,7 +717,7 @@ mod ac3_stream_scanner_tests {
         let frame = valid_frame();
         input.extend_from_slice(&frame);
         let mut scanner = Ac3StreamScanner::new();
-        let output = scanner.push_bytes(&input);
+        let output = scanner.push_bytes_with_frame_payloads(&input);
         assert_eq!(output.ac3_frame_payloads.len(), 1);
         assert_eq!(output.ac3_frame_payloads[0].0.offset, 19);
         assert_eq!(output.ac3_frame_payloads[0].1, frame);
