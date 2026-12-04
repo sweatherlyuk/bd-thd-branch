@@ -1669,7 +1669,7 @@ fn build_truehd_pcm_boundary_diagnostics(
             let same_unit = boundary_is_same_presentation_unit(
                 timelines,
                 out_idx,
-                timelines.get(out_idx).map(|item| item.frames.len().saturating_sub(1)).unwrap_or(0),
+                timelines.get(out_idx).map(|item| item.frame_count.saturating_sub(1)).unwrap_or(0),
                 in_idx,
                 0,
             );
