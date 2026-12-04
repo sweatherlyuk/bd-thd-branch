@@ -144,6 +144,14 @@ struct PlaylistDiagnosticCapture {
     audio_timing_writer: Option<BufWriter<fs::File>>,
 }
 
+fn should_record_pes_timestamp_anchor(pts_90khz: Option<u64>, pts_unwrapped_90khz: Option<i64>) -> bool {
+    pts_90khz.is_some() || pts_unwrapped_90khz.is_some()
+}
+
+fn should_record_frame_drop(decision: &FrameSelectionDecision) -> bool {
+    decision.disposition == FrameDisposition::Dropped
+}
+
 impl PlaylistDiagnosticCapture {
     fn new(items: &[DiscPlayItemReport], provenance_path: &Path, timing_path: Option<&Path>, include_truehd_internal_timing: bool) -> Result<Self> {
         let mut source_ranges = Vec::with_capacity(items.len());
@@ -231,7 +239,7 @@ impl PlaylistDiagnosticCapture {
                 // Timestamp-bearing PES starts are useful timing anchors.
                 // Payload callbacks can occur once per TS packet and must not
                 // be expanded into millions of low-value JSON records.
-                if pts_90khz.is_some() || pts_unwrapped_90khz.is_some() {
+                if should_record_pes_timestamp_anchor(pts_90khz, pts_unwrapped_90khz) {
                     let value = serde_json::json!({
                         "event": "pes_timestamp_anchor",
                         "pes_index": index,
@@ -703,7 +711,7 @@ impl PlaylistDiagnosticCapture {
         }
         // Kept frames are the normal case and do not need provenance rows.
         // Branch timing/PCM reports already retain a bounded window around joins.
-        if decision.disposition == FrameDisposition::Dropped {
+        if should_record_frame_drop(decision) {
             let codec = match decision.codec {
                 StreamCodec::TrueHd => "TrueHD",
                 StreamCodec::Ac3 => "AC-3",
@@ -791,6 +799,27 @@ impl PlaylistFrameObserver for PlaylistDiagnosticObserver {
 #[cfg(test)]
 mod playlist_diagnostic_capture_tests {
     use super::*;
+
+    #[test]
+    fn provenance_records_only_timestamped_pes_starts() {
+        assert!(!should_record_pes_timestamp_anchor(None, None));
+        assert!(should_record_pes_timestamp_anchor(Some(90_000), None));
+        assert!(should_record_pes_timestamp_anchor(None, Some(90_000)));
+    }
+
+    #[test]
+    fn provenance_records_dropped_frames_but_not_kept_frames() {
+        let mut decision = FrameSelectionDecision {
+            codec: StreamCodec::TrueHd,
+            play_item_index: 1,
+            source_offset: 1234,
+            disposition: FrameDisposition::Kept,
+            reason: "kept",
+        };
+        assert!(!should_record_frame_drop(&decision));
+        decision.disposition = FrameDisposition::Dropped;
+        assert!(should_record_frame_drop(&decision));
+    }
 
     #[test]
     fn first_two_pcm_edge_indices_start_after_any_untrimmed_candidates() {
