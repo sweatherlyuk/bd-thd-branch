@@ -131,8 +131,10 @@ fn run()->Result<()> {
             ).with_context(||format!("diagnosing playlist {}",playlist.display()))?;
             println!("Playlist: {}",playlist.display());
             println!("PlayItems: {}",report.play_item_count);
-            println!("TrueHD access units: {}",report.truehd_access_unit_count);
-            println!("AC-3 frames: {}",report.ac3_frame_count);
+            println!("TrueHD access units extracted before MPLS IN/OUT trimming: {}",report.truehd_access_unit_count);
+            println!("TrueHD access units retained after MPLS IN/OUT trimming: {}",report.truehd_trimmed_access_unit_count);
+            println!("AC-3 frames extracted before MPLS IN/OUT trimming: {}",report.ac3_frame_count);
+            println!("AC-3 frames retained after MPLS IN/OUT trimming: {}",report.ac3_trimmed_frame_count);
             println!("PCM-matching duplicate TrueHD AUs selected for removal: {}",report.duplicate_truehd_aus_removed);
             println!("PCM-matching duplicate AC-3 frames selected for removal: {}",report.duplicate_ac3_frames_removed);
             println!("TrueHD extractor/parse/decode errors: {}/{}/{}",
@@ -144,14 +146,27 @@ fn run()->Result<()> {
                 .map(|row| row.truehd_access_units_overlapping_prefix).sum();
             let prefix_bytes_before_first_au: usize = report.pusi_prefix_play_items.iter()
                 .filter_map(|row| row.prefix_bytes_before_first_truehd_au).sum();
-            println!("Leading PUSI=0 payload: {} bytes across {} PlayItems; {} TrueHD AUs overlap those prefixes; {} prefix bytes precede the first complete AU",
+            println!("Leading unanchored PUSI=0 payload (no active PES): {} bytes across {} PlayItems; {} TrueHD AUs overlap those prefixes; {} prefix bytes precede the first complete AU",
                 prefix_bytes,
                 report.pusi_prefix_play_items.iter()
                     .filter(|row| row.leading_unanchored_bytes > 0).count(),
                 prefix_aus,
                 prefix_bytes_before_first_au);
+            let continued_pes_bytes: usize = report.pusi_prefix_play_items.iter()
+                .map(|row| row.pes_started_in_previous_play_item_payload_bytes).sum();
+            let continued_pes_packets: usize = report.pusi_prefix_play_items.iter()
+                .map(|row| row.pes_started_in_previous_play_item_payload_packets).sum();
+            println!("PES payload continued from an earlier PlayItem: {} bytes in {} TS payload packets",
+                continued_pes_bytes, continued_pes_packets);
+            println!("Frames crossing PlayItem / physical M2TS boundaries (TrueHD): {} / {}",
+                report.truehd_frame_provenance.frames_crossing_play_item_boundaries,
+                report.truehd_frame_provenance.frames_crossing_physical_m2ts_boundaries);
+            println!("Frames crossing PlayItem / physical M2TS boundaries (AC-3): {} / {}",
+                report.ac3_frame_provenance.frames_crossing_play_item_boundaries,
+                report.ac3_frame_provenance.frames_crossing_physical_m2ts_boundaries);
             println!("Timing reports: {}",output_dir.display());
-            println!("PUSI prefix: {}, {}",report.pusi_prefix_json,report.pusi_prefix_csv);
+            println!("PUSI/PES continuation: {}, {}",report.pusi_prefix_json,report.pusi_prefix_csv);
+            println!("Frame provenance: {}",report.frame_provenance_json);
             println!("Video: {}, {}",report.video_timing_json,report.video_timing_boundaries_csv);
             println!("Audio timing summary: {}",report.audio_timing_json);
             if !report.audio_timing_csv.is_empty() { println!("Full audio timing CSV: {}",report.audio_timing_csv); }
