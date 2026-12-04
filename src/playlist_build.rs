@@ -146,6 +146,8 @@ pub struct TrueHdPcmBoundaryDiagnostic {
     pub incoming_clip_id: String,
     pub outgoing_selected_frame_index: Option<usize>,
     pub incoming_selected_frame_index: Option<usize>,
+    pub outgoing_playlist_pts_90khz_subticks: Option<i64>,
+    pub incoming_playlist_pts_90khz_subticks: Option<i64>,
     pub sample_rate_hz: Option<u32>,
     pub channel_count: Option<usize>,
     pub sample_window_per_side: usize,
@@ -359,6 +361,9 @@ pub struct Ac3PcmBoundaryDiagnostic {
     pub connection_condition: u8,
     pub outgoing_frame_index: usize,
     pub incoming_frame_index: usize,
+    pub outgoing_playlist_pts_90khz_subticks: Option<i64>,
+    pub incoming_playlist_pts_90khz_subticks: Option<i64>,
+    pub comparison_status: String,
     pub sample_rate_hz: Option<u32>,
     pub channel_count: Option<usize>,
     pub decoded_samples_per_channel: Option<usize>,
@@ -509,11 +514,14 @@ fn apply_ac3_pcm_duplicate_selection(
     }
     for connection in &mut plan.connections {
         connection.selection = None;
-        if connection.connection_condition != 5 { continue; }
+        if !matches!(connection.connection_condition, 5 | 6) { continue; }
         let out_index = connection.outgoing_play_item.saturating_sub(1);
         let in_index = connection.incoming_play_item.saturating_sub(1);
         let Some(out_frame_index) = timelines.get(out_index).and_then(|item| item.frames.len().checked_sub(1)) else { continue };
         if timelines.get(in_index).is_none_or(|item| item.frames.is_empty()) { continue; }
+        if !boundary_has_distinct_presentation_pts(timelines, out_index, out_frame_index, in_index, 0) {
+            continue;
+        }
         let Some(out_edge) = ac3_pcm_edge_for_frame(timelines, edges, out_index, out_frame_index) else { continue };
         let Some(in_edge) = ac3_pcm_edge_for_frame(timelines, edges, in_index, 0) else { continue };
         if ac3_pcm_duplicate_match(out_edge, in_edge) {
@@ -567,12 +575,19 @@ fn build_ac3_pcm_boundary_diagnostics(
         let out_timeline = timelines.get(out_idx);
         let in_timeline = timelines.get(in_idx);
         let out_frame_index = out_timeline.map(|timeline| timeline.frames.len().saturating_sub(1)).unwrap_or(0);
+        let incoming_frame_index = 0usize;
+        let presentation_pts = boundary_presentation_pts(timelines, out_idx, out_frame_index, in_idx, incoming_frame_index);
+        let distinct_pts = presentation_pts.is_some_and(|(out_pts, in_pts)| out_pts != in_pts);
         let out_edge = ac3_pcm_edge_for_frame(timelines, edges, out_idx, out_frame_index);
-        let in_edge = ac3_pcm_edge_for_frame(timelines, edges, in_idx, 0);
-        let comparison = out_edge.zip(in_edge).and_then(|(out, input)| ac3_pcm_comparison(out, input));
+        let in_edge = ac3_pcm_edge_for_frame(timelines, edges, in_idx, incoming_frame_index);
+        let comparison = if distinct_pts {
+            out_edge.zip(in_edge).and_then(|(out, input)| ac3_pcm_comparison(out, input))
+        } else {
+            None
+        };
         let duplicate_match = comparison.map(|(rms, corr)| rms < 0.001 && corr > 0.999).unwrap_or(false);
-        let decision = if connection.connection_condition != 5 {
-            "preserve_cc6".to_string()
+        let decision = if !distinct_pts {
+            "same_presentation_unit_no_pcm_comparison".to_string()
         } else if duplicate_match {
             "drop_outgoing_last".to_string()
         } else if comparison.is_some() {
@@ -580,7 +595,14 @@ fn build_ac3_pcm_boundary_diagnostics(
         } else {
             "keep_both_pcm_unavailable".to_string()
         };
-        let status = if comparison.is_some() { "compared" } else { "pcm_unavailable" };
+        let comparison_status = if !distinct_pts {
+            "same_presentation_pts_not_compared"
+        } else if comparison.is_some() {
+            "compared"
+        } else {
+            "pcm_unavailable"
+        }.to_string();
+        let status = comparison_status.clone();
         Ac3PcmBoundaryDiagnostic {
             outgoing_play_item: connection.outgoing_play_item,
             incoming_play_item: connection.incoming_play_item,
@@ -588,7 +610,10 @@ fn build_ac3_pcm_boundary_diagnostics(
             incoming_clip_id: in_timeline.map(|value| value.clip_id.clone()).unwrap_or_default(),
             connection_condition: connection.connection_condition,
             outgoing_frame_index: out_frame_index,
-            incoming_frame_index: 0,
+            incoming_frame_index,
+            outgoing_playlist_pts_90khz_subticks: presentation_pts.map(|value| value.0),
+            incoming_playlist_pts_90khz_subticks: presentation_pts.map(|value| value.1),
+            comparison_status,
             sample_rate_hz: out_edge.map(|value| value.sample_rate_hz),
             channel_count: out_edge.map(|value| value.channel_count),
             decoded_samples_per_channel: out_edge.and_then(|value| value.pcm_channels.first().map(Vec::len)),
@@ -710,6 +735,33 @@ fn write_audio_timing_csv(
     }
     writer.flush().with_context(|| format!("flushing {}", path.display()))?;
     Ok(())
+}
+
+/// The outgoing final frame and incoming first frame are consecutive boundary
+/// candidates. Compare their PCM only when their playlist-mapped PTS values
+/// differ; equal PTS means the two PlayItem views refer to one presentation unit.
+fn boundary_presentation_pts(
+    timelines: &[crate::PlayItemAudioTimeline],
+    outgoing_item: usize,
+    outgoing_frame: usize,
+    incoming_item: usize,
+    incoming_frame: usize,
+) -> Option<(i64, i64)> {
+    Some((
+        crate::mkv_timecodes::playlist_pts(timelines, outgoing_item, outgoing_frame).ok()?,
+        crate::mkv_timecodes::playlist_pts(timelines, incoming_item, incoming_frame).ok()?,
+    ))
+}
+
+fn boundary_has_distinct_presentation_pts(
+    timelines: &[crate::PlayItemAudioTimeline],
+    outgoing_item: usize,
+    outgoing_frame: usize,
+    incoming_item: usize,
+    incoming_frame: usize,
+) -> bool {
+    boundary_presentation_pts(timelines, outgoing_item, outgoing_frame, incoming_item, incoming_frame)
+        .is_some_and(|(outgoing, incoming)| outgoing != incoming)
 }
 
 fn pcm_edge_for_frame<'a>(
@@ -838,7 +890,7 @@ fn apply_pcm_duplicate_selection(
     }
     for connection in &mut plan.connections {
         connection.selection = None;
-        if connection.connection_condition != 5 { continue; }
+        if !matches!(connection.connection_condition, 5 | 6) { continue; }
         let out_index = connection.outgoing_play_item.saturating_sub(1);
         let in_index = connection.incoming_play_item.saturating_sub(1);
         let Some(out_timeline) = timelines.get(out_index) else { continue };
@@ -847,7 +899,10 @@ fn apply_pcm_duplicate_selection(
         if in_timeline.frames.is_empty() { continue; }
         let out_frame = &out_timeline.frames[out_frame_index];
         let in_frame = &in_timeline.frames[0];
-        let Some(out_edge) = pcm_edge_for_frame(timelines, edges, out_index, out_frame_index) else { continue };
+        if !boundary_has_distinct_presentation_pts(timelines, out_index, out_frame_index, in_index, 0) {
+            continue;
+        }
+        let Some(out_edge> = pcm_edge_for_frame(timelines, edges, out_index, out_frame_index) else { continue };
         let Some(in_edge) = pcm_edge_for_frame(timelines, edges, in_index, 0) else { continue };
         if !pcm_duplicate_match(out_edge, in_edge) { continue; }
 
@@ -949,6 +1004,12 @@ fn build_truehd_pcm_boundary_diagnostics(
         let in_frame_idx = in_selection.and_then(|selection| selection.selected_frame_indices.first()).copied();
         let outgoing = out_frame_idx.and_then(|index| pcm_edge_for_frame(timelines, edges, out_idx, index));
         let incoming = in_frame_idx.and_then(|index| pcm_edge_for_frame(timelines, edges, in_idx, index));
+        let presentation_pts = match (out_frame_idx, in_frame_idx) {
+            (Some(out_index), Some(in_index)) =>
+                boundary_presentation_pts(timelines, out_idx, out_index, in_idx, in_index),
+            _ => None,
+        };
+        let distinct_pts = presentation_pts.is_some_and(|(out_pts, in_pts)| out_pts != in_pts);
         let outgoing_last_two_aus = timelines.get(out_idx).map(|timeline| {
             pcm_au_diagnostics_for_indices(
                 timeline,
@@ -977,7 +1038,10 @@ fn build_truehd_pcm_boundary_diagnostics(
         let mut local_count = 0usize;
         let mut status = "pcm_unavailable".to_string();
 
-        if let (Some(out), Some(input)) = (outgoing, incoming) {
+        if let (Some(out), Some(input)) = (
+            outgoing.filter(|_| distinct_pts),
+            incoming.filter(|_| distinct_pts),
+        ) {
             if out.sample_rate_hz.is_some() && out.sample_rate_hz == input.sample_rate_hz
                 && out.channel_count.is_some() && out.channel_count == input.channel_count
                 && out.last_sample.is_some() && input.first_sample.is_some()
@@ -1007,6 +1071,8 @@ fn build_truehd_pcm_boundary_diagnostics(
             } else {
                 status = "pcm_format_mismatch_or_empty_summary".to_string();
             }
+        } else if !distinct_pts {
+            status = "same_presentation_unit_not_compared".to_string();
         }
         let seam_rms = (seam_count > 0).then(|| (seam_squares / seam_count as f64).sqrt());
         let local_rms = (local_count > 0).then(|| (local_squares / local_count as f64).sqrt());
@@ -1021,6 +1087,8 @@ fn build_truehd_pcm_boundary_diagnostics(
             incoming_clip_id: timelines.get(in_idx).map(|t| t.clip_id.clone()).unwrap_or_default(),
             outgoing_selected_frame_index: out_frame_idx,
             incoming_selected_frame_index: in_frame_idx,
+            outgoing_playlist_pts_90khz_subticks: presentation_pts.map(|value| value.0),
+            incoming_playlist_pts_90khz_subticks: presentation_pts.map(|value| value.1),
             sample_rate_hz,
             channel_count,
             sample_window_per_side: 16,
@@ -1081,9 +1149,9 @@ fn build_truehd_branch_timing_diagnostics(
         let incoming_selected = plan.play_items[incoming_index]
             .selected_frame_indices.contains(&0);
         let decision = match (outgoing_selected, incoming_selected, connection.connection_condition) {
-            (false, true, 5) => "dropped_outgoing_pcm_duplicate",
-            (true, false, 5) => "dropped_incoming_pcm_duplicate",
-            (true, true, 5) => "retained_both_no_safe_pcm_duplicate_removal",
+            (false, true, 5 | 6) => "dropped_outgoing_pcm_duplicate",
+            (true, false, 5 | 6) => "dropped_incoming_pcm_duplicate",
+            (true, true, 5 | 6) => "retained_both_no_safe_pcm_duplicate_removal",
             (_, _, _) => "not_a_seamless_connection; retained_boundary_access_units",
         }.to_string();
 
@@ -2476,6 +2544,25 @@ mod pcm_duplicate_selection_tests {
         let removed = apply_pcm_duplicate_selection(&timelines, &edges, &ranges, &mut plan).unwrap();
         assert_eq!(removed, 0);
     }
+
+    #[test]
+    fn applies_pcm_duplicate_selection_to_cc6_when_pts_are_distinct() {
+        let (mut timelines, edges, ranges, mut plan) = fixture(false, true);
+        timelines[1].connection_condition = Some(6);
+        plan.connections[0].connection_condition = 6;
+        let removed = apply_pcm_duplicate_selection(&timelines, &edges, &ranges, &mut plan).unwrap();
+        assert_eq!(removed, 1);
+        assert_eq!(plan.play_items[0].dropped_frame_indices, vec![1]);
+    }
+
+    #[test]
+    fn does_not_compare_two_views_of_the_same_presentation_unit() {
+        let (mut timelines, edges, ranges, mut plan) = fixture(false, false);
+        timelines[1].frames[0].pts_90khz_subticks = -125 * PTS_SUBTICKS_PER_TICK;
+        let removed = apply_pcm_duplicate_selection(&timelines, &edges, &ranges, &mut plan).unwrap();
+        assert_eq!(removed, 0);
+        assert!(plan.play_items[0].dropped_frame_indices.is_empty());
+    }
 }
 
 #[cfg(test)]
@@ -2539,21 +2626,36 @@ mod ac3_pcm_duplicate_tests {
     }
 
     #[test]
-    fn preserves_ac3_frames_when_pcm_differs_or_connection_is_cc6() {
+    fn preserves_ac3_frames_when_pcm_differs() {
         let a = timeline("00001", 1, 5, 100);
-        let mut b = timeline("00002", 2, 5, 500);
+        let b = timeline("00002", 2, 5, 500);
         let left: Vec<f32> = (0..256).map(|i| ((i as f32) * 0.071).sin()).collect();
         let right: Vec<f32> = (0..256).map(|i| ((i as f32) * 0.113).cos()).collect();
         let edges = vec![vec![edge(228, left)], vec![edge(500, right)]];
         let mut plan = initial_pcm_selection_plan(&[a.clone(), b.clone()]).unwrap();
         assert_eq!(apply_ac3_pcm_duplicate_selection(&[a.clone(), b.clone()], &edges, &mut plan).unwrap(), 0);
         assert!(plan.play_items[0].dropped_frame_indices.is_empty());
+    }
 
-        b.connection_condition = Some(6);
-        let edges = vec![
-            vec![edge(228, vec![0.0, 1.0, 0.0, -1.0])],
-            vec![edge(500, vec![0.0, 1.0, 0.0, -1.0])],
-        ];
+    #[test]
+    fn applies_pcm_duplicate_selection_to_cc6_when_pts_are_distinct() {
+        let a = timeline("00001", 1, 5, 100);
+        let b = timeline("00002", 2, 6, 500);
+        let samples: Vec<f32> = (0..256).map(|i| ((i as f32) * 0.071).sin()).collect();
+        let edges = vec![vec![edge(228, samples.clone())], vec![edge(500, samples)]];
+        let mut plan = initial_pcm_selection_plan(&[a.clone(), b.clone()]).unwrap();
+        assert_eq!(apply_ac3_pcm_duplicate_selection(&[a, b], &edges, &mut plan).unwrap(), 1);
+        assert_eq!(plan.play_items[0].dropped_frame_indices, vec![1]);
+    }
+
+    #[test]
+    fn does_not_compare_ac3_views_with_the_same_presentation_pts() {
+        let a = timeline("00001", 1, 5, 100);
+        let mut b = timeline("00002", 2, 6, 500);
+        b.frames[0].pts_90khz_subticks = -25 * PTS_SUBTICKS_PER_TICK;
+        b.frames[1].pts_90khz_subticks = 1_975 * PTS_SUBTICKS_PER_TICK;
+        let samples: Vec<f32> = (0..256).map(|i| ((i as f32) * 0.071).sin()).collect();
+        let edges = vec![vec![edge(228, samples.clone())], vec![edge(500, samples)]];
         let mut plan = initial_pcm_selection_plan(&[a.clone(), b.clone()]).unwrap();
         assert_eq!(apply_ac3_pcm_duplicate_selection(&[a, b], &edges, &mut plan).unwrap(), 0);
         assert!(plan.play_items[0].dropped_frame_indices.is_empty());
