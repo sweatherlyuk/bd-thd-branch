@@ -184,6 +184,31 @@ pub struct InterleavedFrameSink<W: Write> {
     shared: Rc<RefCell<InterleavedFrameMergeWriter<W>>>,
 }
 
+pub(crate) struct InterleavedFrameMergeHandle<W: Write> {
+    shared: Rc<RefCell<InterleavedFrameMergeWriter<W>>>,
+}
+
+impl<W: Write> InterleavedFrameSink<W> {
+    pub(crate) fn pair(writer: W) -> (Self, Self, InterleavedFrameMergeHandle<W>) {
+        let shared = Rc::new(RefCell::new(InterleavedFrameMergeWriter::new(writer)));
+        (
+            Self { shared: Rc::clone(&shared) },
+            Self { shared: Rc::clone(&shared) },
+            InterleavedFrameMergeHandle { shared },
+        )
+    }
+}
+
+impl<W: Write> InterleavedFrameMergeHandle<W> {
+    pub(crate) fn finish(self) -> Result<(InterleavedStreamMergeReport, W)> {
+        let mut merge = Rc::try_unwrap(self.shared)
+            .map_err(|_| anyhow::anyhow!("interleaved codec writers still hold merge references"))?
+            .into_inner();
+        let report = merge.finish()?;
+        Ok((report, merge.writer))
+    }
+}
+
 impl<W: Write> PlaylistFrameSink for InterleavedFrameSink<W> {
     fn write_frame(&mut self, frame: StreamFrame) -> Result<()> {
         self.shared.borrow_mut().push(frame)
