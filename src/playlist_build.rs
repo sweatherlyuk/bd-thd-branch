@@ -19,19 +19,6 @@ use crate::{
 };
 
 
-/// Collects the exact decisions emitted by the shared streaming selector.
-/// The shared Rc lets the completed runner return its events without retaining
-/// any frame payload or PCM outside the callback.
-#[derive(Clone)]
-struct PlaylistDecisionObserver(Rc<RefCell<Vec<FrameSelectionDecision>>>);
-
-impl PlaylistFrameObserver for PlaylistDecisionObserver {
-    fn on_selection_decision(&mut self, decision: &FrameSelectionDecision) -> Result<()> {
-        self.0.borrow_mut().push(decision.clone());
-        Ok(())
-    }
-}
-
 /// Apply decisions from PlaylistStreamWriter to the compact legacy diagnostic
 /// timeline. This does not re-run PCM matching: source offset + PlayItem index
 /// identify the exact frame that the authoritative selector kept or dropped.
@@ -2592,7 +2579,6 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
                     in_time_45khz: item.in_time_45khz,
                     out_time_45khz: item.out_time_45khz,
                     frame_count: 0,
-                    frame_count: 0,
                     frames: Vec::new(),
                 });
             }
@@ -2946,7 +2932,7 @@ mod output_validation_tests {
         incoming.play_item_index = Some(2);
         incoming.in_time_45khz = 0;
         incoming.out_time_45khz = 10;
-        incoming.frame_at(0).context("missing incoming first boundary frame")?.pts_90khz_subticks = 0;
+        incoming.frames[0].pts_90khz_subticks = 0;
         incoming.frames[1].pts_90khz_subticks = 10 * PTS_SUBTICKS_PER_TICK;
         for frame in &mut incoming.frames {
             frame.duration_90khz_subticks = 10 * PTS_SUBTICKS_PER_TICK;

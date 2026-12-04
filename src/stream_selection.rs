@@ -12,7 +12,8 @@ use crate::{
     Ac3Candidate, FrameProvenance, TrueHdAccessUnit,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum StreamCodec {
     TrueHd,
     Ac3,
@@ -365,13 +366,14 @@ impl StreamFrame {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FrameDisposition {
     Kept,
     Dropped,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct FrameSelectionDecision {
     pub codec: StreamCodec,
     pub play_item_index: usize,
