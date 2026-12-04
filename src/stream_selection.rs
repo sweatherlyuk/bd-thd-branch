@@ -72,6 +72,7 @@ pub struct StreamFrame {
     pub duration_90khz_subticks: Option<i64>,
     /// TrueHD only. Unknown remains None and therefore cannot authorise a drop.
     /// TrueHD AU input clock copied from the parsed syntax; absent for AC-3.
+    pub truehd_filtered_offset: Option<usize>,
     pub truehd_input_timing_16: Option<u16>,
     pub truehd_restart_output_timings: Vec<crate::audio_split::TrueHdRestartTiming>,
     pub parser_branch_advance_samples: Option<usize>,
@@ -145,6 +146,7 @@ impl StreamFrame {
             source_offset: provenance.elementary_start,
             pts_90khz_subticks,
             duration_90khz_subticks: duration,
+            truehd_filtered_offset: Some(au.offset),
             truehd_input_timing_16: au.input_timing_16,
             truehd_restart_output_timings: au.restart_output_timings,
             parser_branch_advance_samples: au.parser_branch_advance_samples,
@@ -188,6 +190,8 @@ impl StreamFrame {
             source_offset: provenance.elementary_start,
             pts_90khz_subticks,
             duration_90khz_subticks: Some(duration),
+            truehd_filtered_offset: None,
+            truehd_filtered_offset: None,
             truehd_input_timing_16: None,
             truehd_restart_output_timings: Vec::new(),
             parser_branch_advance_samples: None,
