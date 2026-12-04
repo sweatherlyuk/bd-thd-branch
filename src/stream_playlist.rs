@@ -71,11 +71,17 @@ struct InterleavedFrameMergeWriter<W: Write> {
     output_bytes: u64,
     max_pending_frames: usize,
     max_pending_payload_bytes: usize,
+    max_pending_frame_limit: usize,
+    max_pending_payload_limit: usize,
     finished: bool,
 }
 
 impl<W: Write> InterleavedFrameMergeWriter<W> {
     fn new(writer: W) -> Self {
+        Self::new_with_limits(writer, MAX_INTERLEAVED_PENDING_FRAMES, MAX_INTERLEAVED_PENDING_PAYLOAD_BYTES)
+    }
+
+    fn new_with_limits(writer: W, max_pending_frame_limit: usize, max_pending_payload_limit: usize) -> Self {
         Self {
             writer,
             pending: Vec::new(),
@@ -87,6 +93,8 @@ impl<W: Write> InterleavedFrameMergeWriter<W> {
             output_bytes: 0,
             max_pending_frames: 0,
             max_pending_payload_bytes: 0,
+            max_pending_frame_limit,
+            max_pending_payload_limit,
             finished: false,
         }
     }
@@ -150,10 +158,10 @@ impl<W: Write> InterleavedFrameMergeWriter<W> {
 
         self.max_pending_frames = self.max_pending_frames.max(self.pending.len());
         self.max_pending_payload_bytes = self.max_pending_payload_bytes.max(self.pending_bytes);
-        ensure!(self.pending.len() <= MAX_INTERLEAVED_PENDING_FRAMES,
-            "interleaved merge exceeded its bounded pending-frame limit ({MAX_INTERLEAVED_PENDING_FRAMES})");
-        ensure!(self.pending_bytes <= MAX_INTERLEAVED_PENDING_PAYLOAD_BYTES,
-            "interleaved merge exceeded its bounded pending-payload limit ({MAX_INTERLEAVED_PENDING_PAYLOAD_BYTES} bytes)");
+        ensure!(self.pending.len() <= self.max_pending_frame_limit,
+            "interleaved merge exceeded its bounded pending-frame limit ({})", self.max_pending_frame_limit);
+        ensure!(self.pending_bytes <= self.max_pending_payload_limit,
+            "interleaved merge exceeded its bounded pending-payload limit ({} bytes)", self.max_pending_payload_limit);
         Ok(())
     }
 
@@ -534,6 +542,74 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn frame(codec: StreamCodec, item: usize, offset: u64, pts: i64, byte: u8) -> StreamFrame {
+        StreamFrame {
+            codec,
+            play_item_index: item,
+            clip_id: format!("clip-{item}"),
+            connection_condition: Some(5),
+            source_offset: offset,
+            pts_90khz_subticks: Some(pts),
+            duration_90khz_subticks: Some(1),
+            major_sync: None,
+            pcm: None,
+            pcm_decode_error: None,
+            provenance: FrameProvenance {
+                elementary_start: offset,
+                elementary_end: offset + 1,
+                ..FrameProvenance::default()
+            },
+            compressed_bytes: vec![byte],
+        }
+    }
+
+    #[test]
+    fn online_merge_matches_global_pts_order_with_one_watermark_per_codec() {
+        let mut merge = InterleavedFrameMergeWriter::new(Vec::new());
+        merge.push(frame(StreamCodec::TrueHd, 1, 0, 100, b'T')).unwrap();
+        merge.push(frame(StreamCodec::TrueHd, 1, 1, 200, b'U')).unwrap();
+        merge.push(frame(StreamCodec::Ac3, 1, 2, 150, b'a')).unwrap();
+        merge.push(frame(StreamCodec::Ac3, 1, 3, 250, b'b')).unwrap();
+        merge.push(frame(StreamCodec::TrueHd, 1, 4, 300, b'V')).unwrap();
+        merge.push(frame(StreamCodec::Ac3, 1, 5, 350, b'c')).unwrap();
+
+        let report = merge.finish().unwrap();
+        assert_eq!(merge.writer, b"TaUbVc");
+        assert_eq!(report.selected_truehd_frame_count, 3);
+        assert_eq!(report.selected_ac3_frame_count, 3);
+        assert_eq!(report.initial_offset_90khz_subticks, 100);
+        assert_eq!(report.output_bytes, 6);
+        assert!(report.max_pending_frames <= 2);
+        assert!(report.max_pending_payload_bytes <= 2);
+    }
+
+    #[test]
+    fn equal_pts_uses_playitem_offset_then_truehd_before_ac3_tie_breaks() {
+        let mut merge = InterleavedFrameMergeWriter::new(Vec::new());
+        merge.push(frame(StreamCodec::Ac3, 2, 20, 100, b'd')).unwrap();
+        merge.push(frame(StreamCodec::TrueHd, 2, 10, 100, b't')).unwrap();
+        merge.push(frame(StreamCodec::Ac3, 1, 30, 100, b'a')).unwrap();
+        merge.push(frame(StreamCodec::TrueHd, 1, 40, 100, b'T')).unwrap();
+        merge.finish().unwrap();
+        assert_eq!(merge.writer, b"atTd");
+    }
+
+    #[test]
+    fn bounded_merge_fails_closed_when_one_codec_runs_too_far_ahead() {
+        let mut merge = InterleavedFrameMergeWriter::new_with_limits(Vec::new(), 1, 1024);
+        merge.push(frame(StreamCodec::TrueHd, 1, 0, 100, b'a')).unwrap();
+        assert!(merge.push(frame(StreamCodec::TrueHd, 1, 1, 200, b'b')).is_err());
+    }
+
+    #[test]
+    fn bounded_merge_fails_closed_on_pending_payload_byte_limit() {
+        let mut merge = InterleavedFrameMergeWriter::new_with_limits(Vec::new(), 10, 3);
+        merge.push(frame(StreamCodec::TrueHd, 1, 0, 100, b'a')).unwrap();
+        let mut large = frame(StreamCodec::TrueHd, 1, 1, 200, b'b');
+        large.compressed_bytes = vec![0; 3];
+        assert!(merge.push(large).is_err());
+    }
 
     fn frame(item: usize, index: usize, raw_pts: i64) -> StreamFrame {
         let clip_id = format!("clip-{item}");
