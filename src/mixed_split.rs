@@ -97,6 +97,15 @@ impl<W: Write> MixedClipStreamWriter<W> {
             self.output.write_all(&bytes)?;
             self.filtered_len = self.filtered_len.checked_add(bytes.len())
                 .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "filtered payload length overflow"))?;
+            if let Some(previous) = self.runs.last_mut() {
+                if previous.original_start.checked_add(previous.length) == Some(original_start)
+                    && previous.filtered_start.checked_add(previous.length) == Some(filtered_start)
+                {
+                    previous.length = previous.length.checked_add(bytes.len())
+                        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "kept-run length overflow"))?;
+                    continue;
+                }
+            }
             self.runs.push(KeptRun { filtered_start, original_start, length: bytes.len() });
         }
         Ok(())
@@ -110,7 +119,7 @@ impl<W: Write> MixedClipStreamWriter<W> {
         if let Some(source) = self.source_output.as_mut() {
             source.flush().context("flushing original elementary-stream spool")?;
         }
-        self.source_output.take();
+        drop(self.source_output.take());
         Ok((self.output, MixedClipStreamIndex {
             source_len: self.source_len,
             filtered_len: self.filtered_len,
@@ -968,7 +977,7 @@ fn split_mixed_clip_from_filtered<R: Read + Seek>(
             };
         let filtered_start = frame.offset as usize;
         let filtered_end = filtered_start
-            .checked_add(frame.source_len)
+            .checked_add(frame.data.len())
             .context("TrueHD AU end overflow")?;
         ensure!(filtered_end <= filtered_len, "TrueHD AU exceeds filtered payload");
         let source_start = original_offset(&runs, filtered_start)
@@ -986,7 +995,7 @@ fn split_mixed_clip_from_filtered<R: Read + Seek>(
         let source_last = original_offset(&runs, filtered_end - 1)
             .context("cannot map TrueHD AU end back to source payload")?;
         ensure!(
-            source_last + 1 - source_start == frame.source_len,
+            source_last + 1 - source_start == frame.data.len(),
             "an AC-3 frame was removed from inside a TrueHD AU; refusing to split"
         );
 
@@ -1138,7 +1147,7 @@ fn split_mixed_clip_from_filtered<R: Read + Seek>(
             };
         }
         let range = TrueHdRange {
-            offset: source_start, length: frame.source_len, major_sync: frame.is_major_sync(),
+            offset: source_start, length: frame.data.len(), major_sync: frame.is_major_sync(),
             input_timing_16, restart_output_timings, parser_branch_advance_samples,
             parser_branch_valid, parser_branch_failed_conditions,
             containing_pes_pts_90khz: pts, containing_pes_unwrapped_pts_90khz: unwrapped_pts,
@@ -1151,7 +1160,7 @@ fn split_mixed_clip_from_filtered<R: Read + Seek>(
             pcm_tail_local_sum_squares, pcm_tail_local_delta_count, pcm_channel_count,
         };
         truehd_timeline_frames.push(TrueHdTimelineFrame {
-            offset: source_start, length: frame.source_len, major_sync: range.major_sync,
+            offset: source_start, length: frame.data.len(), major_sync: range.major_sync,
             containing_pes_pts_90khz: pts, containing_pes_unwrapped_pts_90khz: unwrapped_pts,
             pts_90khz_subticks: None, duration_90khz_subticks: duration,
             pts_provenance: None, pts_anchor_pes_index: None, pts_anchor_elementary_offset: None,
