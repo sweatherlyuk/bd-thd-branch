@@ -233,9 +233,25 @@ where
 /// events. Payload callbacks run while the source packet is being consumed;
 /// no complete PES or elementary-stream spool is required.
 pub fn demux_pid_with_events<R, F>(
+    reader: R,
+    pid: u16,
+    pes_payload_prefix: usize,
+    callback: F,
+) -> Result<DemuxReport>
+where
+    R: Read,
+    F: for<'a> FnMut(PesEvent<'a>) -> Result<()>,
+{
+    demux_pid_with_events_at_boundaries(reader, pid, pes_payload_prefix, &[], callback)
+}
+
+/// Variant used by playlist readers to reset transport continuity accounting at
+/// logical PlayItem changes without finalising an in-flight PES or codec frame.
+pub fn demux_pid_with_events_at_boundaries<R, F>(
     mut reader: R,
     pid: u16,
     pes_payload_prefix: usize,
+    play_item_boundary_offsets: &[u64],
     mut callback: F,
 ) -> Result<DemuxReport>
 where
@@ -268,8 +284,25 @@ where
     let mut seen_pusi = false;
     let mut last_cc = None;
     let mut packet_index = 0u64;
+    let mut next_play_item_boundary = 0usize;
+    ensure!(play_item_boundary_offsets.windows(2).all(|pair| pair[0] < pair[1]),
+        "PlayItem boundary offsets must be strictly increasing");
 
     loop {
+        let packet_start = packet_index.checked_mul(packet_size as u64)
+            .context("transport packet logical offset overflow")?;
+        let previous_packet_start = packet_start.saturating_sub(packet_size as u64);
+        while let Some(boundary) = play_item_boundary_offsets.get(next_play_item_boundary) {
+            if *boundary > packet_start {
+                break;
+            }
+            if *boundary > previous_packet_start {
+                // Reset only the TS continuity-counter expectation. Keep the
+                // PES assembler and codec state alive across this transition.
+                last_cc = None;
+            }
+            next_play_item_boundary += 1;
+        }
         let ts = &packet[sync_offset..sync_offset + 188];
         ensure!(ts[0] == 0x47, "TS sync byte missing at packet {packet_index}");
         let tei = ts[1] & 0x80 != 0;
