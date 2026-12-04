@@ -6,7 +6,7 @@
 
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{cell::RefCell, collections::{HashMap, VecDeque}, fs, io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write}, path::Path, rc::Rc};
+use std::{cell::RefCell, collections::{HashMap, VecDeque}, fs, io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write}, path::Path, rc::Rc};
 
 use crate::{
     ac3_timeline_from_frames, assemble_interleaved_track_to_writer, assemble_selected_track_to_writer, find_ac3_candidates,
@@ -88,9 +88,9 @@ fn apply_stream_selection_decisions(
 
 
 
-#[derive(Default)]
 const MAX_DIAGNOSTIC_FRAME_METADATA: usize = 500_000;
 
+#[derive(Default)]
 struct PlaylistDiagnosticItemCapture {
     truehd_all_frames: usize,
     ac3_all_frames: usize,
@@ -643,7 +643,7 @@ impl PlaylistDiagnosticCapture {
                         containing_pes_unwrapped_pts_90khz: containing.and_then(|value| value.pts_unwrapped_90khz),
                         pts_90khz_subticks: Some(local_pts),
                         duration_90khz_subticks: Some(duration),
-                        pts_provenance,
+                        pts_provenance: pts_provenance.clone(),
                         pts_anchor_pes_index: anchor_pes_index,
                         pts_anchor_elementary_offset: anchor_offset,
                         pts_anchor_unwrapped_90khz: anchor_unwrapped,
