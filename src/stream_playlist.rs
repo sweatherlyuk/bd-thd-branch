@@ -961,4 +961,59 @@ mod tests {
         writer.push_frame(frame(1, 0, 20)).unwrap();
         assert!(writer.push_frame(frame(1, 1, 10)).is_err());
     }
+
+    #[derive(Clone, Default)]
+    struct RecordingObserver {
+        frames: Rc<RefCell<Vec<(usize, u64, usize)>>>,
+        decisions: Rc<RefCell<Vec<(u64, FrameDisposition, String)>>>,
+    }
+
+    impl PlaylistFrameObserver for RecordingObserver {
+        fn on_frame(&mut self, frame: &StreamFrame) -> Result<()> {
+            self.frames.borrow_mut().push((
+                frame.play_item_index,
+                frame.source_offset,
+                frame.compressed_bytes.len(),
+            ));
+            Ok(())
+        }
+
+        fn on_selection_decision(&mut self, decision: &FrameSelectionDecision) -> Result<()> {
+            self.decisions.borrow_mut().push((
+                decision.source_offset,
+                decision.disposition,
+                decision.reason.to_string(),
+            ));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn discard_sink_runs_shared_selection_and_observes_candidates_and_decisions() {
+        let observer = RecordingObserver::default();
+        let observed = observer.clone();
+        let mut writer = PlaylistStreamWriter::new(
+            StreamCodec::TrueHd, playlist_items(), DiscardPlaylistFrameSink,
+        ).unwrap();
+        writer.set_observer(observer);
+
+        for item in 1..=2 {
+            for index in 0..=11 {
+                writer.push_frame(frame(item, index, index as i64 * 20)).unwrap();
+            }
+        }
+        let report = writer.finish().unwrap();
+        let sink = writer.into_inner().unwrap();
+
+        let frames = observed.frames.borrow();
+        let decisions = observed.decisions.borrow();
+        assert_eq!(frames.len(), 24, "observer sees all mapped candidates, including OUT-window frames");
+        assert!(frames.iter().any(|(item, offset, _)| *item == 1 && *offset == 10_022));
+        assert_eq!(decisions.len(), 22, "only the 22 frames inside the two playlist windows reach selection");
+        assert!(decisions.iter().all(|(_, disposition, _)| *disposition == FrameDisposition::Kept));
+        assert_eq!(report.selected_frame_count, 22);
+        assert_eq!(report.dropped_frame_count, 0);
+        assert_eq!(report.output_bytes, 44);
+        assert_eq!(sink, DiscardPlaylistFrameSink);
+    }
 }
