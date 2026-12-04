@@ -530,7 +530,7 @@ fn record_extractor_error_event(
     at_logical_eof: bool,
 ) {
     if events.len() >= MAX_EXTRACTOR_ERROR_EVENTS {
-        *omitted = omitted.saturating_add(1);
+        *omitted = (*omitted).saturating_add(1);
         return;
     }
     let last_complete_source_end_offset = last_complete_au_end_offset
@@ -1405,5 +1405,42 @@ mod tests {
         assert_eq!(pcm.len(), 1);
         assert_eq!(pcm[0].frame_index, 0);
         assert_eq!(pcm[0].pcm_samples.as_ref().unwrap()[0][0], 7);
+    }
+}
+
+
+#[cfg(test)]
+mod extractor_error_diagnostic_tests {
+    use super::*;
+
+    #[test]
+    fn extractor_error_event_maps_last_complete_au_back_to_source_offset() {
+        let runs = [KeptRun { filtered_start: 100, original_start: 500, length: 50 }];
+        let mut events = Vec::new();
+        let mut omitted = 0;
+        record_extractor_error_event(
+            &mut events, &mut omitted, "InsufficientData".into(),
+            140, 120, &runs, true,
+        );
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].filtered_input_end_offset, 140);
+        assert_eq!(events[0].last_complete_au_end_offset, 120);
+        assert_eq!(events[0].last_complete_source_end_offset, Some(520));
+        assert!(events[0].at_logical_eof);
+        assert_eq!(omitted, 0);
+    }
+
+    #[test]
+    fn extractor_error_event_collection_is_bounded_and_counts_omissions() {
+        let mut events = Vec::new();
+        let mut omitted = 0;
+        for index in 0..(MAX_EXTRACTOR_ERROR_EVENTS + 3) {
+            record_extractor_error_event(
+                &mut events, &mut omitted, format!("error-{index}"),
+                index, index, &[], false,
+            );
+        }
+        assert_eq!(events.len(), MAX_EXTRACTOR_ERROR_EVENTS);
+        assert_eq!(omitted, 3);
     }
 }
