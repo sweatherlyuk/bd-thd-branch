@@ -28,6 +28,8 @@ pub mod truehd_repair;
 pub mod truehd_internal_timing;
 pub mod fragment_extract;
 pub mod segmented_reader;
+pub mod pes_events;
+pub use pes_events::{demux_pid_with_events, PesEvent, PesSourcePosition};
 pub mod truehd_stream;
 pub use truehd_stream::{TrueHdAccessUnit, TrueHdStreamProcessor, TrueHdStreamSummary};
 pub use segmented_reader::{SegmentedReader, SegmentedSource, SegmentBoundary};
