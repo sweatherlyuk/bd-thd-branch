@@ -81,7 +81,7 @@ impl CurrentPes {
     }
 }
 
-fn unwrap_next_pts_33(raw: u64, previous: Option<(u64, i64)>) -> Result<i64> {
+pub(crate) fn unwrap_next_pts_33(raw: u64, previous: Option<(u64, i64)>) -> Result<i64> {
     let modulus = crate::timing::PTS_MODULUS;
     ensure!(raw < modulus, "PTS value {raw} exceeds the 33-bit clock");
     let unwrapped = match previous {
@@ -351,9 +351,10 @@ where
         elementary_bytes: 0, continuity_errors: 0, transport_errors: 0, demux_error: None,
         leading_unanchored_bytes: 0, leading_unanchored_packets: 0,
         leading_unanchored_elementary_start: None, leading_unanchored_elementary_end: None,
-        leading_unanchored_packet_details: Vec::new(), continuation_unanchored_bytes: 0,
-        continuation_unanchored_packets: 0, pts_90khz: Vec::new(), unwrapped_pts_90khz: Vec::new(),
-        pes_segments: Vec::new(),
+        leading_unanchored_packet_details: Vec::new(), leading_unanchored_packet_details_omitted: 0,
+        continuation_unanchored_bytes: 0, continuation_unanchored_packets: 0,
+        pts_90khz: Vec::new(), unwrapped_pts_90khz: Vec::new(),
+        pes_segments: Vec::new(), pes_segments_omitted: 0, pts_values_omitted: 0,
     };
     let mut current: Option<CurrentPes> = None;
     let mut next_pes_index = 0u64;
@@ -445,16 +446,16 @@ where
                         &mut previous_pts, &mut callback,
                     )?;
                     if pes.started && reported_pes_index != Some(pes.index) {
-                        report.pes_segments.push(PesSegment {
+                        report.record_pes_segment(PesSegment {
                             elementary_start: pes.elementary_start, elementary_end: report.elementary_bytes,
                             pts_90khz: pes.pts, unwrapped_pts_90khz: pes.pts_unwrapped,
                         });
                         report.pes_packets += 1;
                         reported_pes_index = Some(pes.index);
                         if let Some(pts) = pes.pts {
-                            report.pts_90khz.push(pts);
-                            report.unwrapped_pts_90khz.push(
-                                pes.pts_unwrapped.context("PES PTS has no unwrapped value")?,
+                            report.record_pts(
+                                pts,
+                                Some(pes.pts_unwrapped.context("PES PTS has no unwrapped value")?),
                             );
                         }
                     } else if pes.started {
@@ -482,7 +483,7 @@ where
                         report.leading_unanchored_bytes += payload.len();
                         report.leading_unanchored_packets += 1;
                         report.leading_unanchored_elementary_end = Some(report.elementary_bytes);
-                        report.leading_unanchored_packet_details.push(crate::LeadingUnanchoredPacket {
+                        report.record_leading_unanchored_packet(crate::LeadingUnanchoredPacket {
                             source_packet_index: packet_index,
                             source_packet_byte_offset: source.packet_byte_offset,
                             payload_offset_in_packet: source.payload_offset_in_packet,
