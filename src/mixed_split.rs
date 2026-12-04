@@ -1309,6 +1309,28 @@ mod tests {
     }
 
     #[test]
+    fn incremental_writer_preserves_crc_invalid_and_truncated_ac3_candidates() {
+        let mut invalid = valid_ac3_frame();
+        invalid[40] ^= 0x80;
+        let mut source = vec![0x19; 11];
+        source.extend_from_slice(&invalid);
+        let mut writer = MixedClipStreamWriter::new(Vec::new());
+        for chunk in source.chunks(3) { writer.write_all(chunk).unwrap(); }
+        let (filtered, index) = writer.finish().unwrap();
+        assert_eq!(filtered, source);
+        assert_eq!(index.candidates.len(), 1);
+        assert!(!index.candidates[0].crc_valid());
+
+        let truncated = valid_ac3_frame()[..23].to_vec();
+        let mut writer = MixedClipStreamWriter::new(Vec::new());
+        for chunk in truncated.chunks(2) { writer.write_all(chunk).unwrap(); }
+        let (filtered, index) = writer.finish().unwrap();
+        assert_eq!(filtered, truncated);
+        assert_eq!(index.candidates.len(), 1);
+        assert!(!index.candidates[0].complete);
+    }
+
+    #[test]
     fn incremental_writer_retains_original_source_only_in_disk_spool() {
         let source = [vec![0x22; 31], valid_ac3_frame(), vec![0x44; 23]].concat();
         let source_writer = tempfile::tempfile().unwrap();
