@@ -1860,7 +1860,18 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
             split_mixed_clip_for_playitem_bounded(
                 &es, &demux_report.pes_segments, item.in_time_45khz, item.out_time_45khz,
             )
-        }.with_context(|| format!("splitting mixed audio for timing diagnostics on PlayItem {}", item.index))?;
+        }.with_context(|| format!(
+            "splitting mixed audio for timing diagnostics on PlayItem {} (source segments: {}; demuxed {} ES bytes, spool {} bytes; {} PES packets; continuation-unanchored {} bytes in {} packets; leading-unanchored {} bytes in {} packets)",
+            item.index,
+            source_segments.join(" -> "),
+            demux_report.elementary_bytes,
+            es.len(),
+            demux_report.pes_packets,
+            demux_report.continuation_unanchored_bytes,
+            demux_report.continuation_unanchored_packets,
+            demux_report.leading_unanchored_bytes,
+            demux_report.leading_unanchored_packets
+        ))?;
         truehd_access_unit_count += split.report.truehd_timeline_frames.len();
         ac3_frame_count += split.report.ac3_frames.len();
 
