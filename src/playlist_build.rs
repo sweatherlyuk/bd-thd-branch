@@ -1881,7 +1881,7 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
             )
         } else {
             split_mixed_clip_for_playitem_bounded_stream(
-                es_file, &demux_report.pes_segments, item.in_time_45khz, item.out_time_45khz, stream_index,
+                &mut es_file, &demux_report.pes_segments, item.in_time_45khz, item.out_time_45khz, stream_index,
             )
         }.with_context(|| format!(
             "splitting mixed audio for timing diagnostics on PlayItem {} (source segments: {}; demuxed {} ES bytes, spool {} bytes; {} PES packets; continuation-unanchored {} bytes in {} packets; leading-unanchored {} bytes in {} packets)",
