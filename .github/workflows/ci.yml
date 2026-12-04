@@ -1,11 +1,12 @@
 name: CI
 
 on:
-  # Push builds are for the default branch. Feature branches are validated
-  # by pull_request, avoiding duplicate runs for every PR commit.
+  # Run CI for every implementation branch commit as well as the default branch.
+  # PR validation remains enabled to test the proposed merge result.
   push:
-    branches: [main]
+    branches: [main, 'implementation/**']
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
 permissions:
