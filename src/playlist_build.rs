@@ -1808,7 +1808,7 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
             ));
             let es_output = fs::File::create(&es_path)
                 .with_context(|| format!("creating temporary diagnostic payload {}", es_path.display()))?;
-            let mut es_writer = BufWriter::new(es_output);
+            let mut es_writer = crate::mixed_split::MixedClipStreamWriter::new(BufWriter::new(es_output));
 
             // Route selected audio and primary-video packets from one M2TS
             // traversal. Cache the resulting elementary spools for repeated
@@ -1858,13 +1858,13 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
             )
         } else {
             split_mixed_clip_for_playitem_bounded_stream(
-                &es, &demux_report.pes_segments, item.in_time_45khz, item.out_time_45khz, ac3_candidates,
+                es_file, &demux_report.pes_segments, item.in_time_45khz, item.out_time_45khz, stream_index,
             )
         }.with_context(|| format!(
             "splitting mixed audio for timing diagnostics on PlayItem {} (source segments: {}; demuxed {} ES bytes, spool {} bytes; {} PES packets; continuation-unanchored {} bytes in {} packets; leading-unanchored {} bytes in {} packets)",
             item.index,
             source_segments.join(" -> "),
-            demux_report.elementary_bytes,
+            source_payload_len,
             filtered_payload_len,
             demux_report.pes_packets,
             demux_report.continuation_unanchored_bytes,
