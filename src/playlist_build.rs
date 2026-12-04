@@ -489,8 +489,8 @@ impl PlaylistDiagnosticCapture {
 
     fn observe_frame(&mut self, frame: &StreamFrame) -> Result<()> {
         match frame.codec {
-            StreamCodec::TrueHd => record_frame_provenance(&mut self.truehd_frame_provenance, frame)?,
-            StreamCodec::Ac3 => record_frame_provenance(&mut self.ac3_frame_provenance, frame)?,
+            StreamCodec::TrueHd => record_frame_provenance(&mut self.truehd_frame_provenance, frame.compressed_bytes.len(), &frame.provenance)?,
+            StreamCodec::Ac3 => record_frame_provenance(&mut self.ac3_frame_provenance, frame.compressed_bytes.len(), &frame.provenance)?,
         }
         let (item_index, local_offset) = self.local_offset(frame)?;
         let frame_index = match frame.codec {
@@ -811,6 +811,76 @@ impl PlaylistFrameObserver for PlaylistDiagnosticObserver {
 #[cfg(test)]
 mod playlist_diagnostic_capture_tests {
     use super::*;
+
+    #[test]
+    fn frame_provenance_counts_playitem_and_physical_file_crossings_separately() {
+        let make_span = |elementary_start, elementary_end, segment_index, play_item_index, source_byte_start| {
+            crate::PhysicalSourceSpan {
+                elementary_start,
+                elementary_end,
+                segment_index,
+                path: format!("clip-{segment_index}.m2ts"),
+                play_item_index: Some(play_item_index),
+                clip_id: Some(format!("{play_item_index:05}")),
+                source_byte_start,
+                source_byte_end: source_byte_start + (elementary_end - elementary_start),
+            }
+        };
+        let mut summary = FrameProvenanceSummary::default();
+        let across_playitems = crate::FrameProvenance {
+            elementary_start: 0,
+            elementary_end: 12,
+            physical_sources: vec![
+                make_span(0, 5, 0, 1, 100),
+                make_span(5, 12, 1, 2, 200),
+            ],
+            ..crate::FrameProvenance::default()
+        };
+        record_frame_provenance(&mut summary, 12, &across_playitems).unwrap();
+        assert_eq!(summary.frames_observed, 1);
+        assert_eq!(summary.frames_with_complete_physical_coverage, 1);
+        assert_eq!(summary.frames_crossing_play_item_boundaries, 1);
+        assert_eq!(summary.frames_crossing_physical_m2ts_boundaries, 1);
+        assert_eq!(summary.frame_payload_bytes, 12);
+        assert_eq!(summary.source_span_bytes, 12);
+        assert_eq!(summary.physical_source_span_count, 2);
+
+        let same_item_across_files = crate::FrameProvenance {
+            elementary_start: 12,
+            elementary_end: 20,
+            physical_sources: vec![
+                make_span(12, 16, 3, 2, 300),
+                make_span(16, 20, 4, 2, 400),
+            ],
+            ..crate::FrameProvenance::default()
+        };
+        record_frame_provenance(&mut summary, 8, &same_item_across_files).unwrap();
+        assert_eq!(summary.frames_crossing_play_item_boundaries, 1);
+        assert_eq!(summary.frames_crossing_physical_m2ts_boundaries, 2);
+        assert_eq!(summary.frame_payload_bytes, 20);
+        assert_eq!(summary.source_span_bytes, 20);
+    }
+
+    #[test]
+    fn frame_provenance_rejects_missing_or_duplicated_source_bytes() {
+        let mut summary = FrameProvenanceSummary::default();
+        let provenance = crate::FrameProvenance {
+            elementary_start: 0,
+            elementary_end: 8,
+            physical_sources: vec![crate::PhysicalSourceSpan {
+                elementary_start: 0,
+                elementary_end: 7,
+                segment_index: 0,
+                path: "clip.m2ts".into(),
+                play_item_index: Some(1),
+                clip_id: Some("00001".into()),
+                source_byte_start: 100,
+                source_byte_end: 107,
+            }],
+            ..crate::FrameProvenance::default()
+        };
+        assert!(record_frame_provenance(&mut summary, 8, &provenance).is_err());
+    }
 
     #[test]
     fn first_two_pcm_edge_indices_start_after_any_untrimmed_candidates() {
@@ -1413,10 +1483,14 @@ pub struct FrameProvenanceSummary {
     pub physical_source_span_count: usize,
 }
 
-fn record_frame_provenance(summary: &mut FrameProvenanceSummary, frame: &StreamFrame) -> Result<()> {
-    let payload_bytes = u64::try_from(frame.compressed_bytes.len())
+fn record_frame_provenance(
+    summary: &mut FrameProvenanceSummary,
+    payload_length: usize,
+    provenance: &crate::FrameProvenance,
+) -> Result<()> {
+    let payload_bytes = u64::try_from(payload_length)
         .context("frame payload length exceeds u64")?;
-    let spans = &frame.provenance.physical_sources;
+    let spans = &provenance.physical_sources;
     summary.frames_observed = summary.frames_observed.saturating_add(1);
     summary.frame_payload_bytes = summary.frame_payload_bytes.checked_add(payload_bytes)
         .context("frame payload provenance byte total overflow")?;
