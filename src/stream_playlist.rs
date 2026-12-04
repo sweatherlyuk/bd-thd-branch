@@ -606,12 +606,12 @@ mod tests {
     #[test]
     fn online_merge_matches_global_pts_order_with_one_watermark_per_codec() {
         let mut merge = InterleavedFrameMergeWriter::new(Vec::new());
-        merge.push(merge_frame(StreamCodec::TrueHd, 1, 0, 100, b'T')).unwrap();
-        merge.push(frame(StreamCodec::TrueHd, 1, 1, 200, b'U')).unwrap();
-        merge.push(frame(StreamCodec::Ac3, 1, 2, 150, b'a')).unwrap();
-        merge.push(frame(StreamCodec::Ac3, 1, 3, 250, b'b')).unwrap();
-        merge.push(frame(StreamCodec::TrueHd, 1, 4, 300, b'V')).unwrap();
-        merge.push(frame(StreamCodec::Ac3, 1, 5, 350, b'c')).unwrap();
+        merge.push(merge_merge_frame(StreamCodec::TrueHd, 1, 0, 100, b'T')).unwrap();
+        merge.push(merge_frame(StreamCodec::TrueHd, 1, 1, 200, b'U')).unwrap();
+        merge.push(merge_frame(StreamCodec::Ac3, 1, 2, 150, b'a')).unwrap();
+        merge.push(merge_frame(StreamCodec::Ac3, 1, 3, 250, b'b')).unwrap();
+        merge.push(merge_frame(StreamCodec::TrueHd, 1, 4, 300, b'V')).unwrap();
+        merge.push(merge_frame(StreamCodec::Ac3, 1, 5, 350, b'c')).unwrap();
 
         let report = merge.finish().unwrap();
         assert_eq!(merge.writer, b"TaUbVc");
@@ -626,17 +626,17 @@ mod tests {
     #[test]
     fn online_merge_handles_small_pts_regression_at_playitem_boundary() {
         let mut merge = InterleavedFrameMergeWriter::new(Vec::new());
-        merge.push(frame(StreamCodec::TrueHd, 1, 0, 100, b'a')).unwrap();
-        merge.push(frame(StreamCodec::TrueHd, 1, 1, 180, b'b')).unwrap();
-        merge.push(frame(StreamCodec::Ac3, 1, 2, 120, b'c')).unwrap();
-        merge.push(frame(StreamCodec::Ac3, 1, 3, 190, b'd')).unwrap();
+        merge.push(merge_frame(StreamCodec::TrueHd, 1, 0, 100, b'a')).unwrap();
+        merge.push(merge_frame(StreamCodec::TrueHd, 1, 1, 180, b'b')).unwrap();
+        merge.push(merge_frame(StreamCodec::Ac3, 1, 2, 120, b'c')).unwrap();
+        merge.push(merge_frame(StreamCodec::Ac3, 1, 3, 190, b'd')).unwrap();
 
         // The first retained frame of PlayItem 2 may be before its IN point,
         // and therefore slightly earlier than the outgoing PlayItem's tail.
-        merge.push(frame(StreamCodec::TrueHd, 2, 4, 170, b'e')).unwrap();
-        merge.push(frame(StreamCodec::Ac3, 2, 5, 175, b'f')).unwrap();
-        merge.push(frame(StreamCodec::TrueHd, 2, 6, 220, b'g')).unwrap();
-        merge.push(frame(StreamCodec::Ac3, 2, 7, 230, b'h')).unwrap();
+        merge.push(merge_frame(StreamCodec::TrueHd, 2, 4, 170, b'e')).unwrap();
+        merge.push(merge_frame(StreamCodec::Ac3, 2, 5, 175, b'f')).unwrap();
+        merge.push(merge_frame(StreamCodec::TrueHd, 2, 6, 220, b'g')).unwrap();
+        merge.push(merge_frame(StreamCodec::Ac3, 2, 7, 230, b'h')).unwrap();
 
         merge.finish().unwrap();
         assert_eq!(merge.writer, b"acefbdgh");
@@ -645,10 +645,10 @@ mod tests {
     #[test]
     fn equal_pts_uses_playitem_offset_then_truehd_before_ac3_tie_breaks() {
         let mut merge = InterleavedFrameMergeWriter::new(Vec::new());
-        merge.push(frame(StreamCodec::Ac3, 2, 20, 100, b'd')).unwrap();
-        merge.push(frame(StreamCodec::TrueHd, 2, 10, 100, b't')).unwrap();
-        merge.push(frame(StreamCodec::Ac3, 1, 30, 100, b'a')).unwrap();
-        merge.push(frame(StreamCodec::TrueHd, 1, 40, 100, b'T')).unwrap();
+        merge.push(merge_frame(StreamCodec::Ac3, 2, 20, 100, b'd')).unwrap();
+        merge.push(merge_frame(StreamCodec::TrueHd, 2, 10, 100, b't')).unwrap();
+        merge.push(merge_frame(StreamCodec::Ac3, 1, 30, 100, b'a')).unwrap();
+        merge.push(merge_frame(StreamCodec::TrueHd, 1, 40, 100, b'T')).unwrap();
         merge.finish().unwrap();
         assert_eq!(merge.writer, b"aTtd");
     }
@@ -656,15 +656,15 @@ mod tests {
     #[test]
     fn bounded_merge_fails_closed_when_one_codec_runs_too_far_ahead() {
         let mut merge = InterleavedFrameMergeWriter::new_with_limits(Vec::new(), 1, 1024);
-        merge.push(frame(StreamCodec::TrueHd, 1, 0, 100, b'a')).unwrap();
-        assert!(merge.push(frame(StreamCodec::TrueHd, 1, 1, 200, b'b')).is_err());
+        merge.push(merge_frame(StreamCodec::TrueHd, 1, 0, 100, b'a')).unwrap();
+        assert!(merge.push(merge_frame(StreamCodec::TrueHd, 1, 1, 200, b'b')).is_err());
     }
 
     #[test]
     fn bounded_merge_fails_closed_on_pending_payload_byte_limit() {
         let mut merge = InterleavedFrameMergeWriter::new_with_limits(Vec::new(), 10, 3);
-        merge.push(frame(StreamCodec::TrueHd, 1, 0, 100, b'a')).unwrap();
-        let mut large = frame(StreamCodec::TrueHd, 1, 1, 200, b'b');
+        merge.push(merge_frame(StreamCodec::TrueHd, 1, 0, 100, b'a')).unwrap();
+        let mut large = merge_frame(StreamCodec::TrueHd, 1, 1, 200, b'b');
         large.compressed_bytes = vec![0; 3];
         assert!(merge.push(large).is_err());
     }
