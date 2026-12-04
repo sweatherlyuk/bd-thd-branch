@@ -257,7 +257,18 @@ impl<W: Write> InterleavedFrameMergeHandle<W> {
 }
 
 impl<W: Write> PlaylistFrameSink for InterleavedFrameSink<W> {
-    fn write_frame(&mut self, frame: StreamFrame) -> Result<()> {
+    fn write_frame(&mut self, mut frame: StreamFrame) -> Result<()> {
+        // PCM and provenance have already served their purpose in the
+        // codec-specific boundary selector. The interleaver needs only the
+        // ordering key and compressed bytes; release potentially much larger
+        // decoded PCM buffers before retaining a frame in its merge window.
+        frame.clip_id.clear();
+        frame.connection_condition = None;
+        frame.duration_90khz_subticks = None;
+        frame.major_sync = None;
+        frame.pcm = None;
+        frame.pcm_decode_error = None;
+        frame.provenance = FrameProvenance::default();
         self.shared.borrow_mut().push(frame)
     }
 }
@@ -603,6 +614,34 @@ mod tests {
             },
             compressed_bytes: vec![byte],
         }
+    }
+
+    #[test]
+    fn interleaved_sink_releases_pcm_and_provenance_before_pending_merge() {
+        let (mut truehd_sink, _ac3_sink, _handle) =
+            InterleavedFrameSink::pair(Vec::new());
+        let mut pending = merge_frame(StreamCodec::TrueHd, 1, 0, 100, b'x');
+        pending.pcm = Some(crate::PcmFrame {
+            sample_rate_hz: 48_000,
+            channel_count: 2,
+            samples: vec![0.25; 16_384],
+        });
+        pending.provenance.physical_sources.push(crate::PhysicalSourceSpan {
+            elementary_start: 0,
+            elementary_end: 1,
+            segment_index: 0,
+            path: "00001.m2ts".into(),
+            play_item_index: Some(1),
+            clip_id: Some("clip-1".into()),
+            source_byte_start: 0,
+            source_byte_end: 1,
+        });
+        truehd_sink.write_frame(pending).unwrap();
+        let merge = truehd_sink.shared.borrow();
+        assert!(merge.pending[0].pcm.is_none());
+        assert!(merge.pending[0].provenance.physical_sources.is_empty());
+        assert!(merge.pending[0].clip_id.is_empty());
+        assert_eq!(merge.pending_bytes, 1);
     }
 
     #[test]
