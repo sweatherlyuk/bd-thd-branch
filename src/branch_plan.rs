@@ -60,6 +60,29 @@ pub struct PlayItemAudioTimeline {
     pub frames: Vec<PlaylistAudioFrame>,
 }
 
+impl PlayItemAudioTimeline {
+    /// Resolve a presentation-order frame index from either a full timeline or
+    /// the diagnostic first/last-two boundary window.
+    pub fn frame_at(&self, index: usize) -> Option<&PlaylistAudioFrame> {
+        if self.frame_count == self.frames.len() {
+            return self.frames.get(index);
+        }
+        if index >= self.frame_count {
+            return None;
+        }
+        if index < 2 {
+            return self.frames.get(index);
+        }
+        let tail_start = self.frame_count.saturating_sub(2);
+        if index < tail_start {
+            return None;
+        }
+        let retained_tail_start = self.frame_count.min(2);
+        self.frames.get(retained_tail_start + index - tail_start)
+    }
+}
+
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectionPlanEntry {
     pub outgoing_play_item: usize,
