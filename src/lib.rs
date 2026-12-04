@@ -37,7 +37,7 @@ pub use assemble::{
 };
 pub use branch_plan::{ac3_timeline_from_frames, plan_playlist_frames, trim_playitem_timeline, truehd_timeline_from_frames, truehd_timeline_from_compact_frames, PlaylistAudioFrame, PlayItemAudioTimeline, PlaylistFrameSelectionPlan, PlayItemFrameSelection, ConnectionPlanEntry};
 pub use branch::{frame_duration_90khz_subticks, select_connection_frames, AudioFrameTiming, ConnectionSelection, PTS_SUBTICKS_PER_TICK};
-pub use mixed_split::{split_mixed_clip, split_mixed_clip_for_playitem, split_mixed_clip_for_playitem_bounded, split_mixed_clip_for_playitem_diagnostics, MixedClipSplit, MixedClipSplitReport, TrueHdPcmEdgeEvidence};
+pub use mixed_split::{split_mixed_clip, split_mixed_clip_for_playitem, split_mixed_clip_for_playitem_bounded, split_mixed_clip_for_playitem_diagnostics, split_mixed_clip_for_playitem_bounded_stream, split_mixed_clip_for_playitem_diagnostics_stream, MixedClipSplit, MixedClipSplitReport, MixedClipStreamIndex, MixedClipStreamWriter, TrueHdPcmEdgeEvidence};
 pub use timing::{unwrap_pts_33, PTS_MODULUS};
 pub use audio_split::{find_ac3_candidates, inspect_mixed_payload, inspect_mixed_payload_with_pts, parse_ac3_header, Ac3Candidate, Ac3FrameHeader, MixedAudioInspection, TrueHdRange, TrueHdTimelineFrame};
 pub use clpi::{discover_truehd_pids, parse_clpi, truehd_pids, ClpiInfo, ClpiProgram, ClpiStream, ClpiAtcSequence, ClpiStcSequence};
