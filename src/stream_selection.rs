@@ -239,7 +239,7 @@ impl BoundaryFrameQueue {
 
         match self.current_play_item {
             None => {
-                self.current_play_item = Some(incoming_item);
+                self.current_play_item = Some(frame.play_item_index);
                 self.pending = Some(frame);
             }
             Some(current) if frame.play_item_index == current => {
