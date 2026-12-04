@@ -2,8 +2,8 @@
 //!
 //! One frame per codec is retained: the latest frame from the current PlayItem.
 //! When the next PlayItem's first frame arrives, the pair is evaluated and the
-//! outgoing frame is either emitted or dropped. There is no PTS sort and no
-//! same-PTS duplicate inference.
+//! outgoing frame is either emitted or dropped. PTS is diagnostic/timeline
+//! metadata only; it is not a prerequisite for PCM-confirmed boundary removal.
 
 use anyhow::{ensure, Context, Result};
 use std::io::Write;
@@ -425,17 +425,13 @@ impl BoundaryFrameQueue {
                     "streamed PlayItem order moved backwards from {current} to {incoming_item}");
                 let adjacent = incoming_item == current + 1;
                 if let Some(outgoing) = self.pending.take() {
-                    let boundary_condition = frame.connection_condition
-                        .is_some_and(|condition| matches!(condition, 5 | 6));
-                    let pts_pair = outgoing.pts_90khz_subticks.zip(frame.pts_90khz_subticks);
-                    let distinct_pts = pts_pair.is_some_and(|(out_pts, in_pts)| out_pts != in_pts);
-                    let same_presentation_unit = pts_pair.is_some_and(|(out_pts, in_pts)|
-                        out_pts == in_pts
-                            && outgoing.duration_90khz_subticks.is_some()
-                            && outgoing.duration_90khz_subticks == frame.duration_90khz_subticks
-                    );
-                    let comparable_presentation = distinct_pts || same_presentation_unit;
-                    let duplicate = adjacent && boundary_condition && comparable_presentation
+                    // The legacy playlist builder applied PCM duplicate
+                    // selection only for MPLS connection condition 5. PTS and
+                    // duration are deliberately not gates: the compared frames
+                    // are already constrained to the outgoing last frame and
+                    // incoming first frame of adjacent PlayItems.
+                    let boundary_condition = frame.connection_condition == Some(5);
+                    let duplicate = adjacent && boundary_condition
                         && outgoing.pcm.as_ref().zip(frame.pcm.as_ref())
                             .is_some_and(|(a, b)| pcm_duplicate_match(a, b));
 
@@ -443,8 +439,6 @@ impl BoundaryFrameQueue {
                         (false, false, "non_adjacent_playitem_boundary")
                     } else if !boundary_condition {
                         (false, false, "unsupported_or_unknown_connection_condition")
-                    } else if !comparable_presentation {
-                        (false, false, "presentation_pts_and_duration_do_not_identify_same_unit")
                     } else if !duplicate {
                         (false, false, "pcm_duplicate_not_confirmed")
                     } else {
@@ -722,7 +716,7 @@ mod tests {
     }
 
     #[test]
-    fn truehd_drops_outgoing_minor_copy_only_with_distinct_pts_and_pcm_match() {
+    fn truehd_drops_outgoing_minor_copy_with_pcm_match_and_different_pts() {
         let mut queue = BoundaryFrameQueue::new(StreamCodec::TrueHd);
         let mut emitted = Vec::new();
         queue.push(frame(StreamCodec::TrueHd, 0, 0, 10, Some(false), &[1.0, 2.0]), |_| Ok(())).unwrap();
@@ -768,7 +762,7 @@ mod tests {
     }
 
     #[test]
-    fn same_pts_and_duration_allow_duplicate_removal_for_same_presentation_unit() {
+    fn same_pts_and_duration_do_not_block_pcm_confirmed_boundary_removal() {
         let mut queue = BoundaryFrameQueue::new(StreamCodec::TrueHd);
         let mut emitted = Vec::new();
         queue.push(frame(StreamCodec::TrueHd, 0, 0, 10, Some(false), &[1.0, 2.0]), |_| Ok(())).unwrap();
@@ -782,7 +776,7 @@ mod tests {
     }
 
     #[test]
-    fn same_pts_with_different_duration_does_not_authorise_duplicate_removal() {
+    fn same_pts_with_different_duration_still_allows_pcm_confirmed_removal() {
         let mut queue = BoundaryFrameQueue::new(StreamCodec::TrueHd);
         let mut outgoing = frame(StreamCodec::TrueHd, 0, 0, 10, Some(false), &[1.0, 2.0]);
         outgoing.duration_90khz_subticks = Some(2);
@@ -790,8 +784,34 @@ mod tests {
         let mut incoming = frame(StreamCodec::TrueHd, 1, 4, 10, Some(true), &[1.0, 2.0]);
         incoming.duration_90khz_subticks = Some(3);
         let decisions = queue.push(incoming, |_| Ok(())).unwrap();
+        assert_eq!(decisions[0].disposition, FrameDisposition::Dropped);
+        assert_eq!(decisions[0].reason, "drop_outgoing_minor_sync_duplicate");
+    }
+
+    #[test]
+    fn missing_pts_does_not_block_pcm_confirmed_boundary_removal() {
+        let mut queue = BoundaryFrameQueue::new(StreamCodec::Ac3);
+        let mut outgoing = frame(StreamCodec::Ac3, 0, 0, 10, None, &[1.0, 2.0]);
+        outgoing.pts_90khz_subticks = None;
+        outgoing.duration_90khz_subticks = None;
+        queue.push(outgoing, |_| Ok(())).unwrap();
+        let mut incoming = frame(StreamCodec::Ac3, 1, 4, 20, None, &[1.0, 2.0]);
+        incoming.pts_90khz_subticks = None;
+        incoming.duration_90khz_subticks = None;
+        let decisions = queue.push(incoming, |_| Ok(())).unwrap();
+        assert_eq!(decisions[0].disposition, FrameDisposition::Dropped);
+        assert_eq!(decisions[0].reason, "drop_outgoing_confirmed_pcm_duplicate");
+    }
+
+    #[test]
+    fn connection_condition_six_does_not_authorise_boundary_duplicate_removal() {
+        let mut queue = BoundaryFrameQueue::new(StreamCodec::Ac3);
+        queue.push(frame(StreamCodec::Ac3, 0, 0, 10, None, &[1.0, 2.0]), |_| Ok(())).unwrap();
+        let mut incoming = frame(StreamCodec::Ac3, 1, 4, 20, None, &[1.0, 2.0]);
+        incoming.connection_condition = Some(6);
+        let decisions = queue.push(incoming, |_| Ok(())).unwrap();
         assert_eq!(decisions[0].disposition, FrameDisposition::Kept);
-        assert_eq!(decisions[0].reason, "presentation_pts_and_duration_do_not_identify_same_unit");
+        assert_eq!(decisions[0].reason, "unsupported_or_unknown_connection_condition");
     }
 
     #[test]
