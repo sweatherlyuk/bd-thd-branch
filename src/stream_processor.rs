@@ -229,7 +229,7 @@ where
     FA: FnMut(Ac3Candidate, &[u8]) -> Result<()>,
 {
     let mut result = demux_pid_to_mixed_processors(
-        reader, pid, pes_payload_prefix, processor, on_event, on_truehd_au, on_ac3_frame,
+        &mut *reader, pid, pes_payload_prefix, processor, on_event, on_truehd_au, on_ac3_frame,
     )?;
     result.0.source_segment_boundaries = reader.segment_boundaries().to_vec();
     Ok(result)
