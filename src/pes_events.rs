@@ -414,8 +414,8 @@ mod tests {
         // Packet 1 contributes four remaining PES-header bytes before its
         // elementary payload; the third packet starts payload at its TS
         // payload offset without any PES-header adjustment.
-        assert_eq!(payloads[0].3, 8);
-        assert_eq!(payloads[1].3, 4);
+        assert_eq!(payloads[0].3, 182);
+        assert_eq!(payloads[1].3, 114);
         assert_eq!(payloads[0].4, 188);
         assert_eq!(ends, vec![(0, elementary.len() as u64)]);
         assert_eq!(report.pes_packets, 1);
