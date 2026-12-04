@@ -294,6 +294,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn diagnostic_finish_reports_incomplete_eof_tail_without_hiding_complete_aus() {
+        let data = &truehd::process::EXAMPLE_DATA[..truehd::process::EXAMPLE_DATA.len() - 1];
+        let mut processor = TrueHdStreamProcessor::new();
+        processor.push_bytes(data, |_| Ok(())).unwrap();
+        let summary = processor.finish_diagnostic(|_| Ok(())).unwrap();
+        assert!(summary.access_units > 0);
+        assert_eq!(summary.extractor_errors, 1);
+        assert_eq!(summary.extractor_error_events.len(), 1);
+        let event = &summary.extractor_error_events[0];
+        assert!(event.at_logical_eof);
+        assert!(event.unconsumed_filtered_bytes > 0);
+    }
+
+    #[test]
     fn processor_rejects_input_after_logical_eof() {
         let mut processor = TrueHdStreamProcessor::new();
         let result = processor.finish(|_| Ok(()));
