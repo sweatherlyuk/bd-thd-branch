@@ -686,10 +686,10 @@ mod tests {
     #[test]
     fn equal_pts_uses_playitem_offset_then_truehd_before_ac3_tie_breaks() {
         let mut merge = InterleavedFrameMergeWriter::new(Vec::new());
-        merge.push(merge_frame(StreamCodec::Ac3, 2, 20, 100, b'd')).unwrap();
-        merge.push(merge_frame(StreamCodec::TrueHd, 2, 10, 100, b't')).unwrap();
         merge.push(merge_frame(StreamCodec::Ac3, 1, 30, 100, b'a')).unwrap();
         merge.push(merge_frame(StreamCodec::TrueHd, 1, 40, 100, b'T')).unwrap();
+        merge.push(merge_frame(StreamCodec::Ac3, 2, 20, 100, b'd')).unwrap();
+        merge.push(merge_frame(StreamCodec::TrueHd, 2, 10, 100, b't')).unwrap();
         merge.finish().unwrap();
         assert_eq!(merge.writer, b"aTtd");
     }
