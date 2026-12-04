@@ -73,6 +73,7 @@ pub struct StreamFrame {
     /// TrueHD only. Unknown remains None and therefore cannot authorise a drop.
     /// TrueHD AU input clock copied from the parsed syntax; absent for AC-3.
     pub truehd_filtered_offset: Option<usize>,
+    pub truehd_initial_timestamp_prefix: bool,
     pub truehd_input_timing_16: Option<u16>,
     pub truehd_restart_output_timings: Vec<crate::audio_split::TrueHdRestartTiming>,
     pub parser_branch_advance_samples: Option<usize>,
@@ -147,6 +148,7 @@ impl StreamFrame {
             pts_90khz_subticks,
             duration_90khz_subticks: duration,
             truehd_filtered_offset: Some(au.offset),
+            truehd_initial_timestamp_prefix: au.initial_timestamp_prefix,
             truehd_input_timing_16: au.input_timing_16,
             truehd_restart_output_timings: au.restart_output_timings,
             parser_branch_advance_samples: au.parser_branch_advance_samples,
@@ -191,6 +193,7 @@ impl StreamFrame {
             pts_90khz_subticks,
             duration_90khz_subticks: Some(duration),
             truehd_filtered_offset: None,
+            truehd_initial_timestamp_prefix: false,
             truehd_input_timing_16: None,
             truehd_restart_output_timings: Vec::new(),
             parser_branch_advance_samples: None,
@@ -288,6 +291,18 @@ impl PlaylistPtsMapper {
         duration_90khz_subticks: Option<i64>,
         provenance: &FrameProvenance,
     ) -> Result<Option<i64>> {
+        self.map_frame_with_initial_prefix(
+            play_item_index, duration_90khz_subticks, provenance, false,
+        )
+    }
+
+    pub fn map_frame_with_initial_prefix(
+        &mut self,
+        play_item_index: usize,
+        duration_90khz_subticks: Option<i64>,
+        provenance: &FrameProvenance,
+        initial_timestamp_prefix: bool,
+    ) -> Result<Option<i64>> {
         let position = self.timings.iter().position(|timing|
             timing.play_item_index == play_item_index
         ).context("frame references a PlayItem absent from the playlist timing map")?;
@@ -302,7 +317,12 @@ impl PlaylistPtsMapper {
         let timing = self.timings[position];
         let scale = i128::from(crate::PTS_SUBTICKS_PER_TICK);
         let exact_anchor = provenance.exact_pes_start_anchor()
-            .and_then(|anchor| anchor.pts_unwrapped_90khz);
+            .and_then(|anchor| anchor.pts_unwrapped_90khz)
+            .or_else(|| initial_timestamp_prefix.then(|| {
+                provenance.pes_anchors.iter()
+                    .find(|anchor| anchor.elementary_start == 0)
+                    .and_then(|anchor| anchor.pts_unwrapped_90khz)
+            }).flatten());
         let mapped = if let Some(clip_pts_90khz) = exact_anchor {
             let clip_pts = i128::from(clip_pts_90khz) * scale;
             let in_pts = i128::from(timing.in_time_45khz) * 2 * scale;
@@ -336,10 +356,11 @@ impl StreamFrame {
     /// immediately preceding frame's known duration. Missing evidence remains
     /// None and therefore cannot trigger boundary duplicate removal.
     pub fn assign_playlist_pts(&mut self, mapper: &mut PlaylistPtsMapper) -> Result<()> {
-        self.pts_90khz_subticks = mapper.map_frame(
+        self.pts_90khz_subticks = mapper.map_frame_with_initial_prefix(
             self.play_item_index,
             self.duration_90khz_subticks,
             &self.provenance,
+            self.truehd_initial_timestamp_prefix,
         )?;
         Ok(())
     }
@@ -652,6 +673,7 @@ mod tests {
             pts_90khz_subticks: Some(pts),
             duration_90khz_subticks: Some(1),
             truehd_filtered_offset: None,
+            truehd_initial_timestamp_prefix: false,
             truehd_input_timing_16: None,
             truehd_restart_output_timings: Vec::new(),
             parser_branch_advance_samples: None,
