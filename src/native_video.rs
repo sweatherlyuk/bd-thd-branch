@@ -424,12 +424,14 @@ impl StreamingAccessUnitScanner {
     where
         F: FnMut(StreamingAccessUnit),
     {
+        let codec = self.codec;
+        let needed = self.needed_header_bytes();
         let Some(nal) = self.nal.as_mut() else { return; };
-        if nal.header.len() >= self.needed_header_bytes() { return; }
+        if nal.header.len() >= needed { return; }
         nal.header.push(byte);
-        if nal.header.len() != self.needed_header_bytes() { return; }
+        if nal.header.len() != needed { return; }
 
-        let is_picture_start = match self.codec {
+        let is_picture_start = match codec {
             VideoCodec::Mpeg2 => nal.header[0] == 0x00,
             VideoCodec::Avc => {
                 let kind = nal.header[0] & 0x1f;
@@ -440,8 +442,8 @@ impl StreamingAccessUnitScanner {
                 kind <= 31 && nal.header[2] & 0x80 != 0
             }
         };
-        if is_picture_start {
-            let start = nal.start;
+        let start = is_picture_start.then_some(nal.start);
+        if let Some(start) = start {
             self.start_access_unit(start, on_access_unit);
         }
     }
