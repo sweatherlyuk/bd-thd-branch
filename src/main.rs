@@ -137,6 +137,7 @@ fn run()->Result<()> {
             println!("PCM-matching duplicate AC-3 frames selected for removal: {}",report.duplicate_ac3_frames_removed);
             println!("TrueHD extractor/parse/decode errors: {}/{}/{}",
                 report.truehd_extractor_errors,report.truehd_parse_errors,report.truehd_decode_errors);
+            println!("TrueHD extractor error details: {}", report.truehd_extractor_error_json);
             let prefix_bytes: usize = report.pusi_prefix_play_items.iter()
                 .map(|row| row.leading_unanchored_bytes).sum();
             let prefix_aus: usize = report.pusi_prefix_play_items.iter()
