@@ -216,6 +216,30 @@ impl Ac3StreamScanner {
         self.scan(true, false)
     }
 
+    /// Describe a recognised AC-3 frame whose header is present but whose
+    /// complete frame has not arrived yet. The scanner retains these bytes so
+    /// a caller with overlapping PlayItem look-ahead can defer finalisation.
+    pub fn pending_incomplete_candidate(&self) -> Option<Ac3Candidate> {
+        if self.pending.len() < 7 || self.pending[0] != 0x0b || self.pending[1] != 0x77 {
+            return None;
+        }
+        let header = parse_ac3_header(&self.pending).ok()?;
+        if self.pending.len() >= header.frame_size_bytes {
+            return None;
+        }
+        Some(Ac3Candidate {
+            offset: usize::try_from(self.pending_offset).ok()?,
+            header,
+            complete: false,
+            crc1_valid: None,
+            crc2_valid: None,
+            containing_pes_pts_90khz: None,
+            containing_pes_unwrapped_pts_90khz: None,
+            pts_90khz_subticks: None,
+            duration_90khz_subticks: None,
+        })
+    }
+
     fn scan(&mut self, eof: bool, emit_payload: bool) -> Ac3StreamScanOutput {
         let mut output = Ac3StreamScanOutput::default();
         let mut cursor = 0usize;
