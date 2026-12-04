@@ -65,7 +65,9 @@ struct InterleavedFrameMergeWriter<W: Write> {
     pending: Vec<StreamFrame>,
     pending_bytes: usize,
     latest_pts: [Option<i64>; 2],
+    latest_item: [Option<usize>; 2],
     first_pts: [Option<i64>; 2],
+    last_emitted_key: Option<(i64, usize, u64, u8)>,
     selected_truehd_frame_count: usize,
     selected_ac3_frame_count: usize,
     output_bytes: u64,
@@ -87,7 +89,9 @@ impl<W: Write> InterleavedFrameMergeWriter<W> {
             pending: Vec::new(),
             pending_bytes: 0,
             latest_pts: [None, None],
+            latest_item: [None, None],
             first_pts: [None, None],
+            last_emitted_key: None,
             selected_truehd_frame_count: 0,
             selected_ac3_frame_count: 0,
             output_bytes: 0,
@@ -106,13 +110,17 @@ impl<W: Write> InterleavedFrameMergeWriter<W> {
         }
     }
 
-    fn sort_pending(&mut self) {
-        self.pending.sort_by_key(|frame| (
+    fn frame_key(frame: &StreamFrame) -> (i64, usize, u64, u8) {
+        (
             frame.pts_90khz_subticks.expect("merge frames must have playlist PTS"),
             frame.play_item_index,
             frame.source_offset,
-            Self::codec_order(frame.codec),
-        ));
+            Self::codec_order(frame.codec) as u8,
+        )
+    }
+
+    fn sort_pending(&mut self) {
+        self.pending.sort_by_key(Self::frame_key);
     }
 
     fn emit_one(&mut self) -> Result<()> {
@@ -122,6 +130,7 @@ impl<W: Write> InterleavedFrameMergeWriter<W> {
             .context("writing PTS-ordered interleaved frame")?;
         self.output_bytes = self.output_bytes.checked_add(frame.compressed_bytes.len() as u64)
             .context("interleaved output byte count overflow")?;
+        self.last_emitted_key = Some(Self::frame_key(&frame));
         match frame.codec {
             StreamCodec::TrueHd => self.selected_truehd_frame_count += 1,
             StreamCodec::Ac3 => self.selected_ac3_frame_count += 1,
@@ -134,20 +143,41 @@ impl<W: Write> InterleavedFrameMergeWriter<W> {
         let pts = frame.pts_90khz_subticks
             .context("interleaved frame has no trustworthy playlist PTS")?;
         let codec = Self::codec_order(frame.codec);
-        if let Some(previous) = self.latest_pts[codec] {
-            ensure!(pts >= previous,
-                "non-monotonic interleaved {:?} PTS: {} follows {}",
-                frame.codec, pts, previous);
+        let key = Self::frame_key(&frame);
+        if let Some(last_emitted) = self.last_emitted_key {
+            ensure!(key >= last_emitted,
+                "interleaved frame at PTS {} would precede already-written ordering key {:?}; refusing unbounded reordering",
+                pts, last_emitted);
+        }
+        if let Some(previous_item) = self.latest_item[codec] {
+            ensure!(frame.play_item_index >= previous_item,
+                "interleaved {:?} frame moved backwards from PlayItem {} to {}",
+                frame.codec, previous_item, frame.play_item_index);
+            if frame.play_item_index == previous_item {
+                if let Some(previous_pts) = self.latest_pts[codec] {
+                    ensure!(pts >= previous_pts,
+                        "non-monotonic interleaved {:?} PTS within PlayItem {}: {} follows {}",
+                        frame.codec, frame.play_item_index, pts, previous_pts);
+                }
+            }
         } else {
             self.first_pts[codec] = Some(pts);
         }
+        self.latest_item[codec] = Some(frame.play_item_index);
         self.latest_pts[codec] = Some(pts);
         self.pending_bytes = self.pending_bytes.checked_add(frame.compressed_bytes.len())
             .context("interleaved pending payload byte count overflow")?;
         self.pending.push(frame);
 
-        if let (Some(truehd), Some(ac3)) = (self.latest_pts[0], self.latest_pts[1]) {
-            let watermark = truehd.min(ac3);
+        // A watermark is valid only when both codec streams have reached the
+        // same PlayItem. At a PlayItem transition, the first retained frame may
+        // be before IN_TIME, so pause emission until both codecs expose that
+        // item's lower bound. The global last-emitted key guards any overlap
+        // larger than the bounded look-ahead can safely accommodate.
+        if self.latest_item[0].is_some()
+            && self.latest_item[0] == self.latest_item[1]
+        {
+            let watermark = self.latest_pts[0].unwrap().min(self.latest_pts[1].unwrap());
             self.sort_pending();
             while self.pending.first().is_some_and(|frame|
                 frame.pts_90khz_subticks.expect("validated PTS") < watermark
