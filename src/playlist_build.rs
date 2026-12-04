@@ -880,6 +880,35 @@ mod playlist_diagnostic_capture_tests {
             ..crate::FrameProvenance::default()
         };
         assert!(record_frame_provenance(&mut summary, 8, &provenance).is_err());
+
+        // Equal aggregate length is not sufficient: overlapping and missing
+        // elementary ranges must not be allowed to cancel each other out.
+        let gap_and_overlap = crate::FrameProvenance {
+            elementary_start: 0,
+            elementary_end: 8,
+            physical_sources: vec![
+                crate::PhysicalSourceSpan {
+                    elementary_start: 0, elementary_end: 4,
+                    segment_index: 0, path: "clip.m2ts".into(),
+                    play_item_index: Some(1), clip_id: Some("00001".into()),
+                    source_byte_start: 100, source_byte_end: 104,
+                },
+                crate::PhysicalSourceSpan {
+                    elementary_start: 3, elementary_end: 6,
+                    segment_index: 0, path: "clip.m2ts".into(),
+                    play_item_index: Some(1), clip_id: Some("00001".into()),
+                    source_byte_start: 104, source_byte_end: 107,
+                },
+                crate::PhysicalSourceSpan {
+                    elementary_start: 7, elementary_end: 8,
+                    segment_index: 0, path: "clip.m2ts".into(),
+                    play_item_index: Some(1), clip_id: Some("00001".into()),
+                    source_byte_start: 107, source_byte_end: 108,
+                },
+            ],
+            ..crate::FrameProvenance::default()
+        };
+        assert!(record_frame_provenance(&mut summary, 8, &gap_and_overlap).is_err());
     }
 
     #[test]
