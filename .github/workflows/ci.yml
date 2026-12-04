@@ -6,6 +6,11 @@ on:
     branches: ['**']
   workflow_dispatch:
 
+# Keep only the newest run active for each branch.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
