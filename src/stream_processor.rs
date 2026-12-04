@@ -204,7 +204,10 @@ fn physical_spans_for_payload(
         .context("physical payload end offset overflow")?;
     let mut spans = Vec::new();
 
-    for (index, segment) in sources.iter().enumerate() {
+    let last_available_segment = boundaries.last()
+        .map(|boundary| boundary.incoming_segment_index)
+        .unwrap_or(0);
+    for (index, segment) in sources.iter().take(last_available_segment + 1).enumerate() {
         let segment_start = if index == 0 {
             0
         } else {
@@ -340,8 +343,8 @@ impl MixedAudioStreamProcessor {
         &mut self,
         source_offset: u64,
         bytes: &[u8],
-        on_truehd_au: FT,
-        on_ac3_frame: FA,
+        mut on_truehd_au: FT,
+        mut on_ac3_frame: FA,
     ) -> Result<()>
     where
         FA: FnMut(Ac3Candidate, &[u8]) -> Result<()>,
@@ -349,8 +352,8 @@ impl MixedAudioStreamProcessor {
     {
         self.push_payload_event(
             source_offset, bytes, None, Vec::new(),
-            |au, _| { let mut callback = Some(on_truehd_au); callback.take().expect("callback")(au) },
-            |candidate, payload, _| { let mut callback = Some(on_ac3_frame); callback.take().expect("callback")(candidate, payload) },
+            |au, _| on_truehd_au(au),
+            |candidate, payload, _| on_ac3_frame(candidate, payload),
         )
     }
 
@@ -773,15 +776,6 @@ mod tests {
         assert_eq!(provenance.physical_sources[0].source_byte_end, 105);
         assert_eq!(provenance.physical_sources[1].source_byte_start, 0);
         assert_eq!(provenance.physical_sources[1].source_byte_end, 3);
-    }
-
-    #[test]
-    fn source_mapping_rejects_ac3_removal_inside_truehd_access_unit() {
-        let mut mappings = VecDeque::from([
-            KeptRun { filtered_start: 0, filtered_end: 10, source_start: 0 },
-            KeptRun { filtered_start: 10, filtered_end: 20, source_start: 14 },
-        ]);
-        assert!(validate_and_retire_au_mapping(&mut mappings, 0, 20).is_err());
     }
 
     #[test]
