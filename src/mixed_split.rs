@@ -28,7 +28,8 @@ pub struct MixedClipSplitReport {
     pub truehd_pcm_edge_evidence: Vec<TrueHdPcmEdgeEvidence>,
     pub ac3_frames: Vec<Ac3Candidate>,
     pub extractor_errors: usize,
-    /// Bounded detail records for extractor failures/terminal incomplete-data results.
+    /// Bounded detail records for unexpected extractor failures or incomplete EOF tails.
+    /// A clean InsufficientData result after the last complete AU is normal termination.
     pub extractor_error_events: Vec<TrueHdExtractorErrorEvent>,
     /// Number of additional events omitted after the diagnostic cap.
     pub extractor_error_events_omitted: usize,
