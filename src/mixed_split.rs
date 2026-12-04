@@ -66,7 +66,7 @@ impl<W: Write> MixedClipStreamWriter<W> {
     /// Finish the logical stream (not a physical M2TS segment), flushing the
     /// scanner's final undecided suffix and returning the spool and AC-3 index.
     pub fn finish(mut self) -> Result<(W, Vec<Ac3Candidate>, u64)> {
-        let final_scan = self.scanner.finish();
+        let final_scan = self.scanner.finish_candidates();
         self.candidates.extend(final_scan.candidates);
         self.output.flush().context("flushing streamed mixed-audio source spool")?;
         Ok((self.output, self.candidates, self.source_len))
@@ -75,7 +75,7 @@ impl<W: Write> MixedClipStreamWriter<W> {
 
 impl<W: Write> Write for MixedClipStreamWriter<W> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let scan = self.scanner.push_bytes(bytes);
+        let scan = self.scanner.push_candidates(bytes);
         self.candidates.extend(scan.candidates);
         self.output.write_all(bytes)?;
         self.source_len = self.source_len.saturating_add(bytes.len() as u64);
@@ -830,6 +830,23 @@ fn split_mixed_clip_internal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incremental_mixed_writer_preserves_source_and_matches_batch_ac3_index() {
+        let mut source = vec![0x55; 19];
+        source.extend_from_slice(&valid_ac3_frame());
+        source.extend_from_slice(&[0x33; 27]);
+        let expected = find_ac3_candidates(&source, &[]);
+        let mut writer = MixedClipStreamWriter::new(Vec::new());
+        for byte in &source {
+            writer.write_all(std::slice::from_ref(byte)).unwrap();
+        }
+        let (spooled, candidates, source_len) = writer.finish().unwrap();
+        assert_eq!(spooled, source);
+        assert_eq!(source_len, source.len() as u64);
+        assert_eq!(candidates, expected);
+        assert_eq!(candidates.iter().filter(|candidate| candidate.crc_valid()).count(), 1);
+    }
 
     #[test]
     fn pending_pcm_spool_round_trips_full_width_samples() {
