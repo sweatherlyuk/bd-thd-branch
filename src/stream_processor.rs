@@ -357,8 +357,13 @@ impl MixedAudioStreamProcessor {
             if let Some(anchor) = pes.as_ref() {
                 for span in &physical_sources {
                     if let Some(item_index) = span.play_item_index {
-                        self.initial_pes_anchor_by_item.entry(item_index)
-                            .or_insert_with(|| anchor.clone());
+                        // Only a PES that actually begins in this PlayItem can
+                        // anchor its initial timestamp prefix. A PES continued
+                        // across a PlayItem boundary must not be borrowed.
+                        if anchor.elementary_start == span.elementary_start {
+                            self.initial_pes_anchor_by_item.entry(item_index)
+                                .or_insert_with(|| anchor.clone());
+                        }
                     }
                 }
             }
