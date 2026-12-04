@@ -166,6 +166,119 @@ pub fn find_ac3_candidates(data: &[u8], truehd_ranges: &[(usize, usize)]) -> Vec
 }
 
 
+
+/// Bytes and CRC-valid AC-3 frames released by the incremental scanner.
+/// Payload runs retain their original elementary-stream offsets; AC-3 frames
+/// are reported separately and are never silently discarded by the scanner.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Ac3StreamScanOutput {
+    pub payload_runs: Vec<(u64, Vec<u8>)>,
+    pub ac3_frames: Vec<Ac3Candidate>,
+    pub candidates: Vec<Ac3Candidate>,
+}
+
+/// Incremental AC-3 scanner. It retains only the undecided suffix (at most one
+/// maximum-size AC-3 frame plus the sync/header look-behind), so callers may
+/// feed arbitrary chunk sizes, including individual bytes.
+///
+/// A syncword is not enough to classify a frame: the complete frame must be
+/// present and both CRC regions must validate. Invalid/incomplete candidates
+/// remain in payload_runs and are also exposed in candidates for diagnostics.
+#[derive(Debug, Default)]
+pub struct Ac3StreamScanner {
+    pending: Vec<u8>,
+    pending_offset: u64,
+}
+
+impl Ac3StreamScanner {
+    pub fn new() -> Self { Self::default() }
+
+    pub fn push_bytes(&mut self, bytes: &[u8]) -> Ac3StreamScanOutput {
+        self.pending.extend_from_slice(bytes);
+        self.scan(false)
+    }
+
+    /// Mark the logical stream EOF. Any truncated syncframe candidate is
+    /// surfaced as incomplete and its bytes remain in the payload output.
+    pub fn finish(&mut self) -> Ac3StreamScanOutput {
+        self.scan(true)
+    }
+
+    fn scan(&mut self, eof: bool) -> Ac3StreamScanOutput {
+        let mut output = Ac3StreamScanOutput::default();
+        let mut cursor = 0usize;
+        let mut pos = 0usize;
+        let mut incomplete_at = None;
+
+        while pos + 7 <= self.pending.len() {
+            if self.pending[pos] != 0x0b || self.pending[pos + 1] != 0x77 {
+                pos += 1;
+                continue;
+            }
+            let header = match parse_ac3_header(&self.pending[pos..]) {
+                Ok(header) => header,
+                Err(_) => { pos += 1; continue; }
+            };
+            let end = pos.saturating_add(header.frame_size_bytes);
+            let complete = end <= self.pending.len();
+            if !complete && !eof {
+                incomplete_at = Some(pos);
+                break;
+            }
+            let (crc1_valid, crc2_valid) = if complete {
+                validate_ac3_crc(&self.pending[pos..end], header.frame_size_bytes)
+            } else {
+                (false, false)
+            };
+            let candidate = Ac3Candidate {
+                offset: self.pending_offset.saturating_add(pos as u64) as usize,
+                header,
+                complete,
+                crc1_valid: complete.then_some(crc1_valid),
+                crc2_valid: complete.then_some(crc2_valid),
+                containing_pes_pts_90khz: None,
+                containing_pes_unwrapped_pts_90khz: None,
+                pts_90khz_subticks: None,
+                duration_90khz_subticks: None,
+            };
+            output.candidates.push(candidate.clone());
+            if candidate.crc_valid() {
+                if cursor < pos {
+                    output.payload_runs.push((
+                        self.pending_offset.saturating_add(cursor as u64),
+                        self.pending[cursor..pos].to_vec(),
+                    ));
+                }
+                output.ac3_frames.push(candidate);
+                cursor = end;
+                pos = end;
+            } else {
+                pos += 1;
+            }
+        }
+
+        let emit_end = if eof {
+            self.pending.len()
+        } else if let Some(incomplete) = incomplete_at {
+            incomplete
+        } else {
+            self.pending.len().saturating_sub(6)
+        };
+        let emit_end = emit_end.max(cursor).min(self.pending.len());
+        if cursor < emit_end {
+            output.payload_runs.push((
+                self.pending_offset.saturating_add(cursor as u64),
+                self.pending[cursor..emit_end].to_vec(),
+            ));
+        }
+        if emit_end > 0 {
+            self.pending.drain(..emit_end);
+            self.pending_offset = self.pending_offset.saturating_add(emit_end as u64);
+        }
+        output
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrueHdRestartTiming {
     pub presentation_index: usize,
