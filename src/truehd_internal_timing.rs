@@ -662,7 +662,7 @@ mod tests {
                 pts_anchor_frame_delta: None,
             }).collect(),
         };
-        let ranges = (0..5).map(|index| TrueHdRange {
+        let ranges: Vec<TrueHdRange> = (0..5).map(|index| TrueHdRange {
             offset: index,
             length: 10,
             major_sync: index == 0,
