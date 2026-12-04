@@ -741,7 +741,7 @@ fn unwrap_playlist_pts(raw: u64, previous: Option<(u64, i64)>) -> Result<i64> {
     i64::try_from(value).context("unwrapped PlayItem PTS exceeds signed 64-bit range")
 }
 
-fn demux_pid_to_mixed_processors_internal<R, FO, FT, FA, FM>(
+fn demux_pid_to_mixed_processors_internal<R, FO, FT, FA, FM, TP>(
     reader: R,
     pid_schedule: &[(u64, u16)],
     pes_payload_prefix: usize,
@@ -751,6 +751,7 @@ fn demux_pid_to_mixed_processors_internal<R, FO, FT, FA, FM>(
     mut on_ac3_frame: FA,
     play_item_boundary_offsets: &[u64],
     mut physical_map: FM,
+    mut on_transport_packet: TP,
 ) -> Result<(DemuxReport, MixedAudioStreamSummary, TrueHdStreamSummary)>
 where
     R: Read,
@@ -758,6 +759,7 @@ where
     FT: FnMut(TrueHdAccessUnit<'_>, FrameProvenance) -> Result<()>,
     FA: FnMut(Ac3Candidate, &[u8], FrameProvenance) -> Result<()>,
     FM: FnMut(PesSourcePosition, usize, u64) -> Result<Vec<PhysicalSourceSpan>>,
+    TP: FnMut(u64, &[u8]) -> Result<()>,
 {
     // PTS is a clip-local 33-bit clock. A playlist may join clips whose
     // clocks restart, so frame anchors must be unwrapped independently for
@@ -766,7 +768,7 @@ where
     let mut clock_previous: Option<(u64, i64)> = None;
     let mut current_pes_index: Option<u64> = None;
     let mut current_pes_unwrapped: Option<i64> = None;
-    let report = crate::pes_events::demux_pid_with_events_for_playlist(
+    let report = crate::pes_events::demux_pid_with_events_for_playlist_and_transport_observer(
         reader, pid_schedule, pes_payload_prefix, play_item_boundary_offsets, |event| {
         on_event(event)?;
         match event {
@@ -823,7 +825,7 @@ where
             _ => {}
         }
         Ok(())
-    })?;
+    }, &mut on_transport_packet)?;
     let (summary, truehd_summary) =
         processor.finish_with_provenance(&mut on_truehd_au, &mut on_ac3_frame)?;
     Ok((report, summary, truehd_summary))
@@ -850,6 +852,7 @@ where
         reader, &[(0, pid)], pes_payload_prefix, processor, on_event, on_truehd_au, on_ac3_frame,
         &[],
         |_, _, _| Ok(Vec::new()),
+        |_, _| Ok(()),
     )
 }
 
@@ -906,7 +909,7 @@ pub fn demux_segmented_pid_schedule_to_mixed_processors_with_provenance<FO, FT, 
     pid_schedule: &[(u64, u16)],
     pes_payload_prefix: usize,
     processor: MixedAudioStreamProcessor,
-    mut on_event: FO,
+    on_event: FO,
     on_truehd_au: FT,
     on_ac3_frame: FA,
 ) -> Result<(DemuxReport, MixedAudioStreamSummary, TrueHdStreamSummary)>
@@ -914,6 +917,28 @@ where
     FO: for<'a> FnMut(PesEvent<'a>) -> Result<()>,
     FT: FnMut(TrueHdAccessUnit<'_>, FrameProvenance) -> Result<()>,
     FA: FnMut(Ac3Candidate, &[u8], FrameProvenance) -> Result<()>,
+{
+    demux_segmented_pid_schedule_to_mixed_processors_with_transport_observer(
+        reader, pid_schedule, pes_payload_prefix, processor, on_event, on_truehd_au, on_ac3_frame, |_, _| Ok(()),
+    )
+}
+
+/// Playlist-aware shared demux with a synchronous observer for every raw transport packet.
+pub fn demux_segmented_pid_schedule_to_mixed_processors_with_transport_observer<FO, FT, FA, TP>(
+    reader: &mut SegmentedReader,
+    pid_schedule: &[(u64, u16)],
+    pes_payload_prefix: usize,
+    processor: MixedAudioStreamProcessor,
+    mut on_event: FO,
+    on_truehd_au: FT,
+    on_ac3_frame: FA,
+    on_transport_packet: TP,
+) -> Result<(DemuxReport, MixedAudioStreamSummary, TrueHdStreamSummary)>
+where
+    FO: for<'a> FnMut(PesEvent<'a>) -> Result<()>,
+    FT: FnMut(TrueHdAccessUnit<'_>, FrameProvenance) -> Result<()>,
+    FA: FnMut(Ac3Candidate, &[u8], FrameProvenance) -> Result<()>,
+    TP: FnMut(u64, &[u8]) -> Result<()>,
 {
     let sources = reader.sources();
     let play_item_boundary_offsets = reader.logical_play_item_boundary_offsets()
@@ -932,6 +957,7 @@ where
                 source, payload_len, elementary_start, &sources, &boundaries.borrow(),
             )
         },
+        &mut on_transport_packet,
     )?;
     result.0.source_segment_boundaries = reader.segment_boundaries().to_vec();
     Ok(result)
