@@ -213,6 +213,30 @@ impl TrueHdStreamProcessor {
                 frame_end <= self.summary.input_bytes,
                 "TrueHD extractor returned AU ending beyond supplied input"
             );
+            if self.summary.access_units == 0 && frame_start > 0 && !initial_timestamp_prefix {
+                if self.allow_unclassified_gaps {
+                    self.summary.extractor_errors = self.summary.extractor_errors.saturating_add(1);
+                    if self.summary.extractor_error_events.len() < 64 {
+                        self.summary.extractor_error_events.push(
+                            crate::mixed_split::TrueHdExtractorErrorEvent {
+                                error_debug: "unclassified bytes before the first TrueHD access unit".to_owned(),
+                                filtered_input_end_offset: frame_start,
+                                last_complete_au_end_offset: 0,
+                                unconsumed_filtered_bytes: frame_start,
+                                last_complete_source_end_offset: None,
+                                unconsumed_source_start_offset: None,
+                                at_logical_eof: false,
+                            }
+                        );
+                    } else {
+                        self.summary.extractor_error_events_omitted =
+                            self.summary.extractor_error_events_omitted.saturating_add(1);
+                    }
+                } else {
+                    ensure!(initial_timestamp_prefix,
+                        "unclassified bytes before first TrueHD access unit at offset {frame_start}");
+                }
+            }
             if self.summary.access_units > 0 && frame_start != self.summary.last_complete_au_end_offset
                 && !self.allowed_timestamp_prefix_ends.remove(&frame_start)
             {
