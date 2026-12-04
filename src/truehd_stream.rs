@@ -133,10 +133,14 @@ impl TrueHdStreamProcessor {
                 frame_end <= self.summary.input_bytes,
                 "TrueHD extractor returned AU ending beyond supplied input"
             );
-            ensure!(
-                frame_start >= self.summary.last_complete_au_end_offset,
-                "TrueHD extractor returned overlapping or out-of-order access units"
-            );
+            if self.summary.access_units > 0 {
+                ensure!(
+                    frame_start == self.summary.last_complete_au_end_offset,
+                    "unclassified bytes between TrueHD access units: previous AU ends at {}, next AU starts at {}",
+                    self.summary.last_complete_au_end_offset,
+                    frame_start
+                );
+            }
 
             let parsed = self.parser.parse_recovering(&frame);
             let (input_timing_16, decoded) = if let Some(access_unit) = parsed.as_ref() {
