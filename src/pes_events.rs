@@ -468,6 +468,69 @@ mod tests {
         assert_eq!(report.pes_segments[0].elementary_end, elementary.len() as u64);
     }
 
+    fn encode_pts(pts: u64) -> [u8; 5] {
+        [
+            ((((pts >> 30) & 0x07) << 1) as u8) | 1,
+            (pts >> 22) as u8,
+            ((((pts >> 15) & 0x7f) << 1) as u8) | 1,
+            (pts >> 7) as u8,
+            (((pts & 0x7f) << 1) as u8) | 1,
+        ]
+    }
+
+    fn pes_with_pts(pts: u64, elementary: &[u8]) -> Vec<u8> {
+        let declared = 8 + elementary.len();
+        let mut pes = vec![
+            0, 0, 1, 0xbd,
+            (declared >> 8) as u8, declared as u8,
+            0x80, 0x80, 5,
+        ];
+        pes.extend_from_slice(&encode_pts(pts));
+        pes.extend_from_slice(elementary);
+        pes
+    }
+
+    #[test]
+    fn emits_unwrapped_pts_and_exact_pes_payload_anchor_live() {
+        let pid = 0x1103;
+        let first_pts = crate::timing::PTS_MODULUS - 10;
+        let second_pts = 5;
+        let mut ts = packet(pid, 0, true, &pes_with_pts(first_pts, b"abc"));
+        ts.extend_from_slice(&packet(pid, 1, true, &pes_with_pts(second_pts, b"def")));
+
+        let mut starts = Vec::new();
+        let mut payloads = Vec::new();
+        let report = demux_pid_with_events(Cursor::new(ts), pid, 0, |event| {
+            match event {
+                PesEvent::Start { index, pts_90khz, pts_unwrapped_90khz, .. } =>
+                    starts.push((index, pts_90khz, pts_unwrapped_90khz)),
+                PesEvent::Payload {
+                    index, pts_unwrapped_90khz, pes_payload_start,
+                    elementary_offset, bytes, source, ..
+                } => payloads.push((
+                    index, pts_unwrapped_90khz, pes_payload_start, elementary_offset,
+                    source.payload_offset_in_packet, bytes.to_vec(),
+                )),
+                _ => {}
+            }
+            Ok(())
+        }).unwrap();
+
+        let expected_second = crate::timing::PTS_MODULUS as i64 + second_pts as i64;
+        assert_eq!(starts, vec![
+            (0, Some(first_pts), Some(first_pts as i64)),
+            (1, Some(second_pts), Some(expected_second)),
+        ]);
+        assert_eq!(payloads[0].1, Some(first_pts as i64));
+        assert_eq!(payloads[0].2, 0);
+        assert_eq!(payloads[0].3, 0);
+        assert_eq!(payloads[0].4, 185);
+        assert_eq!(payloads[1].1, Some(expected_second));
+        assert_eq!(payloads[1].2, 3);
+        assert_eq!(payloads[1].3, 3);
+        assert_eq!(report.unwrapped_pts_90khz, vec![first_pts as i64, expected_second]);
+    }
+
     #[test]
     fn declared_pes_length_excludes_transport_stuffing() {
         let pid = 0x1101;
