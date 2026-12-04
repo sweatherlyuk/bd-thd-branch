@@ -911,6 +911,83 @@ mod playlist_diagnostic_capture_tests {
         assert!(record_frame_provenance(&mut summary, 8, &gap_and_overlap).is_err());
     }
 
+    fn diagnostic_item(index: usize, stream_path: &std::path::Path) -> DiscPlayItemReport {
+        DiscPlayItemReport {
+            index,
+            clip_id: format!("{index:05}"),
+            in_time_45khz: 0,
+            out_time_45khz: 45_000,
+            connection_condition: if index == 1 { 0 } else { 5 },
+            stream_path: stream_path.display().to_string(),
+            stream_exists: true,
+            stream_bytes: Some(188),
+            clpi_path: String::new(),
+            clpi_exists: false,
+            clpi_bytes: None,
+            clpi_program_count: None,
+            playlist_truehd_pids: vec![0x1100],
+            clpi_truehd_pids: vec![0x1100],
+            matched_truehd_pids: vec![0x1100],
+            playlist_primary_video_pids: Vec::new(),
+            playlist_primary_video_coding_types: Vec::new(),
+            atc_start_spn: None,
+            stc_start_spn: None,
+            stc_end_spn: None,
+            stc_presentation_range_45khz: None,
+            ep_map_pids: Vec::new(),
+            ep_map_streams: Vec::new(),
+            truehd_ep_lookups: Vec::new(),
+            ep_map_error: None,
+            clpi_error: None,
+        }
+    }
+
+    #[test]
+    fn pes_payload_continuation_is_distinguished_from_unanchored_prefix() {
+        let directory = tempfile::tempdir().unwrap();
+        let first_path = directory.path().join("00001.m2ts");
+        let second_path = directory.path().join("00002.m2ts");
+        std::fs::write(&first_path, vec![0u8; 188]).unwrap();
+        std::fs::write(&second_path, vec![0u8; 188]).unwrap();
+        let items = vec![
+            diagnostic_item(1, &first_path),
+            diagnostic_item(2, &second_path),
+        ];
+        let mut capture = PlaylistDiagnosticCapture::new(&items, None, false, None).unwrap();
+        let source = |packet_index, packet_byte_offset| crate::PesSourcePosition {
+            packet_index,
+            packet_byte_offset,
+            payload_offset_in_packet: 4,
+            packet_size: 188,
+        };
+
+        capture.observe_pes_event(crate::PesEvent::Start {
+            index: 7,
+            pts_90khz: Some(90_000),
+            pts_unwrapped_90khz: Some(90_000),
+            elementary_offset: 0,
+            source: source(0, 0),
+        }).unwrap();
+        capture.observe_pes_event(crate::PesEvent::Payload {
+            index: 7,
+            pts_90khz: Some(90_000),
+            pts_unwrapped_90khz: Some(90_000),
+            pes_payload_start: 0,
+            elementary_offset: 0,
+            bytes: &[1, 2, 3, 4, 5],
+            source: source(1, 188),
+        }).unwrap();
+        capture.observe_pes_event(crate::PesEvent::End {
+            index: 7,
+            elementary_end: 5,
+        }).unwrap();
+
+        assert_eq!(capture.pusi_prefix[0].leading_unanchored_bytes, 0);
+        assert_eq!(capture.pusi_prefix[1].leading_unanchored_bytes, 0);
+        assert_eq!(capture.pusi_prefix[1].pes_started_in_previous_play_item_payload_bytes, 5);
+        assert_eq!(capture.pusi_prefix[1].pes_started_in_previous_play_item_payload_packets, 1);
+    }
+
     #[test]
     fn first_two_pcm_edge_indices_start_after_any_untrimmed_candidates() {
         let mut capture = PlaylistDiagnosticItemCapture::default();
