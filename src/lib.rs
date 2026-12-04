@@ -46,6 +46,7 @@ pub use stream_processor::{
     demux_segmented_pid_to_mixed_processors,
     demux_segmented_pid_to_mixed_processors_with_provenance,
     demux_segmented_pid_schedule_to_mixed_processors_with_provenance,
+    demux_segmented_pid_schedule_to_mixed_processors_with_transport_observer,
     FrameProvenance,
     MixedAudioStreamProcessor,
     MixedAudioStreamSummary,
