@@ -24,6 +24,33 @@ pub struct SegmentBoundary {
     pub incoming_segment_index: usize,
     pub outgoing_path: String,
     pub incoming_path: String,
+    /// Logical playlist identity, when supplied by a playlist-aware caller.
+    #[serde(default)]
+    pub outgoing_play_item_index: Option<usize>,
+    #[serde(default)]
+    pub incoming_play_item_index: Option<usize>,
+    #[serde(default)]
+    pub outgoing_clip_id: Option<String>,
+    #[serde(default)]
+    pub incoming_clip_id: Option<String>,
+}
+
+/// One physical source segment with optional logical PlayItem provenance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SegmentedSource {
+    pub path: PathBuf,
+    pub play_item_index: Option<usize>,
+    pub clip_id: Option<String>,
+}
+
+impl SegmentedSource {
+    pub fn new(path: impl AsRef<Path>) -> Self {
+        Self { path: path.as_ref().to_path_buf(), play_item_index: None, clip_id: None }
+    }
+
+    pub fn for_play_item(path: impl AsRef<Path>, play_item_index: usize, clip_id: impl Into<String>) -> Self {
+        Self { path: path.as_ref().to_path_buf(), play_item_index: Some(play_item_index), clip_id: Some(clip_id.into()) }
+    }
 }
 
 /// A lazy, forward-only reader over multiple files treated as one byte stream.
@@ -37,6 +64,8 @@ pub struct SegmentedReader {
     current: Option<File>,
     logical_offset: u64,
     boundaries: Vec<SegmentBoundary>,
+    play_item_indices: Vec<Option<usize>>,
+    clip_ids: Vec<Option<String>>,
 }
 
 impl SegmentedReader {
@@ -50,8 +79,19 @@ impl SegmentedReader {
         I: IntoIterator<Item = P>,
         P: AsRef<Path>,
     {
+        Self::with_sources(paths.into_iter().map(|path| SegmentedSource::new(path)))
+    }
+
+    /// Create a reader retaining both physical-file and logical PlayItem identity.
+    pub fn with_sources<I>(sources: I) -> Self
+    where
+        I: IntoIterator<Item = SegmentedSource>,
+    {
+        let sources = sources.into_iter().collect::<Vec<_>>();
         Self {
-            paths: paths.into_iter().map(|path| path.as_ref().to_path_buf()).collect(),
+            paths: sources.iter().map(|source| source.path.clone()).collect(),
+            play_item_indices: sources.iter().map(|source| source.play_item_index).collect(),
+            clip_ids: sources.iter().map(|source| source.clip_id.clone()).collect(),
             next_path: 0,
             current: None,
             logical_offset: 0,
@@ -95,6 +135,10 @@ impl SegmentedReader {
                 incoming_segment_index: incoming_index,
                 outgoing_path: self.paths[incoming_index - 1].display().to_string(),
                 incoming_path: path.display().to_string(),
+                outgoing_play_item_index: self.play_item_indices[incoming_index - 1],
+                incoming_play_item_index: self.play_item_indices[incoming_index],
+                outgoing_clip_id: self.clip_ids[incoming_index - 1].clone(),
+                incoming_clip_id: self.clip_ids[incoming_index].clone(),
             });
         }
         self.next_path += 1;
