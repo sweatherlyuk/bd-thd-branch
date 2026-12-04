@@ -826,6 +826,12 @@ pub struct DemuxReport {
     /// Source transport-packet provenance for each leading unanchored payload fragment.
     #[serde(default)]
     pub leading_unanchored_packet_details: Vec<LeadingUnanchoredPacket>,
+    /// Non-PUSI payload encountered after a length-delimited PES has completed.
+    /// Retained as unanchored elementary-stream continuation data.
+    #[serde(default)]
+    pub continuation_unanchored_bytes: usize,
+    #[serde(default)]
+    pub continuation_unanchored_packets: usize,
     pub pts_90khz: Vec<u64>,
     /// PTS values unwrapped across the 33-bit MPEG clock rollover.
     #[serde(default)]
@@ -833,6 +839,26 @@ pub struct DemuxReport {
     /// Per-PES elementary payload ranges, retaining PTS association for AU mapping.
     #[serde(default)]
     pub pes_segments: Vec<PesSegment>,
+}
+
+/// Return the declared total PES packet size, when PES_packet_length is nonzero.
+fn declared_pes_total_len(pes: &[u8]) -> Option<usize> {
+    if pes.len() < 6 { return None; }
+    let declared = u16::from_be_bytes([pes[4], pes[5]]) as usize;
+    (declared != 0).then_some(6 + declared)
+}
+
+/// Append only bytes belonging to the current PES. Bytes after its declared
+/// length in the same TS payload are transport stuffing and are not ES data.
+fn append_pes_payload(pes: &mut Vec<u8>, payload: &[u8]) {
+    let remaining = declared_pes_total_len(pes)
+        .map(|total| total.saturating_sub(pes.len()))
+        .unwrap_or(payload.len());
+    pes.extend_from_slice(&payload[..payload.len().min(remaining)]);
+}
+
+fn pes_packet_complete(pes: &[u8]) -> bool {
+    declared_pes_total_len(pes).is_some_and(|total| pes.len() >= total)
 }
 
 /// Extract one PID's PES elementary payload from an MPEG-2 TS or 192-byte M2TS.
@@ -858,7 +884,9 @@ pub fn demux_pid_to_writer<R: Read, W: Write>(mut reader: R, pid: u16, pes_paylo
     let mut report = DemuxReport {
         pid, packet_size, pes_packets: 0, elementary_bytes: 0, continuity_errors: 0, transport_errors: 0, demux_error: None,
         leading_unanchored_bytes: 0, leading_unanchored_packets: 0, leading_unanchored_elementary_start: None,
-        leading_unanchored_elementary_end: None, leading_unanchored_packet_details: Vec::new(), pts_90khz: Vec::new(), unwrapped_pts_90khz: Vec::new(), pes_segments: Vec::new(),
+        leading_unanchored_elementary_end: None, leading_unanchored_packet_details: Vec::new(),
+        continuation_unanchored_bytes: 0, continuation_unanchored_packets: 0,
+        pts_90khz: Vec::new(), unwrapped_pts_90khz: Vec::new(), pes_segments: Vec::new(),
     };
     let mut seen_pusi = false;
     let mut last_cc: Option<u8> = None;
@@ -927,7 +955,7 @@ pub fn demux_pid_to_writer<R: Read, W: Write>(mut reader: R, pid: u16, pes_paylo
             seen_pusi = true;
             flush(&mut current_pes, output, &mut report, pes_payload_prefix, &mut current_pts)?;
             ensure!(payload.len() >= 9 && payload[0..3] == [0, 0, 1], "PID 0x{:04x} payload-unit-start is not a PES header", pid);
-            current_pes.extend_from_slice(payload);
+            append_pes_payload(&mut current_pes, payload);
             let flags = (payload[7] >> 6) & 0x03;
             if flags == 2 || flags == 3 {
                 ensure!(payload.len() >= 14, "truncated PES PTS");
@@ -935,23 +963,42 @@ pub fn demux_pid_to_writer<R: Read, W: Write>(mut reader: R, pid: u16, pes_paylo
                 current_pts = Some((((p[0] as u64 >> 1) & 7) << 30) | ((p[1] as u64) << 22)
                     | (((p[2] as u64 >> 1) & 0x7f) << 15) | ((p[3] as u64) << 7) | ((p[4] as u64 >> 1) & 0x7f));
             }
-        } else if !seen_pusi {
-            if report.leading_unanchored_elementary_start.is_none() { report.leading_unanchored_elementary_start = Some(report.elementary_bytes); }
+            if pes_packet_complete(&current_pes) {
+                flush(&mut current_pes, output, &mut report, pes_payload_prefix, &mut current_pts)?;
+            }
+        } else if !current_pes.is_empty() {
+            append_pes_payload(&mut current_pes, payload);
+            if pes_packet_complete(&current_pes) {
+                flush(&mut current_pes, output, &mut report, pes_payload_prefix, &mut current_pts)?;
+            }
+        } else {
             let elementary_start = report.elementary_bytes;
-            output.write_all(payload).context("writing leading unanchored elementary payload")?;
-            report.leading_unanchored_bytes = report.leading_unanchored_bytes.checked_add(payload.len()).context("leading unanchored byte count overflow")?;
-            report.leading_unanchored_packets += 1;
-            report.elementary_bytes = report.elementary_bytes.checked_add(payload.len() as u64).context("elementary-stream byte count overflow")?;
-            report.leading_unanchored_elementary_end = Some(report.elementary_bytes);
-            report.leading_unanchored_packet_details.push(LeadingUnanchoredPacket {
-                source_packet_index: source_packet_index.get(),
-                source_packet_byte_offset: source_packet_index.get().checked_mul(packet_size as u64).context("source packet byte offset overflow")?,
-                payload_offset_in_packet: sync_offset + payload_pos,
-                payload_length: payload.len(),
-                elementary_start,
-                elementary_end: report.elementary_bytes,
-            });
-        } else if !current_pes.is_empty() { current_pes.extend_from_slice(payload); }
+            output.write_all(payload).context("writing unanchored elementary continuation")?;
+            report.elementary_bytes = report.elementary_bytes.checked_add(payload.len() as u64)
+                .context("elementary-stream byte count overflow")?;
+            if !seen_pusi {
+                if report.leading_unanchored_elementary_start.is_none() {
+                    report.leading_unanchored_elementary_start = Some(elementary_start);
+                }
+                report.leading_unanchored_bytes = report.leading_unanchored_bytes
+                    .checked_add(payload.len()).context("leading unanchored byte count overflow")?;
+                report.leading_unanchored_packets += 1;
+                report.leading_unanchored_elementary_end = Some(report.elementary_bytes);
+                report.leading_unanchored_packet_details.push(LeadingUnanchoredPacket {
+                    source_packet_index: source_packet_index.get(),
+                    source_packet_byte_offset: source_packet_index.get().checked_mul(packet_size as u64)
+                        .context("source packet byte offset overflow")?,
+                    payload_offset_in_packet: sync_offset + payload_pos,
+                    payload_length: payload.len(),
+                    elementary_start,
+                    elementary_end: report.elementary_bytes,
+                });
+            } else {
+                report.continuation_unanchored_bytes = report.continuation_unanchored_bytes
+                    .checked_add(payload.len()).context("continuation unanchored byte count overflow")?;
+                report.continuation_unanchored_packets += 1;
+            }
+        }
         if !advance_packet(&mut reader, &mut packet)? { break; }
     }
     flush(&mut current_pes, output, &mut report, pes_payload_prefix, &mut current_pts)?;
@@ -991,6 +1038,7 @@ impl<'a> MultiPidDemuxState<'a> {
                 leading_unanchored_elementary_start: None,
                 leading_unanchored_elementary_end: None,
                 leading_unanchored_packet_details: Vec::new(),
+                continuation_unanchored_bytes: 0, continuation_unanchored_packets: 0,
                 pts_90khz: Vec::new(), unwrapped_pts_90khz: Vec::new(),
                 pes_segments: Vec::new(),
             },
@@ -1066,7 +1114,7 @@ impl<'a> MultiPidDemuxState<'a> {
             self.flush_pes()?;
             ensure!(payload.len() >= 9 && payload[0..3] == [0, 0, 1],
                 "PID 0x{:04x} payload-unit-start is not a PES header", self.report.pid);
-            self.current_pes.extend_from_slice(payload);
+            append_pes_payload(&mut self.current_pes, payload);
             let flags = (payload[7] >> 6) & 0x03;
             if flags == 2 || flags == 3 {
                 ensure!(payload.len() >= 14, "truncated PES PTS");
@@ -1079,19 +1127,28 @@ impl<'a> MultiPidDemuxState<'a> {
                     | ((p[4] as u64 >> 1) & 0x7f)
                 );
             }
-        } else if !self.seen_pusi {
-            if self.report.leading_unanchored_elementary_start.is_none() {
-                self.report.leading_unanchored_elementary_start = Some(self.report.elementary_bytes);
-            }
-            self.output.write_all(payload).context("writing leading unanchored elementary payload")?;
-            self.report.leading_unanchored_bytes = self.report.leading_unanchored_bytes
-                .checked_add(payload.len()).context("leading unanchored byte count overflow")?;
-            self.report.leading_unanchored_packets += 1;
+            if pes_packet_complete(&self.current_pes) { self.flush_pes()?; }
+        } else if !self.current_pes.is_empty() {
+            append_pes_payload(&mut self.current_pes, payload);
+            if pes_packet_complete(&self.current_pes) { self.flush_pes()?; }
+        } else {
+            self.output.write_all(payload).context("writing unanchored elementary continuation")?;
             self.report.elementary_bytes = self.report.elementary_bytes
                 .checked_add(payload.len() as u64).context("elementary-stream byte count overflow")?;
-            self.report.leading_unanchored_elementary_end = Some(self.report.elementary_bytes);
-        } else if !self.current_pes.is_empty() {
-            self.current_pes.extend_from_slice(payload);
+            if !self.seen_pusi {
+                if self.report.leading_unanchored_elementary_start.is_none() {
+                    self.report.leading_unanchored_elementary_start =
+                        Some(self.report.elementary_bytes - payload.len() as u64);
+                }
+                self.report.leading_unanchored_bytes = self.report.leading_unanchored_bytes
+                    .checked_add(payload.len()).context("leading unanchored byte count overflow")?;
+                self.report.leading_unanchored_packets += 1;
+                self.report.leading_unanchored_elementary_end = Some(self.report.elementary_bytes);
+            } else {
+                self.report.continuation_unanchored_bytes = self.report.continuation_unanchored_bytes
+                    .checked_add(payload.len()).context("continuation unanchored byte count overflow")?;
+                self.report.continuation_unanchored_packets += 1;
+            }
         }
         Ok(())
     }
