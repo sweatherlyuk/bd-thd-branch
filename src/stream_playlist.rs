@@ -59,6 +59,10 @@ impl PlaylistFrameSink for DiscardPlaylistFrameSink {
 pub trait PlaylistFrameObserver {
     fn on_frame(&mut self, _frame: &StreamFrame) -> Result<()> { Ok(()) }
 
+    /// Called only for frames that survived the writer's exact IN/OUT window
+    /// convention, immediately before the shared boundary selector sees them.
+    fn on_trimmed_frame(&mut self, _frame: &StreamFrame) -> Result<()> { Ok(()) }
+
     fn on_selection_decision(&mut self, _decision: &FrameSelectionDecision) -> Result<()> { Ok(()) }
 }
 
@@ -576,6 +580,9 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
     }
 
     fn queue_frame(&mut self, frame: StreamFrame) -> Result<Vec<FrameSelectionDecision>> {
+        if let Some(observer) = self.observer.as_mut() {
+            observer.on_trimmed_frame(&frame)?;
+        }
         let writer = &mut self.writer;
         let report = &mut self.report;
         let continuity_intervals = &mut self.continuity_intervals;
