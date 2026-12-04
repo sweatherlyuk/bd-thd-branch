@@ -2653,12 +2653,15 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
         }
     }
 
-    let mut video_collector = crate::video_timing::VideoTimingCollector::new(scan.items.len());
-    for (item, transport_spool) in scan.items.iter().zip(video_transport_spools.iter_mut()) {
+    for transport_spool in video_transport_spools.iter_mut() {
         transport_spool.flush().context("flushing shared-pass video transport spool")?;
-        video_collector.push_item_from_transport_spool(item, transport_spool);
     }
-    let video_timing = video_collector.finish();
+    let video_timing = crate::video_timing::collect_from_transport_spools(
+        &scan.items,
+        &mut video_transport_spools,
+        Some(&video_timing_pes_csv_path),
+        Some(&video_timing_access_units_csv_path),
+    )?;
     crate::write_json(&video_timing, &video_timing_json_path)?;
     crate::video_timing::write_boundaries_csv(&video_timing, &video_timing_csv_path)?;
     crate::video_timing::write_pes_csv(&video_timing, &video_timing_pes_csv_path)?;
