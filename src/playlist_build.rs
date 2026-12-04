@@ -46,6 +46,7 @@ fn apply_stream_selection_decisions(
     let mut seen: Vec<Vec<bool>> = timelines.iter()
         .map(|timeline| vec![false; timeline.frames.len()])
         .collect();
+    let mut last_source_offsets = vec![None; timelines.len()];
     let mut dropped = 0usize;
 
     for decision in decisions.iter().filter(|decision| decision.codec == codec) {
@@ -55,9 +56,18 @@ fn apply_stream_selection_decisions(
             .context("streamed selection decision references an unknown PlayItem")?;
         ensure!(timeline.play_item_index == Some(decision.play_item_index),
             "streamed selection decision PlayItem identity does not match diagnostic timeline");
-        let frame_index = timeline.frames.iter().position(|frame|
-            frame.source_offset == decision.source_offset
-        ).context("streamed selection decision has no matching diagnostic frame offset")?;
+        // The shared runner's elementary offsets are playlist-global, while
+        // the legacy diagnostic timeline's offsets restart at each PlayItem.
+        // Both paths preserve frame order, so correlate the next decision with
+        // the next frame in that PlayItem and separately validate global offsets.
+        if let Some(previous) = last_source_offsets[item_index] {
+            ensure!(decision.source_offset > previous,
+                "shared selector source offsets are not increasing within PlayItem {}",
+                decision.play_item_index);
+        }
+        last_source_offsets[item_index] = Some(decision.source_offset);
+        let frame_index = seen[item_index].iter().position(|already_seen| !*already_seen)
+            .context("shared selector emitted more decisions than the diagnostic timeline contains")?;
         ensure!(!seen[item_index][frame_index],
             "streamed selector emitted duplicate decisions for PlayItem {} frame offset {}",
             decision.play_item_index, decision.source_offset);
