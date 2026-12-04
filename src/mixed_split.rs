@@ -973,7 +973,7 @@ mod tests {
         source_reader.seek(SeekFrom::Start(0)).unwrap();
         let mut preserved_source = Vec::new();
         source_reader.read_to_end(&mut preserved_source).unwrap();
-        assert_eq!(preserved_source, [truehd.as_slice(), partial].concat());
+        assert_eq!(preserved_source, [truehd, partial].concat());
 
         // The next PlayItem's overlapping window re-reads the frame with its
         // continuation. Only now do both CRC regions pass and the frame vanish
