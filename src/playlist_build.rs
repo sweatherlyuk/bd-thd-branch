@@ -902,7 +902,7 @@ fn apply_pcm_duplicate_selection(
         if !boundary_has_distinct_presentation_pts(timelines, out_index, out_frame_index, in_index, 0) {
             continue;
         }
-        let Some(out_edge> = pcm_edge_for_frame(timelines, edges, out_index, out_frame_index) else { continue };
+        let Some(out_edge) = pcm_edge_for_frame(timelines, edges, out_index, out_frame_index) else { continue };
         let Some(in_edge) = pcm_edge_for_frame(timelines, edges, in_index, 0) else { continue };
         if !pcm_duplicate_match(out_edge, in_edge) { continue; }
 
