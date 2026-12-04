@@ -7,6 +7,8 @@
 
 use anyhow::{ensure, Context, Result};
 use std::collections::HashSet;
+
+const MAX_UNCONSUMED_TRUEHD_BYTES: usize = 16 * 1024 * 1024;
 use truehd::process::{
     decode::Decoder,
     extract::Extractor,
@@ -113,8 +115,13 @@ impl TrueHdStreamProcessor {
             self.prefix_probe.extend_from_slice(&bytes[..take]);
         }
         self.extractor.push_bytes(bytes);
-        self.drain_available(&mut on_access_unit)
-    }
+        self.drain_available(&mut on_access_unit)?;
+        let unconsumed = self.summary.input_bytes
+            .saturating_sub(self.summary.last_complete_au_end_offset);
+        ensure!(unconsumed <= MAX_UNCONSUMED_TRUEHD_BYTES,
+            "TrueHD extractor retained more than {} MiB without completing an access unit",
+            MAX_UNCONSUMED_TRUEHD_BYTES / (1024 * 1024));
+        Ok(())
 
     /// Finalise only at logical playlist EOF. A partial AU or unclassified tail
     /// is an error; an incomplete intermediate chunk is simply retained by the
