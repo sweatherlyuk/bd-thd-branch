@@ -799,14 +799,42 @@ mod tests {
         ]);
         let provenance = frame_provenance_for_range(&spans, 2, 8).unwrap();
         assert_eq!(provenance.pes_anchors, vec![
-            PesFrameAnchor { index: 0, pts_90khz: Some(90_000) },
-            PesFrameAnchor { index: 1, pts_90khz: Some(180_000) },
+            PesFrameAnchor { index: 0, elementary_start: 0, pts_90khz: Some(90_000), pts_unwrapped_90khz: Some(90_000) },
+            PesFrameAnchor { index: 1, elementary_start: 5, pts_90khz: Some(180_000), pts_unwrapped_90khz: Some(180_000) },
         ]);
         assert_eq!(provenance.physical_sources.len(), 2);
         assert_eq!(provenance.physical_sources[0].source_byte_start, 102);
         assert_eq!(provenance.physical_sources[0].source_byte_end, 105);
         assert_eq!(provenance.physical_sources[1].source_byte_start, 0);
         assert_eq!(provenance.physical_sources[1].source_byte_end, 3);
+    }
+
+    #[test]
+    fn frame_provenance_promotes_only_an_exact_pes_start_to_an_au_anchor() {
+        let provenance = FrameProvenance {
+            elementary_start: 10,
+            elementary_end: 20,
+            pes_anchors: vec![
+                PesFrameAnchor {
+                    index: 4,
+                    elementary_start: 10,
+                    pts_90khz: Some(90_000),
+                    pts_unwrapped_90khz: Some(90_000),
+                },
+                PesFrameAnchor {
+                    index: 5,
+                    elementary_start: 15,
+                    pts_90khz: Some(180_000),
+                    pts_unwrapped_90khz: Some(180_000),
+                },
+            ],
+            physical_sources: Vec::new(),
+        };
+        assert_eq!(provenance.exact_pes_start_anchor().map(|anchor| anchor.index), Some(4));
+
+        let mut non_anchored = provenance.clone();
+        non_anchored.elementary_start = 11;
+        assert!(non_anchored.exact_pes_start_anchor().is_none());
     }
 
     #[test]
