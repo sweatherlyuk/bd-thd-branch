@@ -33,7 +33,8 @@ pub mod stream_processor;
 pub mod stream_selection;
 pub use stream_selection::{
     BoundaryFrameQueue, FrameDisposition, FrameSelectionDecision, PcmFrame,
-    StreamCodec, StreamFrame, StreamSelectionReport, StreamSelectionWriter,
+    PlayItemTiming, PlaylistPtsMapper, StreamCodec, StreamFrame,
+    StreamSelectionReport, StreamSelectionWriter,
 };
 pub use stream_processor::{
     demux_pid_to_mixed_processors,
