@@ -983,7 +983,7 @@ pub fn collect_with_csv(
 /// or second read of the source M2TS files is required.
 
 enum VideoPacketMessage {
-    Packet(Vec<u8>),
+    Packet { bytes: [u8; 192], len: usize },
     EndItem,
 }
 
@@ -1015,7 +1015,11 @@ impl VideoTimingPacketStream {
     /// Submit one selected-PID transport packet. The bounded channel applies
     /// back-pressure if the codec scanner is temporarily behind the source.
     pub fn push_packet(&self, packet: &[u8]) -> Result<()> {
-        self.sender.send(VideoPacketMessage::Packet(packet.to_vec()))
+        anyhow::ensure!(matches!(packet.len(), 188 | 192),
+            "unexpected transport packet size {}", packet.len());
+        let mut bytes = [0u8; 192];
+        bytes[..packet.len()].copy_from_slice(packet);
+        self.sender.send(VideoPacketMessage::Packet { bytes, len: packet.len() })
             .map_err(|_| anyhow::anyhow!("incremental video timing worker stopped accepting packets"))
     }
 
@@ -1036,18 +1040,19 @@ impl VideoTimingPacketStream {
 
 struct VideoPacketChannelReader {
     receiver: std::sync::mpsc::Receiver<VideoPacketMessage>,
-    packet: Vec<u8>,
+    packet: [u8; 192],
+    packet_len: usize,
     packet_offset: usize,
     item_ended: bool,
 }
 
 impl VideoPacketChannelReader {
     fn new(receiver: std::sync::mpsc::Receiver<VideoPacketMessage>) -> Self {
-        Self { receiver, packet: Vec::new(), packet_offset: 0, item_ended: false }
+        Self { receiver, packet: [0; 192], packet_len: 0, packet_offset: 0, item_ended: false }
     }
 
     fn begin_item(&mut self) {
-        self.packet.clear();
+        self.packet_len = 0;
         self.packet_offset = 0;
         self.item_ended = false;
     }
@@ -1056,11 +1061,11 @@ impl VideoPacketChannelReader {
     /// starts at its own first packet rather than consuming stale input.
     fn discard_item(&mut self) -> Result<()> {
         if self.item_ended { return Ok(()); }
-        self.packet.clear();
+        self.packet_len = 0;
         self.packet_offset = 0;
         loop {
             match self.receiver.recv() {
-                Ok(VideoPacketMessage::Packet(_)) => {}
+                Ok(VideoPacketMessage::Packet { .. }) => {}
                 Ok(VideoPacketMessage::EndItem) => {
                     self.item_ended = true;
                     return Ok(());
@@ -1075,16 +1080,17 @@ impl Read for VideoPacketChannelReader {
     fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
         if output.is_empty() { return Ok(0); }
         loop {
-            if self.packet_offset < self.packet.len() {
-                let count = output.len().min(self.packet.len() - self.packet_offset);
+            if self.packet_offset < self.packet_len {
+                let count = output.len().min(self.packet_len - self.packet_offset);
                 output[..count].copy_from_slice(&self.packet[self.packet_offset..self.packet_offset + count]);
                 self.packet_offset += count;
                 return Ok(count);
             }
             if self.item_ended { return Ok(0); }
             match self.receiver.recv() {
-                Ok(VideoPacketMessage::Packet(packet)) => {
-                    self.packet = packet;
+                Ok(VideoPacketMessage::Packet { bytes, len }) => {
+                    self.packet = bytes;
+                    self.packet_len = len;
                     self.packet_offset = 0;
                 }
                 Ok(VideoPacketMessage::EndItem) => {
