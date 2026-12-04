@@ -65,6 +65,7 @@ impl MixedClipStreamIndex {
 /// retains only its undecided suffix; source payload bytes are never accumulated.
 pub struct MixedClipStreamWriter<W: Write> {
     output: W,
+    source_output: Option<Box<dyn Write>>,
     scanner: Ac3StreamScanner,
     candidates: Vec<Ac3Candidate>,
     runs: Vec<KeptRun>,
@@ -75,9 +76,15 @@ pub struct MixedClipStreamWriter<W: Write> {
 impl<W: Write> MixedClipStreamWriter<W> {
     pub fn new(output: W) -> Self {
         Self {
-            output, scanner: Ac3StreamScanner::new(), candidates: Vec::new(),
+            output, source_output: None, scanner: Ac3StreamScanner::new(), candidates: Vec::new(),
             runs: Vec::new(), source_len: 0, filtered_len: 0,
         }
+    }
+
+    pub fn with_source_spool(output: W, source_output: impl Write + 'static) -> Self {
+        let mut writer = Self::new(output);
+        writer.source_output = Some(Box::new(source_output));
+        writer
     }
 
     fn accept_scan(&mut self, scan: crate::audio_split::Ac3StreamScanOutput) -> std::io::Result<()> {
@@ -100,6 +107,10 @@ impl<W: Write> MixedClipStreamWriter<W> {
         let final_scan = self.scanner.finish();
         self.accept_scan(final_scan).context("writing final filtered TrueHD suffix")?;
         self.output.flush().context("flushing incremental filtered TrueHD spool")?;
+        if let Some(source) = self.source_output.as_mut() {
+            source.flush().context("flushing original elementary-stream spool")?;
+        }
+        self.source_output.take();
         Ok((self.output, MixedClipStreamIndex {
             source_len: self.source_len,
             filtered_len: self.filtered_len,
@@ -111,6 +122,7 @@ impl<W: Write> MixedClipStreamWriter<W> {
 
 impl<W: Write> Write for MixedClipStreamWriter<W> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if let Some(source) = self.source_output.as_mut() { source.write_all(bytes)?; }
         let scan = self.scanner.push_bytes(bytes);
         self.accept_scan(scan)?;
         self.source_len = self.source_len.checked_add(bytes.len())
