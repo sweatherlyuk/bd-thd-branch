@@ -71,6 +71,8 @@ pub struct StreamFrame {
     pub pts_90khz_subticks: Option<i64>,
     pub duration_90khz_subticks: Option<i64>,
     /// TrueHD only. Unknown remains None and therefore cannot authorise a drop.
+    /// TrueHD AU input clock copied from the parsed syntax; absent for AC-3.
+    pub truehd_input_timing_16: Option<u16>,
     pub major_sync: Option<bool>,
     pub pcm: Option<PcmFrame>,
     pub pcm_decode_error: Option<String>,
@@ -135,6 +137,7 @@ impl StreamFrame {
             source_offset: provenance.elementary_start,
             pts_90khz_subticks,
             duration_90khz_subticks: duration,
+            truehd_input_timing_16: au.input_timing_16,
             major_sync: Some(au.major_sync),
             pcm,
             pcm_decode_error: None,
@@ -169,6 +172,7 @@ impl StreamFrame {
             source_offset: provenance.elementary_start,
             pts_90khz_subticks,
             duration_90khz_subticks: Some(duration),
+            truehd_input_timing_16: None,
             major_sync: None,
             pcm,
             pcm_decode_error: None,
