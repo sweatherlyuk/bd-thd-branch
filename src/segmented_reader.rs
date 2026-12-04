@@ -122,7 +122,10 @@ impl SegmentedReader {
         let mut offsets = Vec::new();
         let mut logical_offset = 0u64;
         for index in 0..self.paths.len() {
-            if index > 0 && self.play_item_indices[index - 1] != self.play_item_indices[index] {
+            if index > 0
+                && self.play_item_indices[index - 1] != self.play_item_indices[index]
+                && offsets.last().copied() != Some(logical_offset)
+            {
                 offsets.push(logical_offset);
             }
             let length = std::fs::metadata(&self.paths[index])?.len();
