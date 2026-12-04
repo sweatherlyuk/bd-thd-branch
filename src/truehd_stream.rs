@@ -60,6 +60,7 @@ pub struct TrueHdStreamProcessor {
     summary: TrueHdStreamSummary,
     finished: bool,
     prefix_probe: Vec<u8>,
+    allow_unclassified_gaps: bool,
 }
 
 impl Default for TrueHdStreamProcessor {
@@ -77,7 +78,14 @@ impl TrueHdStreamProcessor {
             summary: TrueHdStreamSummary::default(),
             finished: false,
             prefix_probe: Vec::with_capacity(16),
+            allow_unclassified_gaps: false,
         }
+    }
+
+    pub fn new_diagnostic() -> Self {
+        let mut processor = Self::new();
+        processor.allow_unclassified_gaps = true;
+        processor
     }
 
     /// Supply another input chunk and synchronously deliver every complete AU
@@ -196,13 +204,38 @@ impl TrueHdStreamProcessor {
                 frame_end <= self.summary.input_bytes,
                 "TrueHD extractor returned AU ending beyond supplied input"
             );
-            if self.summary.access_units > 0 {
-                ensure!(
-                    frame_start == self.summary.last_complete_au_end_offset,
-                    "unclassified bytes between TrueHD access units: previous AU ends at {}, next AU starts at {}",
-                    self.summary.last_complete_au_end_offset,
-                    frame_start
-                );
+            if self.summary.access_units > 0 && frame_start != self.summary.last_complete_au_end_offset {
+                if self.allow_unclassified_gaps && frame_start > self.summary.last_complete_au_end_offset {
+                    let previous_end = self.summary.last_complete_au_end_offset;
+                    if !self.summary.extractor_error_events.iter().any(|event|
+                        event.last_complete_au_end_offset == previous_end
+                    ) {
+                        self.summary.extractor_errors = self.summary.extractor_errors.saturating_add(1);
+                        if self.summary.extractor_error_events.len() < 64 {
+                            self.summary.extractor_error_events.push(
+                                crate::mixed_split::TrueHdExtractorErrorEvent {
+                                    error_debug: "unclassified bytes between complete TrueHD access units".to_owned(),
+                                    filtered_input_end_offset: frame_start,
+                                    last_complete_au_end_offset: previous_end,
+                                    unconsumed_filtered_bytes: frame_start.saturating_sub(previous_end),
+                                    last_complete_source_end_offset: None,
+                                    unconsumed_source_start_offset: None,
+                                    at_logical_eof: false,
+                                }
+                            );
+                        } else {
+                            self.summary.extractor_error_events_omitted =
+                                self.summary.extractor_error_events_omitted.saturating_add(1);
+                        }
+                    }
+                } else {
+                    ensure!(
+                        frame_start == self.summary.last_complete_au_end_offset,
+                        "unclassified bytes between TrueHD access units: previous AU ends at {}, next AU starts at {}",
+                        self.summary.last_complete_au_end_offset,
+                        frame_start
+                    );
+                }
             }
 
             let parsed = self.parser.parse_recovering(&frame);
