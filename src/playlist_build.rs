@@ -511,6 +511,7 @@ impl PlaylistDiagnosticCapture {
             "duration_90khz_subticks": frame.duration_90khz_subticks,
             "truehd_major_sync": frame.major_sync,
             "truehd_initial_timestamp_prefix": frame.truehd_initial_timestamp_prefix,
+            "truehd_filtered_offset": frame.truehd_filtered_offset,
             "truehd_input_timing_16": frame.truehd_input_timing_16,
             "truehd_restart_output_timings": frame.truehd_restart_output_timings,
             "parser_branch_advance_samples": frame.parser_branch_advance_samples,
@@ -2643,6 +2644,7 @@ pub struct PlaylistTimingReport {
     pub video_timing_access_units_csv: String,
     pub audio_timing_json: String,
     pub audio_timing_csv: String,
+    #[serde(default)]
     pub audio_source_provenance_jsonl: String,
     pub truehd_branch_timing_json: String,
     pub truehd_branch_timing_csv: String,
