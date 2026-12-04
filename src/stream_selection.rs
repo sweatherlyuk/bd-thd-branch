@@ -297,7 +297,7 @@ impl BoundaryFrameQueue {
                 } else {
                     self.pending = Some(frame);
                 }
-                self.current_play_item = Some(frame.play_item_index);
+                self.current_play_item = Some(incoming_item);
             }
         }
         self.max_pending_frames = self.max_pending_frames.max(self.pending_frame_count());
