@@ -581,7 +581,7 @@ where
                             clock_play_item = Some(play_item);
                             clock_previous = None;
                         }
-                        current_pes_unwrapped = pts_90khz.map(|raw| {
+                        current_pes_unwrapped = pts_90khz.map(|raw| -> Result<i64> {
                             let unwrapped = unwrap_playlist_pts(raw, clock_previous)?;
                             clock_previous = Some((raw, unwrapped));
                             Ok(unwrapped)
