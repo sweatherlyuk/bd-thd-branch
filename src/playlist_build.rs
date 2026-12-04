@@ -13,7 +13,8 @@ use crate::{
     repair_truehd_file, scan_disc_folder, split_mixed_clip_for_playitem_bounded_stream, split_mixed_clip_for_playitem_diagnostics_stream, TrueHdStreamValidator,
     trim_playitem_timeline, truehd_timeline_from_compact_frames, AssembledTrackReport,
     DiscScanReport, PlaylistFrameSelectionPlan, PlayItemFrameSelection,
-    ConnectionPlanEntry, PTS_SUBTICKS_PER_TICK,
+    ConnectionPlanEntry, PTS_SUBTICKS_PER_TICK, PlaylistStreamPlan,
+    PlaylistStreamSourceItem, PlayItemTiming,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1782,6 +1783,296 @@ pub fn build_playlist_candidates(
     })
 }
 
+fn assembled_report_from_stream(
+    report: &crate::PlaylistStreamWriterReport,
+    play_item_count: usize,
+    codec: &str,
+) -> Result<AssembledTrackReport> {
+    ensure!(report.selected_frame_count > 0, "{codec} streaming output contains no selected frames");
+    ensure!(report.per_play_item_frame_counts.len() == play_item_count,
+        "{codec} streaming report has {} PlayItem counts; expected {play_item_count}",
+        report.per_play_item_frame_counts.len());
+    ensure!(report.per_play_item_frame_counts.iter().all(|count| *count > 0),
+        "{codec} streaming output has a PlayItem with no selected frames");
+    ensure!(report.timeline_frame_count == report.selected_frame_count,
+        "{codec} continuity report covers {} frames but output selected {}",
+        report.timeline_frame_count, report.selected_frame_count);
+    Ok(AssembledTrackReport {
+        play_item_count,
+        selected_frame_count: report.selected_frame_count,
+        output_bytes: usize::try_from(report.output_bytes)
+            .context("streamed output exceeds addressable report size")?,
+        initial_offset_90khz_subticks: report.initial_offset_90khz_subticks
+            .context("{codec} streaming output has no initial PTS")?,
+        per_play_item_frame_counts: report.per_play_item_frame_counts.clone(),
+        note: format!(
+            "bounded playlist-wide streaming; selected compressed {codec} frames were written unchanged in playlist order after exact PES-anchor PTS mapping, IN/OUT trimming and PCM boundary selection"
+        ),
+    })
+}
+
+fn timeline_continuity_from_stream(
+    report: &crate::PlaylistStreamWriterReport,
+) -> TimelineContinuityCheck {
+    TimelineContinuityCheck {
+        frame_count: report.timeline_frame_count,
+        gap_count: report.timeline_gap_count,
+        overlap_count: report.timeline_overlap_count,
+        largest_gap_subticks: report.largest_gap_90khz_subticks,
+        largest_overlap_subticks: report.largest_overlap_90khz_subticks,
+        status: if report.timeline_gap_count == 0 && report.timeline_overlap_count == 0 {
+            "passed".into()
+        } else {
+            "warning".into()
+        },
+    }
+}
+
+pub fn build_playlist_candidates(
+    disc_root: &Path,
+    playlist: &Path,
+    output_dir: &Path,
+    audio_layout: &str,
+    skip_output_file_validation: bool,
+) -> Result<PlaylistBuildReport> {
+    ensure!(matches!(audio_layout, "separate" | "interleaved" | "both"),
+        "invalid audio layout {audio_layout:?}; expected separate, interleaved, or both");
+    let scan = scan_disc_folder(disc_root, playlist)?;
+    fs::create_dir_all(output_dir)
+        .with_context(|| format!("creating output directory {}", output_dir.display()))?;
+    cleanup_stale_work_directories(output_dir)?;
+
+    let write_separate = matches!(audio_layout, "separate" | "both");
+    let write_interleaved = matches!(audio_layout, "interleaved" | "both");
+    let play_item_count = scan.items.len();
+    let stream_items = scan.items.iter().map(|item| {
+        ensure!(item.stream_exists, "PlayItem {} references missing M2TS {}",
+            item.index, item.stream_path);
+        ensure!(item.matched_truehd_pids.len() == 1,
+            "PlayItem {} clip {} has {} corroborated TrueHD PIDs; refusing to guess",
+            item.index, item.clip_id, item.matched_truehd_pids.len());
+        Ok(PlaylistStreamSourceItem {
+            stream_path: item.stream_path.clone().into(),
+            timing: PlayItemTiming {
+                play_item_index: item.index,
+                in_time_45khz: item.in_time_45khz,
+                out_time_45khz: item.out_time_45khz,
+            },
+            clip_id: item.clip_id.clone(),
+            connection_condition: Some(item.connection_condition),
+            audio_pid: item.matched_truehd_pids[0],
+        })
+    }).collect::<Result<Vec<_>>>()?;
+    let stream_plan = PlaylistStreamPlan::new(stream_items)
+        .context("constructing playlist-wide streaming plan")?;
+
+    // All requested layouts are produced from one demux/codec pass. The
+    // interleaved mode also tees per-codec streams to temporary files so
+    // TrueHD validation/repair and legacy report fields remain available.
+    let truehd_output_path = output_dir.join("playlist.thd");
+    let ac3_output_path = output_dir.join("playlist.ac3");
+    let interleaved_output_path = output_dir.join("playlist.interleaved.thd");
+    let mut truehd_temp = tempfile::NamedTempFile::new_in(output_dir)
+        .context("creating temporary TrueHD output file")?;
+    let mut ac3_temp = tempfile::NamedTempFile::new_in(output_dir)
+        .context("creating temporary AC-3 output file")?;
+    let mut interleaved_temp = if write_interleaved {
+        Some(tempfile::NamedTempFile::new_in(output_dir)
+            .context("creating temporary interleaved output file")?)
+    } else {
+        None
+    };
+
+    let (stream_report, interleaved_merge_report) = if write_interleaved {
+        let interleaved_temp_ref = interleaved_temp.as_ref()
+            .context("interleaved output temporary file was not created")?;
+        let run = stream_plan.run_interleaved_with_separate_outputs(
+            BufWriter::new(truehd_temp.reopen().context("reopening temporary TrueHD output")?),
+            BufWriter::new(ac3_temp.reopen().context("reopening temporary AC-3 output")?),
+            BufWriter::new(interleaved_temp_ref.reopen()
+                .context("reopening temporary interleaved output")?),
+            |_| Ok(()),
+        ).context("streaming playlist into separate and interleaved outputs")?;
+        let mut truehd_writer = run.truehd_output;
+        let mut ac3_writer = run.ac3_output;
+        let mut interleaved_writer = run.interleaved_output;
+        truehd_writer.flush().context("flushing streamed TrueHD output")?;
+        ac3_writer.flush().context("flushing streamed AC-3 output")?;
+        interleaved_writer.flush().context("flushing streamed interleaved output")?;
+        drop((truehd_writer, ac3_writer, interleaved_writer));
+        truehd_temp.as_file().sync_all().context("syncing temporary TrueHD output")?;
+        ac3_temp.as_file().sync_all().context("syncing temporary AC-3 output")?;
+        interleaved_temp_ref.as_file().sync_all()
+            .context("syncing temporary interleaved output")?;
+        (run.report, Some(run.interleaved_merge))
+    } else {
+        let run = stream_plan.run(
+            BufWriter::new(truehd_temp.reopen().context("reopening temporary TrueHD output")?),
+            BufWriter::new(ac3_temp.reopen().context("reopening temporary AC-3 output")?),
+            |_| Ok(()),
+        ).context("streaming playlist into separate codec outputs")?;
+        let mut truehd_writer = run.truehd_output;
+        let mut ac3_writer = run.ac3_output;
+        truehd_writer.flush().context("flushing streamed TrueHD output")?;
+        ac3_writer.flush().context("flushing streamed AC-3 output")?;
+        drop((truehd_writer, ac3_writer));
+        truehd_temp.as_file().sync_all().context("syncing temporary TrueHD output")?;
+        ac3_temp.as_file().sync_all().context("syncing temporary AC-3 output")?;
+        (run.report, None)
+    };
+
+    ensure!(stream_report.demux.pes_packets > 0,
+        "playlist contains no PES packets for its selected TrueHD PID schedule");
+    ensure!(stream_report.demux.continuity_errors == 0,
+        "playlist audio PID schedule has {} transport continuity errors",
+        stream_report.demux.continuity_errors);
+    ensure!(stream_report.demux.transport_errors == 0,
+        "playlist audio PID schedule has {} transport error indicators",
+        stream_report.demux.transport_errors);
+
+    let truehd_assembly_report = assembled_report_from_stream(
+        &stream_report.truehd_writer, play_item_count, "TrueHD",
+    )?;
+    let ac3_counts = &stream_report.ac3_writer.per_play_item_frame_counts;
+    ensure!(ac3_counts.len() == play_item_count,
+        "streamed AC-3 writer did not report every PlayItem");
+    let ac3_presence = ac3_counts.first().is_some_and(|count| *count > 0);
+    ensure!(ac3_counts.iter().all(|count| (*count > 0) == ac3_presence),
+        "AC-3 core presence differs between PlayItems; refusing to assemble an incomplete playlist AC-3 track");
+    let (ac3_assembly_report, ac3_crc_valid) = if ac3_presence {
+        (Some(assembled_report_from_stream(
+            &stream_report.ac3_writer, play_item_count, "AC-3",
+        )?), Some(true))
+    } else {
+        (None, None)
+    };
+    if write_interleaved {
+        ensure!(ac3_presence,
+            "interleaved output was requested, but the playlist has no AC-3 core");
+        ensure!(interleaved_merge_report.is_some(),
+            "interleaved output was requested but the streaming merge did not complete");
+    }
+
+    // Validate the selected TrueHD stream before publishing any requested file.
+    let mut truehd_validation = if skip_output_file_validation {
+        None
+    } else {
+        let mut validator = TrueHdStreamValidator::new_all_presentations()?;
+        let mut file = fs::File::open(truehd_temp.path())
+            .context("opening streamed TrueHD candidate for validation")?;
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            let count = file.read(&mut buffer)
+                .context("reading streamed TrueHD candidate for validation")?;
+            if count == 0 { break; }
+            validator.push_bytes(&buffer[..count])?;
+        }
+        Some(validator.finish())
+    };
+    let truehd_lossless_check_mismatches_before_repair =
+        truehd_validation.as_ref().map(|report| report.lossless_check_mismatch_count);
+    let mut truehd_repair_summary = None;
+    if let Some(report) = &truehd_validation {
+        ensure!(report.parse_errors == 0 && report.decode_errors == 0,
+            "streamed TrueHD candidate did not pass parser/decoder audit ({} parse errors, {} decode/audit errors)",
+            report.parse_errors, report.decode_errors);
+    }
+    if truehd_validation.as_ref().is_some_and(|report| report.lossless_check_mismatch_count > 0) {
+        truehd_repair_summary = Some(
+            repair_truehd_file(truehd_temp.path())
+                .context("repairing TrueHD restart-header lossless checks")?
+        );
+        let mut final_validator = TrueHdStreamValidator::new_all_presentations()?;
+        let mut repaired_file = fs::File::open(truehd_temp.path())
+            .context("opening repaired TrueHD candidate for final validation")?;
+        let mut validation_buffer = [0u8; 64 * 1024];
+        loop {
+            let count = repaired_file.read(&mut validation_buffer)
+                .context("reading repaired TrueHD candidate for final validation")?;
+            if count == 0 { break; }
+            final_validator.push_bytes(&validation_buffer[..count])?;
+        }
+        let final_report = final_validator.finish();
+        ensure!(final_report.parse_errors == 0 && final_report.decode_errors == 0,
+            "repaired TrueHD output did not pass parser/decoder validation ({} parse errors, {} decode/audit errors)",
+            final_report.parse_errors, final_report.decode_errors);
+        ensure!(final_report.lossless_check_mismatch_count == 0,
+            "repaired TrueHD output still has {} lossless-check mismatches",
+            final_report.lossless_check_mismatch_count);
+        truehd_validation = Some(final_report);
+    }
+
+    // Publish only after streaming, all codec checks, and TrueHD repair complete.
+    if write_separate {
+        truehd_temp.persist(&truehd_output_path)
+            .map_err(|error| error.error)
+            .with_context(|| format!("publishing {}", truehd_output_path.display()))?;
+        if ac3_presence {
+            ac3_temp.persist(&ac3_output_path)
+                .map_err(|error| error.error)
+                .with_context(|| format!("publishing {}", ac3_output_path.display()))?;
+        } else {
+            drop(ac3_temp);
+        }
+    } else {
+        drop(truehd_temp);
+        drop(ac3_temp);
+    }
+    if let Some(temporary) = interleaved_temp.take() {
+        temporary.persist(&interleaved_output_path)
+            .map_err(|error| error.error)
+            .with_context(|| format!("publishing {}", interleaved_output_path.display()))?;
+    }
+
+    let truehd_timeline_continuity = timeline_continuity_from_stream(&stream_report.truehd_writer);
+    let ac3_timeline_continuity = ac3_presence.then(||
+        timeline_continuity_from_stream(&stream_report.ac3_writer)
+    );
+    let ac3_decode_check = if write_separate && ac3_presence {
+        Some(decode_ac3_natively(&ac3_output_path))
+    } else {
+        None
+    };
+
+    let truehd_output = write_separate.then(|| truehd_output_path.display().to_string());
+    let ac3_output = if write_separate && ac3_presence {
+        Some(ac3_output_path.display().to_string())
+    } else {
+        None
+    };
+    let interleaved_output = interleaved_merge_report.as_ref()
+        .map(|_| interleaved_output_path.display().to_string());
+
+    Ok(PlaylistBuildReport {
+        disc_scan: scan,
+        audio_layout: audio_layout.to_string(),
+        truehd_output,
+        ac3_output,
+        interleaved_output,
+        duplicate_truehd_aus_removed: stream_report.truehd_writer.dropped_frame_count,
+        duplicate_ac3_frames_removed: if ac3_presence {
+            stream_report.ac3_writer.dropped_frame_count
+        } else {
+            0
+        },
+        truehd_assembly: truehd_assembly_report,
+        ac3_assembly: ac3_assembly_report,
+        truehd_inspection_performed: truehd_validation.is_some(),
+        output_file_validation_skipped: skip_output_file_validation,
+        truehd_parse_errors: truehd_validation.as_ref().map(|report| report.parse_errors),
+        truehd_decode_errors: truehd_validation.as_ref().map(|report| report.decode_errors),
+        truehd_lossless_check_count: truehd_validation.as_ref().map(|report| report.lossless_check_count),
+        truehd_lossless_check_mismatch_count: truehd_validation.as_ref().map(|report| report.lossless_check_mismatch_count),
+        truehd_lossless_check_mismatches_before_repair,
+        truehd_restart_headers_repaired: truehd_repair_summary.as_ref().map(|report| report.restart_headers_patched),
+        truehd_substreams_reintegrity_updated: truehd_repair_summary.as_ref().map(|report| report.substreams_reintegrity_updated),
+        ac3_crc_valid,
+        ac3_decode_check,
+        truehd_timeline_continuity,
+        ac3_timeline_continuity,
+        warning: "TrueHD and AC-3 selection removes only confirmed PCM-matching boundary duplicates. Retained compressed frame/AU bytes and embedded timing fields are not retimed. AC-3 boundary PCM is decoded with a fresh decoder per frame; reference-disc and player interoperability have not yet been validated.".to_string(),
+    })
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlayItemTrueHdExtractorErrorDiagnostic {
     pub play_item_index: usize,
