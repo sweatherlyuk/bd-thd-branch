@@ -389,6 +389,7 @@ impl PlaylistStreamPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{cell::RefCell, rc::Rc};
 
     fn item(index: usize, path: &str, pid: u16) -> PlaylistStreamSourceItem {
         PlaylistStreamSourceItem {
@@ -420,12 +421,17 @@ mod tests {
         packet[0] = 0x47;
         packet[1] = (((pid >> 8) as u8) & 0x1f) | if pusi { 0x40 } else { 0 };
         packet[2] = pid as u8;
-        packet[3] = 0x30 | (cc & 0x0f);
-        let adaptation_len = 183 - payload.len();
-        packet[4] = adaptation_len as u8;
-        if adaptation_len > 0 { packet[5] = 0; }
-        let start = 5 + adaptation_len;
-        packet[start..start + payload.len()].copy_from_slice(payload);
+        if payload.len() == 184 {
+            packet[3] = 0x10 | (cc & 0x0f);
+            packet[4..].copy_from_slice(payload);
+        } else {
+            packet[3] = 0x30 | (cc & 0x0f);
+            let adaptation_len = 183 - payload.len();
+            packet[4] = adaptation_len as u8;
+            if adaptation_len > 0 { packet[5] = 0; }
+            let start = 5 + adaptation_len;
+            packet[start..start + payload.len()].copy_from_slice(payload);
+        }
         packet
     }
 
