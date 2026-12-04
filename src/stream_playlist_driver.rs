@@ -454,11 +454,21 @@ mod tests {
     }
 
     #[derive(Clone, Default)]
-    struct DecisionRecorder(Rc<RefCell<Vec<crate::FrameSelectionDecision>>>);
+    struct DecisionRecorder {
+        decisions: Rc<RefCell<Vec<crate::FrameSelectionDecision>>>,
+        prefixes: Rc<RefCell<Vec<(usize, bool)>>>,
+    }
 
     impl PlaylistFrameObserver for DecisionRecorder {
+        fn on_frame(&mut self, frame: &crate::StreamFrame) -> Result<()> {
+            self.prefixes.borrow_mut().push((
+                frame.play_item_index, frame.truehd_initial_timestamp_prefix,
+            ));
+            Ok(())
+        }
+
         fn on_selection_decision(&mut self, decision: &crate::FrameSelectionDecision) -> Result<()> {
-            self.0.borrow_mut().push(decision.clone());
+            self.decisions.borrow_mut().push(decision.clone());
             Ok(())
         }
     }
@@ -466,25 +476,41 @@ mod tests {
     #[test]
     fn observed_diagnostic_runner_matches_process_selection_without_audio_spools() {
         let directory = tempfile::tempdir().unwrap();
-        let source = directory.path().join("source.m2ts");
+        let first_source = directory.path().join("first.m2ts");
+        let second_source = directory.path().join("second.m2ts");
         let transport = truehd_transport(0x1100, truehd::process::EXAMPLE_DATA);
-        std::fs::write(&source, transport).unwrap();
+        std::fs::write(&first_source, &transport).unwrap();
+        std::fs::write(&second_source, &transport).unwrap();
 
-        let plan = PlaylistStreamPlan::new(vec![PlaylistStreamSourceItem {
-            stream_path: source.clone(),
-            timing: PlayItemTiming {
-                play_item_index: 1,
-                in_time_45khz: 0,
-                out_time_45khz: 45_000,
+        let plan = PlaylistStreamPlan::new(vec![
+            PlaylistStreamSourceItem {
+                stream_path: first_source,
+                timing: PlayItemTiming {
+                    play_item_index: 1,
+                    in_time_45khz: 0,
+                    out_time_45khz: 45_000,
+                },
+                clip_id: "00001".into(),
+                connection_condition: Some(0),
+                audio_pid: 0x1100,
             },
-            clip_id: "00001".into(),
-            connection_condition: Some(0),
-            audio_pid: 0x1100,
-        }]).unwrap();
+            PlaylistStreamSourceItem {
+                stream_path: second_source,
+                timing: PlayItemTiming {
+                    play_item_index: 2,
+                    in_time_45khz: 0,
+                    out_time_45khz: 45_000,
+                },
+                clip_id: "00002".into(),
+                connection_condition: Some(5),
+                audio_pid: 0x1100,
+            },
+        ]).unwrap();
 
         let process_output = plan.clone().run(Vec::new(), Vec::new(), |_| Ok(())).unwrap();
         let recorder = DecisionRecorder::default();
-        let observed_decisions = recorder.0.clone();
+        let observed_decisions = recorder.decisions.clone();
+        let observed_prefixes = recorder.prefixes.clone();
         let diagnostic_report = plan.run_observed(
             recorder,
             DecisionRecorder::default(),
@@ -508,12 +534,17 @@ mod tests {
             diagnostic_report.truehd_writer.selected_frame_count
                 + diagnostic_report.truehd_writer.dropped_frame_count,
         );
+        assert!(observed_prefixes.borrow().iter().any(|(item, prefix)| *item == 2 && *prefix),
+            "second PlayItem's initial timestamp prefix must establish its own exact PES PTS anchor");
 
-        let files = std::fs::read_dir(directory.path()).unwrap()
+        let mut files = std::fs::read_dir(directory.path()).unwrap()
             .map(|entry| entry.unwrap().file_name())
             .collect::<Vec<_>>();
-        assert_eq!(files, vec![std::ffi::OsString::from("source.m2ts")],
-            "diagnostic audio processing must not create source/TrueHD/AC-3 ES spools");
+        files.sort();
+        assert_eq!(files, vec![
+            std::ffi::OsString::from("first.m2ts"),
+            std::ffi::OsString::from("second.m2ts"),
+        ], "diagnostic audio processing must not create source/TrueHD/AC-3 ES spools");
     }
 
     #[test]
