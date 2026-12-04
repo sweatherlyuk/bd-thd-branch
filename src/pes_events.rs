@@ -207,6 +207,7 @@ where
     };
     let mut current: Option<CurrentPes> = None;
     let mut next_pes_index = 0u64;
+    let mut reported_pes_index: Option<u64> = None;
     let mut seen_pusi = false;
     let mut last_cc = None;
     let mut packet_index = 0u64;
@@ -254,12 +255,13 @@ where
 
                 if let Some(pes) = current.as_mut() {
                     let completed = feed_pes(pes, payload, source, &mut report.elementary_bytes, &mut callback)?;
-                    if pes.started && report.pes_segments.last().is_none_or(|segment: &PesSegment| segment.elementary_start != pes.elementary_start) {
+                    if pes.started && reported_pes_index != Some(pes.index) {
                         report.pes_segments.push(PesSegment {
                             elementary_start: pes.elementary_start, elementary_end: report.elementary_bytes,
                             pts_90khz: pes.pts, unwrapped_pts_90khz: None,
                         });
                         report.pes_packets += 1;
+                        reported_pes_index = Some(pes.index);
                         if let Some(pts) = pes.pts { report.pts_90khz.push(pts); }
                     } else if pes.started {
                         if let Some(segment) = report.pes_segments.last_mut() {
