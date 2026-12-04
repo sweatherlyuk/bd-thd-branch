@@ -404,6 +404,112 @@ mod tests {
         }
     }
 
+    fn encode_pts(pts: u64) -> [u8; 5] {
+        [
+            ((((pts >> 30) & 0x07) << 1) as u8) | 0x21,
+            (pts >> 22) as u8,
+            ((((pts >> 15) & 0x7f) << 1) as u8) | 1,
+            (pts >> 7) as u8,
+            (((pts & 0x7f) << 1) as u8) | 1,
+        ]
+    }
+
+    fn ts_packet(pid: u16, cc: u8, pusi: bool, payload: &[u8]) -> Vec<u8> {
+        assert!(payload.len() <= 184);
+        let mut packet = vec![0xff; 188];
+        packet[0] = 0x47;
+        packet[1] = (((pid >> 8) as u8) & 0x1f) | if pusi { 0x40 } else { 0 };
+        packet[2] = pid as u8;
+        packet[3] = 0x30 | (cc & 0x0f);
+        let adaptation_len = 183 - payload.len();
+        packet[4] = adaptation_len as u8;
+        if adaptation_len > 0 { packet[5] = 0; }
+        let start = 5 + adaptation_len;
+        packet[start..start + payload.len()].copy_from_slice(payload);
+        packet
+    }
+
+    fn truehd_transport(pid: u16, elementary: &[u8]) -> Vec<u8> {
+        let pts = encode_pts(0);
+        let pes_length = elementary.len() + 8;
+        assert!(pes_length <= u16::MAX as usize);
+        let mut pes = vec![
+            0, 0, 1, 0xbd,
+            (pes_length >> 8) as u8, pes_length as u8,
+            0x80, 0x80, 5,
+        ];
+        pes.extend_from_slice(&pts);
+        pes.extend_from_slice(elementary);
+        let mut transport = Vec::new();
+        for (index, chunk) in pes.chunks(184).enumerate() {
+            transport.extend_from_slice(&ts_packet(pid, (index & 0x0f) as u8, index == 0, chunk));
+        }
+        transport
+    }
+
+    #[derive(Clone, Default)]
+    struct DecisionRecorder(Rc<RefCell<Vec<crate::FrameSelectionDecision>>>);
+
+    impl PlaylistFrameObserver for DecisionRecorder {
+        fn on_selection_decision(&mut self, decision: &crate::FrameSelectionDecision) -> Result<()> {
+            self.0.borrow_mut().push(decision.clone());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn observed_diagnostic_runner_matches_process_selection_without_audio_spools() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source.m2ts");
+        let transport = truehd_transport(0x1100, truehd::process::EXAMPLE_DATA);
+        std::fs::write(&source, transport).unwrap();
+
+        let plan = PlaylistStreamPlan::new(vec![PlaylistStreamSourceItem {
+            stream_path: source.clone(),
+            timing: PlayItemTiming {
+                play_item_index: 1,
+                in_time_45khz: 0,
+                out_time_45khz: 45_000,
+            },
+            clip_id: "00001".into(),
+            connection_condition: Some(0),
+            audio_pid: 0x1100,
+        }]).unwrap();
+
+        let process_output = plan.clone().run(Vec::new(), Vec::new(), |_| Ok(())).unwrap();
+        let recorder = DecisionRecorder::default();
+        let observed_decisions = recorder.0.clone();
+        let diagnostic_report = plan.run_observed(
+            recorder,
+            DecisionRecorder::default(),
+            |_| Ok(()),
+        ).unwrap();
+
+        assert_eq!(
+            diagnostic_report.truehd_writer.selected_frame_count,
+            process_output.report.truehd_writer.selected_frame_count,
+        );
+        assert_eq!(
+            diagnostic_report.truehd_writer.dropped_frame_count,
+            process_output.report.truehd_writer.dropped_frame_count,
+        );
+        assert_eq!(
+            diagnostic_report.truehd_writer.output_bytes as usize,
+            process_output.truehd_output.len(),
+        );
+        assert_eq!(
+            observed_decisions.borrow().len(),
+            diagnostic_report.truehd_writer.selected_frame_count
+                + diagnostic_report.truehd_writer.dropped_frame_count,
+        );
+
+        let files = std::fs::read_dir(directory.path()).unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(files, vec![std::ffi::OsString::from("source.m2ts")],
+            "diagnostic audio processing must not create source/TrueHD/AC-3 ES spools");
+    }
+
     #[test]
     fn plan_preserves_repeated_clip_as_distinct_playlist_sources() {
         let mut second = item(2, "00001.m2ts", 0x1100);
