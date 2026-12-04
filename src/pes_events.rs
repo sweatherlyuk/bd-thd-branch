@@ -14,6 +14,7 @@ pub struct PesSourcePosition {
     pub packet_index: u64,
     pub packet_byte_offset: u64,
     pub payload_offset_in_packet: usize,
+    pub packet_size: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -26,6 +27,7 @@ pub enum PesEvent<'a> {
     },
     Payload {
         index: u64,
+        pts_90khz: Option<u64>,
         elementary_offset: u64,
         bytes: &'a [u8],
         source: PesSourcePosition,
@@ -117,6 +119,8 @@ where
         let take = needed.min(input.len());
         pes.header.extend_from_slice(&input[..take]);
         pes.bytes_seen = pes.bytes_seen.checked_add(take).context("PES byte count overflow")?;
+        consumed_from_packet = consumed_from_packet.checked_add(take)
+            .context("PES packet payload offset overflow")?;
         input = &input[take..];
 
         if pes.header.len() >= 9 && pes.header_end.is_none() {
@@ -161,11 +165,21 @@ where
 
     if !payload.is_empty() {
         let start = *elementary_bytes;
+        let payload_source = PesSourcePosition {
+            packet_index: source.packet_index,
+            packet_byte_offset: source.packet_byte_offset,
+            payload_offset_in_packet: source.payload_offset_in_packet
+                .checked_add(consumed_from_packet)
+                .and_then(|offset| offset.checked_add(skip))
+                .context("PES elementary payload source offset overflow")?,
+            packet_size: source.packet_size,
+        };
         callback(PesEvent::Payload {
             index: pes.index,
+            pts_90khz: pes.pts,
             elementary_offset: start,
             bytes: payload,
-            source,
+            source: payload_source,
         })?;
         *elementary_bytes = elementary_bytes.checked_add(payload.len() as u64)
             .context("elementary-stream byte count overflow")?;
@@ -242,6 +256,7 @@ where
                     packet_byte_offset: packet_index.checked_mul(packet_size as u64)
                         .context("source packet byte offset overflow")?,
                     payload_offset_in_packet: sync_offset + payload_pos,
+                    packet_size,
                 };
 
                 if pusi {
