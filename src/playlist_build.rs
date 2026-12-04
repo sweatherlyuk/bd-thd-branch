@@ -314,7 +314,8 @@ impl PlaylistDiagnosticCapture {
     fn anchor_fields(&mut self, item_index: usize, frame_index: usize, frame: &StreamFrame)
         -> (Option<String>, Option<usize>, Option<u64>, Option<i64>, Option<i64>)
     {
-        let initial_prefix_anchor = frame.provenance.initial_timestamp_prefix_anchor.clone();
+        let initial_prefix_anchor = frame.provenance.initial_timestamp_prefix_anchor.clone()
+            .filter(|anchor| anchor.pts_unwrapped_90khz.is_some());
         let active = initial_prefix_anchor.clone()
             .or_else(|| self.active_pes_anchors[item_index].clone()
                 .filter(|anchor| anchor.elementary_start <= frame.provenance.elementary_start));
