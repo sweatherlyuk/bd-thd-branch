@@ -981,6 +981,187 @@ pub fn collect_with_csv(
 /// Build the video diagnostics from the selected-PID transport packets captured
 /// during the authoritative playlist-wide demux pass. No elementary-stream spool
 /// or second read of the source M2TS files is required.
+
+enum VideoPacketMessage {
+    Packet(Vec<u8>),
+    EndItem,
+}
+
+/// Bounded packet hand-off from the authoritative playlist reader to the
+/// incremental video TS/PES and codec scanners. The synchronous channel caps
+/// queued transport data; no selected-video transport spool is created.
+pub struct VideoTimingPacketStream {
+    sender: std::sync::mpsc::SyncSender<VideoPacketMessage>,
+    worker: std::thread::JoinHandle<Result<VideoTimingReport>>,
+}
+
+impl VideoTimingPacketStream {
+    pub fn new(
+        items: &[crate::DiscPlayItemReport],
+        pes_csv: Option<&Path>,
+        access_units_csv: Option<&Path>,
+    ) -> Result<Self> {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(128);
+        let items = items.to_vec();
+        let pes_csv = pes_csv.map(Path::to_path_buf);
+        let access_units_csv = access_units_csv.map(Path::to_path_buf);
+        let worker = std::thread::Builder::new()
+            .name("video-timing-stream".to_owned())
+            .spawn(move || collect_from_packet_channel(items, receiver, pes_csv.as_deref(), access_units_csv.as_deref()))
+            .context("starting incremental video timing worker")?;
+        Ok(Self { sender, worker })
+    }
+
+    /// Submit one selected-PID transport packet. The bounded channel applies
+    /// back-pressure if the codec scanner is temporarily behind the source.
+    pub fn push_packet(&self, packet: &[u8]) -> Result<()> {
+        self.sender.send(VideoPacketMessage::Packet(packet.to_vec()))
+            .map_err(|_| anyhow::anyhow!("incremental video timing worker stopped accepting packets"))
+    }
+
+    /// Mark the end of one logical PlayItem. Repeated physical clips remain
+    /// separate because each item receives its own scanner and timeline.
+    pub fn finish_item(&self) -> Result<()> {
+        self.sender.send(VideoPacketMessage::EndItem)
+            .map_err(|_| anyhow::anyhow!("incremental video timing worker stopped before PlayItem end"))
+    }
+
+    /// Close the packet stream and collect the completed bounded report.
+    pub fn finish(self) -> Result<VideoTimingReport> {
+        let Self { sender, worker } = self;
+        drop(sender);
+        worker.join().map_err(|_| anyhow::anyhow!("incremental video timing worker panicked"))?
+    }
+}
+
+struct VideoPacketChannelReader {
+    receiver: std::sync::mpsc::Receiver<VideoPacketMessage>,
+    packet: Vec<u8>,
+    packet_offset: usize,
+    item_ended: bool,
+}
+
+impl VideoPacketChannelReader {
+    fn new(receiver: std::sync::mpsc::Receiver<VideoPacketMessage>) -> Self {
+        Self { receiver, packet: Vec::new(), packet_offset: 0, item_ended: false }
+    }
+
+    fn begin_item(&mut self) {
+        self.packet.clear();
+        self.packet_offset = 0;
+        self.item_ended = false;
+    }
+
+    /// Discard any queued remainder after a parse error so the next PlayItem
+    /// starts at its own first packet rather than consuming stale input.
+    fn discard_item(&mut self) -> Result<()> {
+        if self.item_ended { return Ok(()); }
+        self.packet.clear();
+        self.packet_offset = 0;
+        loop {
+            match self.receiver.recv() {
+                Ok(VideoPacketMessage::Packet(_)) => {}
+                Ok(VideoPacketMessage::EndItem) => {
+                    self.item_ended = true;
+                    return Ok(());
+                }
+                Err(_) => anyhow::bail!("video packet stream closed before PlayItem end"),
+            }
+        }
+    }
+}
+
+impl Read for VideoPacketChannelReader {
+    fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+        if output.is_empty() { return Ok(0); }
+        loop {
+            if self.packet_offset < self.packet.len() {
+                let count = output.len().min(self.packet.len() - self.packet_offset);
+                output[..count].copy_from_slice(&self.packet[self.packet_offset..self.packet_offset + count]);
+                self.packet_offset += count;
+                return Ok(count);
+            }
+            if self.item_ended { return Ok(0); }
+            match self.receiver.recv() {
+                Ok(VideoPacketMessage::Packet(packet)) => {
+                    self.packet = packet;
+                    self.packet_offset = 0;
+                }
+                Ok(VideoPacketMessage::EndItem) => {
+                    self.item_ended = true;
+                    return Ok(0);
+                }
+                Err(_) => return Ok(0),
+            }
+        }
+    }
+}
+
+fn collect_from_packet_channel(
+    items: Vec<crate::DiscPlayItemReport>,
+    receiver: std::sync::mpsc::Receiver<VideoPacketMessage>,
+    pes_csv: Option<&Path>,
+    access_units_csv: Option<&Path>,
+) -> Result<VideoTimingReport> {
+    let mut reader = VideoPacketChannelReader::new(receiver);
+    let mut writers = VideoCsvWriters::default();
+    if let Some(path) = pes_csv {
+        let file = std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
+        let mut writer = std::io::BufWriter::new(file);
+        writeln!(writer, "play_item_index,clip_id,video_pid,mpls_in_time_45khz,mpls_out_time_45khz,pes_index,elementary_start,elementary_end,pts_90khz,unwrapped_pts_90khz")?;
+        writers.pes = Some(writer);
+    }
+    if let Some(path) = access_units_csv {
+        let file = std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
+        let mut writer = std::io::BufWriter::new(file);
+        writeln!(writer, "play_item_index,clip_id,video_pid,mpls_in_time_45khz,mpls_out_time_45khz,access_unit_index,elementary_start,elementary_end,containing_pes_index,containing_pes_pts_90khz,containing_pes_unwrapped_pts_90khz,is_pes_timestamp_anchor")?;
+        writers.access_units = Some(writer);
+    }
+
+    let mut diagnostics = Vec::with_capacity(items.len());
+    let mut playlist_start = 0i64;
+    for item in &items {
+        reader.begin_item();
+        let pids = &item.playlist_primary_video_pids;
+        let coding_types = &item.playlist_primary_video_coding_types;
+        let diagnostic = if pids.len() != 1 {
+            reader.discard_item()?;
+            empty_item(item, pids.first().copied(), "primary_video_pid_ambiguous",
+                Some(format!("MPLS STN reports {} primary-video PIDs; expected exactly one", pids.len())), playlist_start)
+        } else if coding_types.len() != 1 {
+            reader.discard_item()?;
+            empty_item(item, pids.first().copied(), "primary_video_codec_ambiguous",
+                Some(format!("MPLS STN reports {} primary-video coding types; expected exactly one", coding_types.len())), playlist_start)
+        } else {
+            let pid = pids[0];
+            let coding_type = coding_types[0];
+            match probe_clip_reader(&mut reader, Path::new(&item.stream_path), item, pid, coding_type, &mut writers) {
+                Ok(probe) => diagnostic_for_item(item, pid, &probe, playlist_start),
+                Err(error) => {
+                    reader.discard_item()?;
+                    let error = format!("{error:#}");
+                    empty_item(item, Some(pid),
+                        if error.contains("No such file") || error.contains("not found") { "video_source_unavailable" } else { "native_video_parse_failed" },
+                        Some(error), playlist_start)
+                }
+            }
+        };
+        diagnostics.push(diagnostic);
+        let duration = i128::from(item.out_time_45khz.saturating_sub(item.in_time_45khz)) * 2 * 1_568;
+        playlist_start = playlist_start.saturating_add(i64::try_from(duration).unwrap_or(i64::MAX));
+    }
+    if let Some(writer) = writers.pes.as_mut() { writer.flush().context("flushing streamed PES CSV")?; }
+    if let Some(writer) = writers.access_units.as_mut() { writer.flush().context("flushing streamed access-unit CSV")?; }
+
+    let boundaries = build_boundaries(&diagnostics);
+    Ok(VideoTimingReport {
+        note: "Incremental native Rust TS/PES demux and AVC/HEVC/MPEG-2 picture-start scan. Selected video PID packets are routed directly from the shared playlist pass through a bounded in-memory channel; no video transport or elementary-stream spool is created. PES payload chunks are consumed incrementally. Only the PES header, bounded codec-parameter probe, a bounded 128-picture PTS reorder window, and compact timing summaries are retained. The median adjacent-picture interval is a P² online estimate and is explicitly labelled approximate. A picture PTS is accepted only from the PES timestamp anchoring the first picture AU in that PES. When every progressive picture has its own anchor, each picture's natural duration is derived from the next picture PTS in presentation order. The final source-clip picture's natural duration is inferred from the mean adjacent-picture PTS interval only when all observed intervals span no more than one 90 kHz tick; otherwise it remains unknown. Detailed PES/AU CSV records are written as they become complete when requested. PTS values are in 1/1568 of a 90 kHz tick; MPLS IN/OUT values are in 45 kHz ticks. Diagnostic only; remux and audio selection are unchanged.".to_owned(),
+        probe: "shared-pass selected-video-PID routing + bounded packet channel + incremental TS/PES demux + streaming AVC/HEVC/MPEG-2 picture-boundary parser; adjacent-picture PTS duration inference".to_owned(),
+        play_items: diagnostics,
+        boundaries,
+    })
+}
+
 pub fn collect_from_transport_spools(
     items: &[crate::DiscPlayItemReport],
     transports: &mut [std::fs::File],
