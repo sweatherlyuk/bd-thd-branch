@@ -886,6 +886,8 @@ mod tests {
             source_offset: offset,
             pts_90khz_subticks: None,
             duration_90khz_subticks: Some(20 * crate::PTS_SUBTICKS_PER_TICK),
+            truehd_filtered_offset: None,
+            truehd_initial_timestamp_prefix: false,
             truehd_input_timing_16: None,
             truehd_restart_output_timings: Vec::new(),
             parser_branch_advance_samples: None,
