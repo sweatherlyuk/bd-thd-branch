@@ -216,18 +216,24 @@ impl<W: Write> PlaylistStreamWriter<W> {
         decisions: &mut Vec<FrameSelectionDecision>,
     ) -> Result<()> {
         let pts = frame.pts_90khz_subticks.expect("mapped PTS checked by caller");
-        let window = self.window.as_mut().expect("window exists");
         if pts <= out_pts {
-            if let Some(previous) = window.last_eligible.take() {
+            let previous = self.window.as_mut()
+                .expect("window exists")
+                .last_eligible.take();
+            if let Some(previous) = previous {
                 decisions.extend(self.queue_frame(previous)?);
             }
+            let window = self.window.as_mut().expect("window exists");
             window.last_eligible = Some(frame);
             window.eligible_count += 1;
         } else {
-            if let Some(last) = window.last_eligible.take() {
+            let last = self.window.as_mut()
+                .expect("window exists")
+                .last_eligible.take();
+            if let Some(last) = last {
                 decisions.extend(self.queue_frame(last)?);
             }
-            window.ended = true;
+            self.window.as_mut().expect("window exists").ended = true;
         }
         Ok(())
     }
