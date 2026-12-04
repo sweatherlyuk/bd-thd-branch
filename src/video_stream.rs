@@ -363,7 +363,7 @@ mod tests {
         let pid = 0x1011;
         let first_pts = (1u64 << 33) - 10;
         let second_pts = 7u64;
-        let mut first = vec![0, 0, 1, 0xe0, 0, 8, 0x80, 0x80, 5];
+        let mut first = vec![0, 0, 1, 0xe0, 0, 11, 0x80, 0x80, 5];
         first.extend_from_slice(&encode_pts(first_pts));
         first.extend_from_slice(&[1, 2, 3]);
         let mut second = vec![0, 0, 1, 0xe0, 0, 11, 0x80, 0x80, 5];
