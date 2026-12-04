@@ -9,9 +9,11 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    audio_split::{find_ac3_candidates, Ac3Candidate, Ac3StreamScanner, TrueHdRange, TrueHdTimelineFrame},
+    audio_split::{Ac3Candidate, Ac3StreamScanner, TrueHdRange, TrueHdTimelineFrame},
     frame_duration_90khz_subticks, PesSegment,
 };
+#[cfg(test)]
+use crate::audio_split::find_ac3_candidates;
 use truehd::process::{decode::Decoder, parse::Parser};
 use truehd::utils::errors::ExtractError;
 
@@ -265,30 +267,6 @@ fn valid_pcm_samples(pcm_data: &[[i32; 16]], sample_length: usize) -> Result<&[[
         pcm_data.len()
     );
     Ok(&pcm_data[..sample_length])
-}
-
-fn append_kept<W: Write>(
-    source: &[u8],
-    start: usize,
-    end: usize,
-    filtered: &mut W,
-    filtered_len: &mut usize,
-    runs: &mut Vec<KeptRun>,
-) -> Result<()> {
-    if start >= end {
-        return Ok(());
-    }
-    let filtered_start = *filtered_len;
-    filtered.write_all(&source[start..end])
-        .context("writing filtered TrueHD payload spool")?;
-    *filtered_len = (*filtered_len).checked_add(end - start)
-        .context("filtered TrueHD payload length overflow")?;
-    runs.push(KeptRun {
-        filtered_start,
-        original_start: start,
-        length: end - start,
-    });
-    Ok(())
 }
 
 fn spool_pcm_samples(file: &mut std::fs::File, samples: &[[i32; 16]]) -> Result<(u64, usize)> {
