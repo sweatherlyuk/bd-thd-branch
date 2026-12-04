@@ -225,10 +225,17 @@ impl PlaylistDiagnosticCapture {
 
     fn observe_pes_event(&mut self, event: crate::PesEvent<'_>) -> Result<()> {
         match event {
-            crate::PesEvent::Start { index, pts_90khz, pts_unwrapped_90khz, elementary_offset, source } => {
-                self.provenance_writer.write_all(
-                    serde_json::to_string(&serde_json::json!({
-                        "event": "pes_start", "pes_index": index, "pts_90khz": pts_90khz,
+            crate::PesEvent::Start {
+                index, pts_90khz, pts_unwrapped_90khz, elementary_offset, source,
+            } => {
+                // Timestamp-bearing PES starts are useful timing anchors.
+                // Payload callbacks can occur once per TS packet and must not
+                // be expanded into millions of low-value JSON records.
+                if pts_90khz.is_some() || pts_unwrapped_90khz.is_some() {
+                    let value = serde_json::json!({
+                        "event": "pes_timestamp_anchor",
+                        "pes_index": index,
+                        "pts_90khz": pts_90khz,
                         "pts_unwrapped_90khz": pts_unwrapped_90khz,
                         "elementary_offset": elementary_offset,
                         "source": {
@@ -237,13 +244,14 @@ impl PlaylistDiagnosticCapture {
                             "payload_offset_in_packet": source.payload_offset_in_packet,
                             "packet_size": source.packet_size
                         }
-                    }))?.as_bytes()
-                )?;
-                self.provenance_writer.write_all(b"\n")?;
+                    });
+                    serde_json::to_writer(&mut self.provenance_writer, &value)?;
+                    self.provenance_writer.write_all(b"\\n")?;
+                }
             }
             crate::PesEvent::Payload {
                 index, pts_90khz, pts_unwrapped_90khz, pes_payload_start,
-                elementary_offset, bytes, source,
+                elementary_offset, _bytes, source,
             } => {
                 self.observe_payload(source.packet_byte_offset, elementary_offset);
                 if let Some(item_index) = self.item_for_packet(source.packet_byte_offset) {
@@ -254,31 +262,11 @@ impl PlaylistDiagnosticCapture {
                         pts_unwrapped_90khz,
                     });
                 }
-                self.provenance_writer.write_all(
-                    serde_json::to_string(&serde_json::json!({
-                        "event": "pes_payload", "pes_index": index,
-                        "pts_90khz": pts_90khz, "pts_unwrapped_90khz": pts_unwrapped_90khz,
-                        "pes_payload_start": pes_payload_start, "elementary_offset": elementary_offset,
-                        "payload_length": bytes.len(),
-                        "source": {
-                            "packet_index": source.packet_index,
-                            "packet_byte_offset": source.packet_byte_offset,
-                            "payload_offset_in_packet": source.payload_offset_in_packet,
-                            "packet_size": source.packet_size
-                        }
-                    }))?.as_bytes()
-                )?;
-                self.provenance_writer.write_all(b"\n")?;
             }
-            crate::PesEvent::End { index, elementary_end } => {
-                self.provenance_writer.write_all(
-                    serde_json::to_string(&serde_json::json!({
-                        "event": "pes_end", "pes_index": index, "elementary_end": elementary_end
-                    }))?.as_bytes()
-                )?;
-                self.provenance_writer.write_all(b"\n")?;
-            }
-            crate::PesEvent::UnanchoredPayload { elementary_offset, bytes, source, leading } => {
+            crate::PesEvent::End { .. } => {}
+            crate::PesEvent::UnanchoredPayload {
+                elementary_offset, bytes, source, leading,
+            } => {
                 self.observe_payload(source.packet_byte_offset, elementary_offset);
                 if leading {
                     if let Some(index) = self.item_for_packet(source.packet_byte_offset) {
@@ -290,19 +278,6 @@ impl PlaylistDiagnosticCapture {
                         range.1 = Some(elementary_offset.saturating_add(bytes.len() as u64));
                     }
                 }
-                self.provenance_writer.write_all(
-                    serde_json::to_string(&serde_json::json!({
-                        "event": "unanchored_payload", "elementary_offset": elementary_offset,
-                        "payload_length": bytes.len(), "leading_for_play_item": leading,
-                        "source": {
-                            "packet_index": source.packet_index,
-                            "packet_byte_offset": source.packet_byte_offset,
-                            "payload_offset_in_packet": source.payload_offset_in_packet,
-                            "packet_size": source.packet_size
-                        }
-                    }))?.as_bytes()
-                )?;
-                self.provenance_writer.write_all(b"\n")?;
             }
         }
         Ok(())
@@ -520,36 +495,6 @@ impl PlaylistDiagnosticCapture {
         }
     }
 
-    fn write_frame_event(&mut self, stage: &str, frame: &StreamFrame, local_offset: usize) -> Result<()> {
-        let codec = match frame.codec { StreamCodec::TrueHd => "TrueHD", StreamCodec::Ac3 => "AC-3" };
-        let value = serde_json::json!({
-            "event": stage,
-            "codec": codec,
-            "play_item_index": frame.play_item_index,
-            "clip_id": frame.clip_id,
-            "source_offset": local_offset,
-            "byte_length": frame.compressed_bytes.len(),
-            "playlist_pts_90khz_subticks": frame.pts_90khz_subticks,
-            "duration_90khz_subticks": frame.duration_90khz_subticks,
-            "truehd_major_sync": frame.major_sync,
-            "truehd_initial_timestamp_prefix": frame.truehd_initial_timestamp_prefix,
-            "truehd_filtered_offset": frame.truehd_filtered_offset,
-            "truehd_input_timing_16": frame.truehd_input_timing_16,
-            "truehd_restart_output_timings": frame.truehd_restart_output_timings,
-            "parser_branch_advance_samples": frame.parser_branch_advance_samples,
-            "parser_branch_valid": frame.parser_branch_valid,
-            "parser_branch_failed_conditions": frame.parser_branch_failed_conditions,
-            "ac3_frame_complete": frame.ac3_frame_complete,
-            "ac3_crc1_valid": frame.ac3_crc1_valid,
-            "ac3_crc2_valid": frame.ac3_crc2_valid,
-            "pcm_decode_error": frame.pcm_decode_error,
-            "provenance": frame.provenance
-        });
-        serde_json::to_writer(&mut self.provenance_writer, &value)?;
-        self.provenance_writer.write_all(b"\n")?;
-        Ok(())
-    }
-
     fn observe_frame(&mut self, frame: &StreamFrame) -> Result<()> {
         let (item_index, local_offset) = self.local_offset(frame)?;
         let frame_index = match frame.codec {
@@ -635,7 +580,7 @@ impl PlaylistDiagnosticCapture {
             self.item_captures[item_index].ac3_all_frames += 1;
             self.ac3_total_frames += 1;
         }
-        self.write_frame_event("candidate_frame", frame, local_offset)
+        Ok(())
     }
 
     fn observe_trimmed_frame(&mut self, frame: &StreamFrame) -> Result<()> {
@@ -702,7 +647,7 @@ impl PlaylistDiagnosticCapture {
             containing, pts_provenance.as_deref(), anchor_pes_index,
             anchor_offset, anchor_unwrapped, anchor_delta,
         )?;
-        self.write_frame_event("trimmed_frame", frame, local_offset)
+        Ok(())
     }
 
     fn write_timing_row(
@@ -756,21 +701,27 @@ impl PlaylistDiagnosticCapture {
         if decision.disposition == FrameDisposition::Dropped {
             self.decisions.push(decision.clone());
         }
-        let codec = match decision.codec { StreamCodec::TrueHd => "TrueHD", StreamCodec::Ac3 => "AC-3" };
-        let disposition = match decision.disposition {
-            FrameDisposition::Kept => "kept",
-            FrameDisposition::Dropped => "dropped",
-        };
-        let value = serde_json::json!({
-            "event": "selection_decision",
-            "codec": codec,
-            "play_item_index": decision.play_item_index,
-            "source_offset": decision.source_offset,
-            "disposition": disposition,
-            "reason": decision.reason
-        });
-        serde_json::to_writer(&mut self.provenance_writer, &value)?;
-        self.provenance_writer.write_all(b"\n")?;
+        // Kept frames are the normal case and do not need provenance rows.
+        // Branch timing/PCM reports already retain a bounded window around joins.
+        if decision.disposition == FrameDisposition::Dropped {
+            let codec = match decision.codec {
+                StreamCodec::TrueHd => "TrueHD",
+                StreamCodec::Ac3 => "AC-3",
+            };
+            let clip_id = self.items.iter()
+                .find(|item| item.index == decision.play_item_index)
+                .map(|item| item.clip_id.as_str());
+            let value = serde_json::json!({
+                "event": "frame_dropped",
+                "codec": codec,
+                "play_item_index": decision.play_item_index,
+                "clip_id": clip_id,
+                "source_offset": decision.source_offset,
+                "reason": decision.reason
+            });
+            serde_json::to_writer(&mut self.provenance_writer, &value)?;
+            self.provenance_writer.write_all(b"\\n")?;
+        }
         Ok(())
     }
 
