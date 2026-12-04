@@ -1378,7 +1378,7 @@ pub fn build_playlist_candidates(
         let stem = format!("{:03}-clip-{}-pid-{:04x}", item.index, item.clip_id, pid);
         let es_path = working_dir.join(format!("{stem}.es"));
         let es_output = fs::File::create(&es_path).with_context(|| format!("creating temporary elementary payload {}", es_path.display()))?;
-        let mut es_writer = BufWriter::new(es_output);
+        let mut es_writer = crate::mixed_split::MixedClipStreamWriter::new(BufWriter::new(es_output));
         let demux_report = crate::demux_pid_to_writer(BufReader::new(m2ts), pid, 0, &mut es_writer)
             .with_context(|| format!("demuxing PlayItem {} PID 0x{pid:04x}", item.index))?;
         es_writer.flush().context("flushing temporary elementary payload")?;
@@ -1720,7 +1720,7 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
     let working_dir = temporary_working_directory.path();
 
     let mut video_timing_collector = crate::video_timing::VideoTimingCollector::new(scan.items.len());
-    let mut audio_demux_cache: std::collections::HashMap<(String, u16, Option<(u16, u8)>), (std::path::PathBuf, crate::DemuxReport)> = std::collections::HashMap::new();
+    let mut audio_demux_cache: std::collections::HashMap<(String, u16, Option<(u16, u8)>), (std::path::PathBuf, crate::DemuxReport, Vec<crate::audio_split::Ac3Candidate>)> = std::collections::HashMap::new();
     // Cache identity includes the look-ahead segment because its bytes can
     // complete a PES or codec frame that began in the current PlayItem.
     let mut audio_demux_remaining_uses: std::collections::HashMap<(String, u16, Option<(u16, u8)>), usize> = std::collections::HashMap::new();
@@ -1796,8 +1796,8 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
         let source_key = source_segments.join("\\0");
         let cache_key = (source_key, pid, video_selection);
         let mut video_es: Option<(std::path::PathBuf, crate::DemuxReport)> = None;
-        let (es_path, demux_report) = if let Some((cached_path, cached_report)) = audio_demux_cache.get(&cache_key) {
-            (cached_path.clone(), cached_report.clone())
+        let (es_path, demux_report, ac3_candidates) = if let Some((cached_path, cached_report, cached_candidates)) = audio_demux_cache.get(&cache_key) {
+            (cached_path.clone(), cached_report.clone(), cached_candidates.clone())
         } else {
             // Demux the current and immediately following M2TS files as one
             // lazy byte stream so packet/PES data split by the file boundary
@@ -1834,10 +1834,11 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
                 crate::demux_pid_to_writer(BufReader::new(m2ts), pid, 0, &mut es_writer)
                     .with_context(|| format!("demuxing PlayItem {} PID 0x{pid:04x}", item.index))?
             };
-            es_writer.flush().context("flushing temporary diagnostic payload")?;
+            let (es_writer, ac3_candidates, _streamed_source_len) = es_writer
+                .finish().context("finishing incremental mixed-audio classification")?;
             drop(es_writer);
-            audio_demux_cache.insert(cache_key.clone(), (es_path.clone(), demux_report.clone()));
-            (es_path, demux_report)
+            audio_demux_cache.insert(cache_key.clone(), (es_path.clone(), demux_report.clone(), ac3_candidates.clone()));
+            (es_path, demux_report, ac3_candidates)
         };
         let es_file = fs::File::open(&es_path).with_context(|| format!("opening temporary diagnostic payload {}", es_path.display()))?;
         // SAFETY: the elementary file is immutable while this mapping is alive.
@@ -1853,12 +1854,12 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
             item.index, demux_report.transport_errors);
 
         let split = if include_truehd_internal_timing {
-            split_mixed_clip_for_playitem_diagnostics(
-                &es, &demux_report.pes_segments, item.in_time_45khz, item.out_time_45khz,
+            split_mixed_clip_for_playitem_diagnostics_stream(
+                &es, &demux_report.pes_segments, item.in_time_45khz, item.out_time_45khz, ac3_candidates,
             )
         } else {
-            split_mixed_clip_for_playitem_bounded(
-                &es, &demux_report.pes_segments, item.in_time_45khz, item.out_time_45khz,
+            split_mixed_clip_for_playitem_bounded_stream(
+                &es, &demux_report.pes_segments, item.in_time_45khz, item.out_time_45khz, ac3_candidates,
             )
         }.with_context(|| format!(
             "splitting mixed audio for timing diagnostics on PlayItem {} (source segments: {}; demuxed {} ES bytes, spool {} bytes; {} PES packets; continuation-unanchored {} bytes in {} packets; leading-unanchored {} bytes in {} packets)",
