@@ -73,6 +73,7 @@ pub struct StreamFrame {
     /// TrueHD only. Unknown remains None and therefore cannot authorise a drop.
     pub major_sync: Option<bool>,
     pub pcm: Option<PcmFrame>,
+    pub pcm_decode_error: Option<String>,
     pub provenance: FrameProvenance,
     /// Copied only for the one pending boundary frame; emitted bytes are released.
     pub compressed_bytes: Vec<u8>,
@@ -136,6 +137,7 @@ impl StreamFrame {
             duration_90khz_subticks: duration,
             major_sync: Some(au.major_sync),
             pcm,
+            pcm_decode_error: None,
             provenance,
             compressed_bytes: au.bytes.to_vec(),
         })
@@ -169,9 +171,39 @@ impl StreamFrame {
             duration_90khz_subticks: Some(duration),
             major_sync: None,
             pcm,
+            pcm_decode_error: None,
             provenance,
             compressed_bytes: bytes.to_vec(),
         })
+    }
+
+    /// Decode this CRC-valid frame with a fresh decoder, matching the existing
+    /// boundary-analysis semantics. Decode failures remain diagnostic evidence
+    /// and disable duplicate removal for this frame rather than aborting output.
+    pub fn from_ac3_with_native_pcm(
+        candidate: &Ac3Candidate,
+        bytes: &[u8],
+        provenance: FrameProvenance,
+        play_item_index: usize,
+        clip_id: impl Into<String>,
+        connection_condition: Option<u8>,
+        pts_90khz_subticks: Option<i64>,
+    ) -> Result<Self> {
+        let (pcm, decode_error) = match filmcraft_ac3::Decoder::new().decode(bytes) {
+            Ok(decoded) => match PcmFrame::from_planar_f32(
+                &decoded.channels, candidate.header.sample_rate_hz,
+            ) {
+                Ok(pcm) => (Some(pcm), None),
+                Err(error) => (None, Some(error.to_string())),
+            },
+            Err(error) => (None, Some(error.to_string())),
+        };
+        let mut frame = Self::from_ac3(
+            candidate, bytes, provenance, play_item_index, clip_id,
+            connection_condition, pts_90khz_subticks, pcm,
+        )?;
+        frame.pcm_decode_error = decode_error;
+        Ok(frame)
     }
 }
 
@@ -465,6 +497,7 @@ pub struct StreamSelectionReport {
     pub dropped_frame_count: usize,
     pub output_bytes: u64,
     pub max_pending_frames: usize,
+    pub pcm_decode_failure_count: usize,
 }
 
 /// Connects the bounded boundary queue directly to a writer. Selected
@@ -489,6 +522,10 @@ impl<W: Write> StreamSelectionWriter<W> {
 
     pub fn push_frame(&mut self, frame: StreamFrame) -> Result<Vec<FrameSelectionDecision>> {
         ensure!(!self.finished, "cannot add frames after selection writer EOF");
+        if frame.pcm_decode_error.is_some() {
+            self.report.pcm_decode_failure_count =
+                self.report.pcm_decode_failure_count.saturating_add(1);
+        }
         let writer = &mut self.writer;
         let report = &mut self.report;
         let decisions = self.queue.push(frame, |frame| {
@@ -586,6 +623,7 @@ mod tests {
             duration_90khz_subticks: Some(1),
             major_sync,
             pcm: Some(pcm(samples)),
+            pcm_decode_error: None,
             provenance: FrameProvenance {
                 elementary_start: source_offset,
                 elementary_end: source_offset + 4,
@@ -607,6 +645,16 @@ mod tests {
             }],
             physical_sources: Vec::new(),
         }
+    }
+
+    #[test]
+    fn planar_ac3_pcm_is_converted_to_interleaved_sample_major_values() {
+        let pcm = PcmFrame::from_planar_f32(
+            &[vec![1.0, 2.0], vec![10.0, 20.0]],
+            48_000,
+        ).unwrap();
+        assert_eq!(pcm.channel_count, 2);
+        assert_eq!(pcm.samples, vec![1.0, 10.0, 2.0, 20.0]);
     }
 
     #[test]
@@ -755,6 +803,7 @@ mod tests {
         assert_eq!(report.dropped_frame_count, 1);
         assert_eq!(report.output_bytes, 8);
         assert_eq!(report.max_pending_frames, 1);
+        assert_eq!(report.pcm_decode_failure_count, 0);
         assert_eq!(writer.into_inner().unwrap(), vec![0, 0, 0, 0, 8, 8, 8, 8]);
     }
 
