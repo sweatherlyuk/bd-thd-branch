@@ -175,6 +175,113 @@ impl StreamFrame {
     }
 }
 
+/// MPLS timing information for one PlayItem. Indices use the same identity
+/// carried by SegmentedSource/FrameProvenance (normally one-based MPLS indices).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlayItemTiming {
+    pub play_item_index: usize,
+    pub in_time_45khz: u64,
+    pub out_time_45khz: u64,
+}
+
+/// Converts exact clip-local PES PTS anchors into concatenated playlist time and
+/// propagates frame durations only while the timing chain remains trustworthy.
+pub struct PlaylistPtsMapper {
+    timings: Vec<PlayItemTiming>,
+    playlist_bases: Vec<i128>,
+    next_playlist_pts: Option<i64>,
+    last_play_item: Option<usize>,
+}
+
+impl PlaylistPtsMapper {
+    pub fn new(timings: Vec<PlayItemTiming>) -> Result<Self> {
+        ensure!(!timings.is_empty(), "playlist PTS mapper needs at least one PlayItem");
+        let mut playlist_bases = Vec::with_capacity(timings.len());
+        let mut base = 0i128;
+        let mut previous_index = None;
+        let scale = i128::from(crate::PTS_SUBTICKS_PER_TICK);
+        for timing in &timings {
+            ensure!(timing.out_time_45khz > timing.in_time_45khz,
+                "PlayItem {} has a non-positive IN/OUT duration", timing.play_item_index);
+            if let Some(previous) = previous_index {
+                ensure!(timing.play_item_index > previous,
+                    "playlist timing PlayItem indices must be strictly increasing");
+            }
+            playlist_bases.push(base);
+            base += i128::from(timing.out_time_45khz - timing.in_time_45khz) * 2 * scale;
+            previous_index = Some(timing.play_item_index);
+        }
+        Ok(Self {
+            timings,
+            playlist_bases,
+            next_playlist_pts: None,
+            last_play_item: None,
+        })
+    }
+
+    pub fn map_frame(
+        &mut self,
+        play_item_index: usize,
+        duration_90khz_subticks: Option<i64>,
+        provenance: &FrameProvenance,
+    ) -> Result<Option<i64>> {
+        let position = self.timings.iter().position(|timing|
+            timing.play_item_index == play_item_index
+        ).context("frame references a PlayItem absent from the playlist timing map")?;
+        if let Some(previous) = self.last_play_item {
+            ensure!(play_item_index >= previous,
+                "playlist PTS mapping moved backwards from PlayItem {previous} to {play_item_index}");
+            if play_item_index > previous + 1 {
+                self.next_playlist_pts = None;
+            }
+        }
+
+        let timing = self.timings[position];
+        let scale = i128::from(crate::PTS_SUBTICKS_PER_TICK);
+        let exact_anchor = provenance.exact_pes_start_anchor()
+            .and_then(|anchor| anchor.pts_unwrapped_90khz);
+        let mapped = if let Some(clip_pts_90khz) = exact_anchor {
+            let clip_pts = i128::from(clip_pts_90khz) * scale;
+            let in_pts = i128::from(timing.in_time_45khz) * 2 * scale;
+            let playlist_pts = self.playlist_bases[position] + clip_pts - in_pts;
+            Some(i64::try_from(playlist_pts)
+                .context("exact PES anchor mapped outside playlist PTS range")?)
+        } else {
+            self.next_playlist_pts
+        };
+
+        self.next_playlist_pts = match (mapped, duration_90khz_subticks) {
+            (Some(pts), Some(duration)) => {
+                ensure!(duration > 0, "frame duration must be positive for PTS propagation");
+                Some(pts.checked_add(duration)
+                    .context("propagated playlist PTS overflow")?)
+            }
+            _ => None,
+        };
+        self.last_play_item = Some(play_item_index);
+        Ok(mapped)
+    }
+
+    pub fn reset(&mut self) {
+        self.next_playlist_pts = None;
+        self.last_play_item = None;
+    }
+}
+
+impl StreamFrame {
+    /// Assign playlist-relative PTS from an exact PES-start anchor or the
+    /// immediately preceding frame's known duration. Missing evidence remains
+    /// None and therefore cannot trigger boundary duplicate removal.
+    pub fn assign_playlist_pts(&mut self, mapper: &mut PlaylistPtsMapper) -> Result<()> {
+        self.pts_90khz_subticks = mapper.map_frame(
+            self.play_item_index,
+            self.duration_90khz_subticks,
+            &self.provenance,
+        )?;
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameDisposition {
     Kept,
@@ -486,6 +593,61 @@ mod tests {
             },
             compressed_bytes: vec![source_offset as u8; 4],
         }
+    }
+
+    fn anchored_provenance(source_start: u64, pts: i64) -> FrameProvenance {
+        FrameProvenance {
+            elementary_start: source_start,
+            elementary_end: source_start + 4,
+            pes_anchors: vec![crate::PesFrameAnchor {
+                index: source_start,
+                elementary_start: source_start,
+                pts_90khz: Some(pts as u64),
+                pts_unwrapped_90khz: Some(pts),
+            }],
+            physical_sources: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn playlist_pts_mapper_uses_exact_pes_anchor_then_propagates_duration() {
+        let mut mapper = PlaylistPtsMapper::new(vec![
+            PlayItemTiming { play_item_index: 1, in_time_45khz: 100, out_time_45khz: 200 },
+            PlayItemTiming { play_item_index: 2, in_time_45khz: 50, out_time_45khz: 100 },
+        ]).unwrap();
+        let first = mapper.map_frame(1, Some(100), &anchored_provenance(0, 200)).unwrap();
+        let second = mapper.map_frame(1, Some(100), &FrameProvenance {
+            elementary_start: 4, elementary_end: 8, ..FrameProvenance::default()
+        }).unwrap();
+        assert_eq!(first, Some(0));
+        assert_eq!(second, Some(100));
+    }
+
+    #[test]
+    fn playlist_pts_mapper_maps_later_playitem_into_concatenated_timeline() {
+        let mut mapper = PlaylistPtsMapper::new(vec![
+            PlayItemTiming { play_item_index: 1, in_time_45khz: 100, out_time_45khz: 200 },
+            PlayItemTiming { play_item_index: 2, in_time_45khz: 50, out_time_45khz: 100 },
+        ]).unwrap();
+        let first = mapper.map_frame(1, Some(100), &anchored_provenance(0, 200)).unwrap();
+        let second = mapper.map_frame(2, Some(100), &anchored_provenance(4, 100)).unwrap();
+        assert_eq!(first, Some(0));
+        assert_eq!(second, Some(100 * 2 * crate::PTS_SUBTICKS_PER_TICK as i64));
+    }
+
+    #[test]
+    fn playlist_pts_mapper_does_not_guess_without_anchor_or_continuous_clock() {
+        let mut mapper = PlaylistPtsMapper::new(vec![
+            PlayItemTiming { play_item_index: 1, in_time_45khz: 100, out_time_45khz: 200 },
+            PlayItemTiming { play_item_index: 2, in_time_45khz: 50, out_time_45khz: 100 },
+            PlayItemTiming { play_item_index: 3, in_time_45khz: 0, out_time_45khz: 100 },
+        ]).unwrap();
+        let no_anchor = FrameProvenance {
+            elementary_start: 0, elementary_end: 4, ..FrameProvenance::default()
+        };
+        assert_eq!(mapper.map_frame(1, Some(100), &no_anchor).unwrap(), None);
+        assert_eq!(mapper.map_frame(2, Some(100), &no_anchor).unwrap(), None);
+        assert_eq!(mapper.map_frame(3, Some(100), &no_anchor).unwrap(), None);
     }
 
     #[test]
