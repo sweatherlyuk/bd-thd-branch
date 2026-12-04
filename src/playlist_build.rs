@@ -371,44 +371,6 @@ pub struct Ac3PcmBoundaryDiagnostic {
     pub status: String,
 }
 
-fn ac3_pcm_edges_for_timeline(
-    elementary_stream: &[u8],
-    candidates: &[crate::audio_split::Ac3Candidate],
-    timeline: &crate::PlayItemAudioTimeline,
-) -> Vec<Ac3PcmFrameEdge> {
-    let indices = pcm_edge_frame_indices(timeline.frames.len());
-    indices.into_iter().filter_map(|frame_index| {
-        let frame = timeline.frames.get(frame_index)?;
-        let candidate = candidates.iter().find(|candidate| candidate.offset as u64 == frame.source_offset)?;
-        let start = candidate.offset;
-        let end = start.checked_add(candidate.header.frame_size_bytes)?;
-        let bytes = elementary_stream.get(start..end)?;
-        let decoded = filmcraft_ac3::Decoder::new().decode(bytes);
-        Some(match decoded {
-            Ok(decoded) => Ac3PcmFrameEdge {
-                source_offset: frame.source_offset,
-                sample_rate_hz: candidate.header.sample_rate_hz,
-                channel_count: decoded.channels.len(),
-                frame_complete: candidate.complete,
-                crc1_valid: candidate.crc1_valid,
-                crc2_valid: candidate.crc2_valid,
-                pcm_channels: decoded.channels,
-                decode_error: None,
-            },
-            Err(error) => Ac3PcmFrameEdge {
-                source_offset: frame.source_offset,
-                sample_rate_hz: candidate.header.sample_rate_hz,
-                channel_count: 0,
-                frame_complete: candidate.complete,
-                crc1_valid: candidate.crc1_valid,
-                crc2_valid: candidate.crc2_valid,
-                pcm_channels: Vec::new(),
-                decode_error: Some(error.to_string()),
-            },
-        })
-    }).collect()
-}
-
 fn ac3_pcm_edges_for_timeline_from_reader<R: Read + Seek>(
     elementary_stream: &mut R,
     candidates: &[crate::audio_split::Ac3Candidate],
