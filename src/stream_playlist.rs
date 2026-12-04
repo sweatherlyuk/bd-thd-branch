@@ -180,6 +180,15 @@ impl<W: Write> InterleavedFrameMergeWriter<W> {
             .context("interleaved pending payload byte count overflow")?;
         self.pending.push(frame);
 
+        // Record and enforce the actual transient high-water mark before any
+        // watermark flush can release frames.
+        self.max_pending_frames = self.max_pending_frames.max(self.pending.len());
+        self.max_pending_payload_bytes = self.max_pending_payload_bytes.max(self.pending_bytes);
+        ensure!(self.pending.len() <= self.max_pending_frame_limit,
+            "interleaved merge exceeded its bounded pending-frame limit ({})", self.max_pending_frame_limit);
+        ensure!(self.pending_bytes <= self.max_pending_payload_limit,
+            "interleaved merge exceeded its bounded pending-payload limit ({} bytes)", self.max_pending_payload_limit);
+
         // A watermark is valid only when both codec streams have reached the
         // same PlayItem. At a PlayItem transition, the first retained frame may
         // be before IN_TIME, so pause emission until both codecs expose that
@@ -191,13 +200,6 @@ impl<W: Write> InterleavedFrameMergeWriter<W> {
             let watermark = self.latest_pts[0].unwrap().min(self.latest_pts[1].unwrap());
             self.emit_ready_before(watermark)?;
         }
-
-        self.max_pending_frames = self.max_pending_frames.max(self.pending.len());
-        self.max_pending_payload_bytes = self.max_pending_payload_bytes.max(self.pending_bytes);
-        ensure!(self.pending.len() <= self.max_pending_frame_limit,
-            "interleaved merge exceeded its bounded pending-frame limit ({})", self.max_pending_frame_limit);
-        ensure!(self.pending_bytes <= self.max_pending_payload_limit,
-            "interleaved merge exceeded its bounded pending-payload limit ({} bytes)", self.max_pending_payload_limit);
         Ok(())
     }
 
@@ -619,8 +621,8 @@ mod tests {
         assert_eq!(report.selected_ac3_frame_count, 3);
         assert_eq!(report.initial_offset_90khz_subticks, 100);
         assert_eq!(report.output_bytes, 6);
-        assert!(report.max_pending_frames <= 2);
-        assert!(report.max_pending_payload_bytes <= 2);
+        assert_eq!(report.max_pending_frames, 3);
+        assert_eq!(report.max_pending_payload_bytes, 3);
     }
 
     #[test]
