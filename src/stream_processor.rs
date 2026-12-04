@@ -520,6 +520,27 @@ impl Read for BoundaryTrackingReader<'_> {
     }
 }
 
+fn unwrap_playlist_pts(raw: u64, previous: Option<(u64, i64)>) -> Result<i64> {
+    let modulus = crate::timing::PTS_MODULUS;
+    ensure!(raw < modulus, "PTS value {raw} exceeds the 33-bit clock");
+    let value = match previous {
+        None => raw as i128,
+        Some((previous_raw, previous_unwrapped)) => {
+            let half = (modulus / 2) as i128;
+            let mut delta = raw as i128 - previous_raw as i128;
+            if delta > half {
+                delta -= modulus as i128;
+            } else if delta < -half {
+                delta += modulus as i128;
+            } else {
+                ensure!(delta.abs() != half, "ambiguous half-wrap PTS jump");
+            }
+            previous_unwrapped as i128 + delta
+        }
+    };
+    i64::try_from(value).context("unwrapped PlayItem PTS exceeds signed 64-bit range")
+}
+
 fn demux_pid_to_mixed_processors_internal<R, FO, FT, FA, FM>(
     reader: R,
     pid: u16,
@@ -537,14 +558,50 @@ where
     FA: FnMut(Ac3Candidate, &[u8], FrameProvenance) -> Result<()>,
     FM: FnMut(PesSourcePosition, usize, u64) -> Result<Vec<PhysicalSourceSpan>>,
 {
+    // PTS is a clip-local 33-bit clock. A playlist may join clips whose
+    // clocks restart, so frame anchors must be unwrapped independently for
+    // each PlayItem even though PES and codec state remain continuous.
+    let mut clock_play_item: Option<usize> = None;
+    let mut clock_previous: Option<(u64, i64)> = None;
+    let mut current_pes_index: Option<u64> = None;
+    let mut current_pes_unwrapped: Option<i64> = None;
     let report = crate::demux_pid_with_events(reader, pid, pes_payload_prefix, |event| {
         on_event(event)?;
         match event {
             PesEvent::Payload {
-                index, pts_90khz, pts_unwrapped_90khz, pes_payload_start,
+                index, pts_90khz, pts_unwrapped_90khz: _, pes_payload_start,
                 elementary_offset, bytes, source, ..
             } => {
                 let physical = physical_map(source, bytes.len(), elementary_offset)?;
+                let source_play_item = physical.iter().find_map(|span| span.play_item_index);
+                if current_pes_index != Some(index) {
+                    current_pes_index = Some(index);
+                    if let Some(play_item) = source_play_item {
+                        if clock_play_item != Some(play_item) {
+                            clock_play_item = Some(play_item);
+                            clock_previous = None;
+                        }
+                        current_pes_unwrapped = pts_90khz.map(|raw| {
+                            let unwrapped = unwrap_playlist_pts(raw, clock_previous)?;
+                            clock_previous = Some((raw, unwrapped));
+                            Ok(unwrapped)
+                        }).transpose()?;
+                    } else {
+                        current_pes_unwrapped = None;
+                    }
+                }
+                let anchor_unwrapped = if source_play_item.is_some() {
+                    current_pes_unwrapped
+                } else {
+                    // Preserve the original global unwrap for non-playlist
+                    // readers that do not expose PlayItem provenance.
+                    let mut fallback = None;
+                    if let Some(raw) = pts_90khz {
+                        let value = crate::timing::unwrap_pts_33(&[raw])?.first().copied();
+                        fallback = value;
+                    }
+                    fallback
+                };
                 processor.push_payload_event(
                     elementary_offset,
                     bytes,
@@ -552,7 +609,7 @@ where
                         index,
                         elementary_start: pes_payload_start,
                         pts_90khz,
-                        pts_unwrapped_90khz,
+                        pts_unwrapped_90khz: anchor_unwrapped,
                     }),
                     physical,
                     &mut on_truehd_au,
