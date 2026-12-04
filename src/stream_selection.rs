@@ -763,18 +763,21 @@ mod tests {
             initial_timestamp_prefix_anchor: Some(crate::PesFrameAnchor {
                 index: 2,
                 elementary_start: 900,
-                pts_90khz: Some(100),
-                pts_unwrapped_90khz: Some(100),
+                pts_90khz: Some(110),
+                pts_unwrapped_90khz: Some(110),
             }),
             physical_sources: Vec::new(),
         };
         let mut mapper = PlaylistPtsMapper::new(timings.clone()).unwrap();
         assert_eq!(
             mapper.map_frame_with_initial_prefix(2, Some(100), &provenance, true).unwrap(),
-            Some(200 * crate::PTS_SUBTICKS_PER_TICK as i64),
+            Some(210 * crate::PTS_SUBTICKS_PER_TICK as i64),
         );
         let mut unmarked = PlaylistPtsMapper::new(timings).unwrap();
-        assert_eq!(unmarked.map_frame(2, Some(100), &provenance).unwrap(), None);
+        assert_eq!(
+            unmarked.map_frame(2, Some(100), &provenance).unwrap(),
+            Some(200 * crate::PTS_SUBTICKS_PER_TICK as i64),
+        );
     }
 
     #[test]
