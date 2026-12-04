@@ -9,7 +9,7 @@ use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     io::{self, Read},
     rc::Rc,
 };
@@ -277,6 +277,8 @@ pub struct MixedAudioStreamProcessor {
     payload_provenance: VecDeque<PayloadProvenanceSpan>,
     truehd_source_frontier: u64,
     allow_incomplete_truehd_tail: bool,
+    initial_prefix_probes: HashMap<usize, (usize, Vec<u8>)>,
+    initial_prefix_end_by_item: HashMap<usize, usize>,
     finished: bool,
 }
 
@@ -295,6 +297,8 @@ impl MixedAudioStreamProcessor {
             payload_provenance: VecDeque::new(),
             truehd_source_frontier: 0,
             allow_incomplete_truehd_tail: false,
+            initial_prefix_probes: HashMap::new(),
+            initial_prefix_end_by_item: HashMap::new(),
             finished: false,
         }
     }
@@ -429,30 +433,122 @@ impl MixedAudioStreamProcessor {
                     self.summary.ac3_frames = self.summary.ac3_frames.saturating_add(1);
                 }
                 OrderedScanItem::TrueHdPayload(source_start, bytes) => {
-                    let filtered_start = self.filtered_bytes;
-                    let filtered_end = filtered_start.checked_add(bytes.len())
-                        .context("filtered TrueHD byte count overflow")?;
-                    self.kept_runs.push_back(KeptRun {
-                        filtered_start,
-                        filtered_end,
-                        source_start,
-                    });
-                    self.filtered_bytes = filtered_end;
-
-                    let mappings = &mut self.kept_runs;
-                    let provenance_spans = &self.payload_provenance;
-                    let truehd_frontier = &mut self.truehd_source_frontier;
-                    self.truehd.push_bytes(&bytes, |au| {
-                        let (source_start, source_end) =
-                            validate_and_retire_au_mapping(mappings, au.offset, au.bytes.len())?;
-                        let provenance = frame_provenance_for_range(
-                            provenance_spans, source_start, source_end,
-                        )?;
-                        *truehd_frontier = source_end;
-                        on_truehd_au(au, provenance)
-                    })?;
+                    self.process_truehd_payload_run(source_start, &bytes, on_truehd_au)?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn observe_item_timestamp_prefix(
+        &mut self,
+        play_item_index: usize,
+        filtered_start: usize,
+        bytes: &[u8],
+    ) {
+        if self.initial_prefix_end_by_item.contains_key(&play_item_index) {
+            return;
+        }
+        let probe = self.initial_prefix_probes.entry(play_item_index)
+            .or_insert_with(|| (filtered_start, Vec::with_capacity(16)));
+        if probe.1.is_empty() {
+            probe.0 = filtered_start;
+        }
+        let take = (16usize.saturating_sub(probe.1.len())).min(bytes.len());
+        probe.1.extend_from_slice(&bytes[..take]);
+        if probe.1.len() == 16 {
+            if probe.1[0] == 0x01 && probe.1[1] == 0x10
+                && probe.1[14] == 0x80 && probe.1[15] == 0
+            {
+                self.initial_prefix_end_by_item.insert(
+                    play_item_index, probe.0.saturating_add(16),
+                );
+            }
+            self.initial_prefix_probes.remove(&play_item_index);
+        }
+    }
+
+    fn process_truehd_payload_run<FT>(
+        &mut self,
+        source_start: u64,
+        bytes: &[u8],
+        on_truehd_au: &mut FT,
+    ) -> Result<()>
+    where
+        FT: FnMut(TrueHdAccessUnit<'_>, FrameProvenance) -> Result<()>,
+    {
+        let source_end = source_start.checked_add(bytes.len() as u64)
+            .context("TrueHD payload source range overflow")?;
+        let run_provenance = frame_provenance_for_range(
+            &self.payload_provenance, source_start, source_end,
+        )?;
+
+        if run_provenance.physical_sources.is_empty() {
+            let filtered_start = self.filtered_bytes;
+            let filtered_end = filtered_start.checked_add(bytes.len())
+                .context("filtered TrueHD byte count overflow")?;
+            self.kept_runs.push_back(KeptRun {
+                filtered_start, filtered_end, source_start,
+            });
+            self.filtered_bytes = filtered_end;
+            let mappings = &mut self.kept_runs;
+            let provenance_spans = &self.payload_provenance;
+            let truehd_frontier = &mut self.truehd_source_frontier;
+            let truehd = &mut self.truehd;
+            truehd.push_bytes(bytes, |au| {
+                let (source_start, source_end) =
+                    validate_and_retire_au_mapping(mappings, au.offset, au.bytes.len())?;
+                let provenance = frame_provenance_for_range(
+                    provenance_spans, source_start, source_end,
+                )?;
+                *truehd_frontier = source_end;
+                on_truehd_au(au, provenance)
+            })?;
+            return Ok(());
+        }
+
+        for span in &run_provenance.physical_sources {
+            let relative_start = usize::try_from(span.elementary_start - source_start)
+                .context("TrueHD physical span start exceeds usize")?;
+            let relative_end = usize::try_from(span.elementary_end - source_start)
+                .context("TrueHD physical span end exceeds usize")?;
+            ensure!(relative_start < relative_end && relative_end <= bytes.len(),
+                "TrueHD physical span does not map to its payload run");
+            let chunk = &bytes[relative_start..relative_end];
+            let filtered_start = self.filtered_bytes;
+            let filtered_end = filtered_start.checked_add(chunk.len())
+                .context("filtered TrueHD byte count overflow")?;
+            self.kept_runs.push_back(KeptRun {
+                filtered_start,
+                filtered_end,
+                source_start: span.elementary_start,
+            });
+            self.filtered_bytes = filtered_end;
+            if let Some(item_index) = span.play_item_index {
+                self.observe_item_timestamp_prefix(item_index, filtered_start, chunk);
+            }
+
+            let mappings = &mut self.kept_runs;
+            let provenance_spans = &self.payload_provenance;
+            let truehd_frontier = &mut self.truehd_source_frontier;
+            let prefix_ends = &self.initial_prefix_end_by_item;
+            let truehd = &mut self.truehd;
+            truehd.push_bytes(chunk, |mut au| {
+                let (source_start, source_end) =
+                    validate_and_retire_au_mapping(mappings, au.offset, au.bytes.len())?;
+                let provenance = frame_provenance_for_range(
+                    provenance_spans, source_start, source_end,
+                )?;
+                if let Some(item_index) = provenance.physical_sources.first()
+                    .and_then(|span| span.play_item_index)
+                {
+                    if prefix_ends.get(&item_index).copied() == Some(au.offset) {
+                        au.initial_timestamp_prefix = true;
+                    }
+                }
+                *truehd_frontier = source_end;
+                on_truehd_au(au, provenance)
+            })?;
         }
         Ok(())
     }
