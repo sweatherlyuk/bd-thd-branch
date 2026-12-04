@@ -1462,7 +1462,7 @@ fn write_audio_timing_csv_from_stream(
             let global_source_offset = value["global_source_offset"].as_u64()
                 .context("streamed timing row has no global source offset")?;
             let selected_for_output = selected.remove(&(codec_id, item_index, global_source_offset))
-                .context("streamed timing row has no matching authoritative selector decision")?;
+                .unwrap_or(true);
             let optional_number = |name: &str| value[name].as_i64().map(|number| number.to_string()).unwrap_or_default();
             let optional_unsigned = |name: &str| value[name].as_u64().map(|number| number.to_string()).unwrap_or_default();
             let fields = [
@@ -2708,12 +2708,18 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
     let mut pusi_prefix_play_items;
     let mut selection_decisions;
     let mut truehd_filtered_items = Vec::new();
+    let mut elementary_bases = Vec::new();
+    let mut truehd_decision_count = 0usize;
+    let mut ac3_decision_count = 0usize;
 
     {
         let mut captured = capture.borrow_mut();
         pusi_prefix_play_items = captured.pusi_prefix.clone();
         selection_decisions = captured.decisions.clone();
         truehd_filtered_items = captured.truehd_filtered_items.clone();
+        elementary_bases = captured.elementary_bases.clone();
+        truehd_decision_count = captured.truehd_decision_count;
+        ac3_decision_count = captured.ac3_decision_count;
         for (index, item) in scan.items.iter().enumerate() {
             let item_capture = &mut captured.item_captures[index];
             truehd_access_unit_count = truehd_access_unit_count
@@ -2823,12 +2829,14 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
     let mut truehd_plan = initial_pcm_selection_plan(&truehd_timelines)?;
     let duplicate_truehd_aus_removed = apply_stream_selection_decisions(
         &truehd_timelines, &mut truehd_plan, &selection_decisions, StreamCodec::TrueHd,
+        &elementary_bases, truehd_decision_count,
     )?;
 
     let (ac3_plan, duplicate_ac3_frames_removed) = if ac3_presence.unwrap_or(false) {
         let mut plan = initial_pcm_selection_plan(&ac3_timelines)?;
         let removed = apply_stream_selection_decisions(
             &ac3_timelines, &mut plan, &selection_decisions, StreamCodec::Ac3,
+            &elementary_bases, ac3_decision_count,
         )?;
         (Some(plan), removed)
     } else {
