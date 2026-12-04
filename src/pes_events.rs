@@ -456,6 +456,34 @@ mod tests {
     }
 
     #[test]
+    fn playitem_transition_resets_transport_cc_but_preserves_inflight_pes() {
+        let pid = 0x1100;
+        // An unbounded PES starts in the outgoing PlayItem and receives its
+        // remaining elementary payload from the incoming PlayItem.
+        let first_payload = [0x11, 0x22, 0x33];
+        let second_payload = [0x44, 0x55, 0x66, 0x77];
+        let mut pes = vec![0, 0, 1, 0xbd, 0, 0, 0x80, 0, 0];
+        pes.extend_from_slice(&first_payload);
+        let mut transport_stream = packet(pid, 5, true, &pes);
+        transport_stream.extend_from_slice(&packet(pid, 0, false, &second_payload));
+
+        let mut elementary = Vec::new();
+        let report = demux_pid_with_events_at_boundaries(
+            Cursor::new(transport_stream), pid, 0, &[188], |event| {
+                if let PesEvent::Payload { bytes, .. } = event {
+                    elementary.extend_from_slice(bytes);
+                }
+                Ok(())
+            },
+        ).unwrap();
+
+        assert_eq!(elementary, [first_payload.as_slice(), second_payload.as_slice()].concat());
+        assert_eq!(report.pes_packets, 1);
+        assert_eq!(report.continuity_errors, 0);
+        assert_eq!(report.elementary_bytes, elementary.len() as u64);
+    }
+
+    #[test]
     fn emits_pes_start_payload_and_end_without_buffering_complete_pes() {
         let pid = 0x1100;
         let elementary = (0..80).map(|value| value as u8).collect::<Vec<_>>();
