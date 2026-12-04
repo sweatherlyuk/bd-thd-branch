@@ -276,6 +276,7 @@ pub struct MixedAudioStreamProcessor {
     kept_runs: VecDeque<KeptRun>,
     payload_provenance: VecDeque<PayloadProvenanceSpan>,
     truehd_source_frontier: u64,
+    allow_incomplete_truehd_tail: bool,
     finished: bool,
 }
 
@@ -293,8 +294,17 @@ impl MixedAudioStreamProcessor {
             kept_runs: VecDeque::new(),
             payload_provenance: VecDeque::new(),
             truehd_source_frontier: 0,
+            allow_incomplete_truehd_tail: false,
             finished: false,
         }
+    }
+
+    /// Diagnostic mode records an incomplete TrueHD EOF tail as evidence.
+    /// Production output mode remains strict and fails closed.
+    pub fn new_diagnostic() -> Self {
+        let mut processor = Self::new();
+        processor.allow_incomplete_truehd_tail = true;
+        processor
     }
 
     /// Feed a PES/elementary payload event with its transport and PES identity.
@@ -473,13 +483,23 @@ impl MixedAudioStreamProcessor {
         let mappings = &mut self.kept_runs;
         let provenance_spans = &self.payload_provenance;
         let truehd_frontier = &mut self.truehd_source_frontier;
-        let truehd_summary = self.truehd.finish(|au| {
-            let (source_start, source_end) =
-                validate_and_retire_au_mapping(mappings, au.offset, au.bytes.len())?;
-            let provenance = frame_provenance_for_range(provenance_spans, source_start, source_end)?;
-            *truehd_frontier = source_end;
-            on_truehd_au(au, provenance)
-        })?;
+        let truehd_summary = if self.allow_incomplete_truehd_tail {
+            self.truehd.finish_diagnostic(|au| {
+                let (source_start, source_end) =
+                    validate_and_retire_au_mapping(mappings, au.offset, au.bytes.len())?;
+                let provenance = frame_provenance_for_range(provenance_spans, source_start, source_end)?;
+                *truehd_frontier = source_end;
+                on_truehd_au(au, provenance)
+            })?
+        } else {
+            self.truehd.finish(|au| {
+                let (source_start, source_end) =
+                    validate_and_retire_au_mapping(mappings, au.offset, au.bytes.len())?;
+                let provenance = frame_provenance_for_range(provenance_spans, source_start, source_end)?;
+                *truehd_frontier = source_end;
+                on_truehd_au(au, provenance)
+            })?
+        };
         ensure!(self.kept_runs.is_empty(), "unconsumed TrueHD source-provenance mappings remain at logical EOF");
         self.truehd_source_frontier = self.summary.demuxed_bytes;
         self.prune_payload_provenance();
