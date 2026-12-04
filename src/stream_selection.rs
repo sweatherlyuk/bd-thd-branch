@@ -239,7 +239,7 @@ impl BoundaryFrameQueue {
 
         match self.current_play_item {
             None => {
-                self.current_play_item = Some(frame.play_item_index);
+                self.current_play_item = Some(incoming_item);
                 self.pending = Some(frame);
             }
             Some(current) if frame.play_item_index == current => {
@@ -250,10 +250,10 @@ impl BoundaryFrameQueue {
                 self.pending = Some(frame);
             }
             Some(current) => {
-                ensure!(frame.play_item_index > current,
-                    "streamed PlayItem order moved backwards from {current} to {}",
-                    frame.play_item_index);
-                let adjacent = frame.play_item_index == current + 1;
+                let incoming_item = frame.play_item_index;
+                ensure!(incoming_item > current,
+                    "streamed PlayItem order moved backwards from {current} to {incoming_item}");
+                let adjacent = incoming_item == current + 1;
                 if let Some(outgoing) = self.pending.take() {
                     let boundary_condition = frame.connection_condition
                         .is_some_and(|condition| matches!(condition, 5 | 6));
