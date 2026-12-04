@@ -623,6 +623,7 @@ impl MixedAudioStreamProcessor {
         self.finished = true;
         let scanned = self.ac3.finish_with_frame_payloads();
         self.process_scan_output(scanned, &mut on_truehd_au, &mut on_ac3_frame)?;
+        self.flush_pending_truehd_prefix(&mut on_truehd_au)?;
         let mappings = &mut self.kept_runs;
         let provenance_spans = &self.payload_provenance;
         let truehd_frontier = &mut self.truehd_source_frontier;
