@@ -2831,6 +2831,7 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
         video_timing_access_units_csv: video_timing_access_units_csv_path.display().to_string(),
         audio_timing_json: audio_timing_json_path.display().to_string(),
         audio_timing_csv: if full_audio_timing { audio_timing_csv_path.display().to_string() } else { String::new() },
+        audio_source_provenance_jsonl: audio_source_provenance_jsonl_path.display().to_string(),
         truehd_branch_timing_json: truehd_branch_timing_json_path.display().to_string(),
         truehd_branch_timing_csv: truehd_branch_timing_csv_path.display().to_string(),
         truehd_pcm_boundary_json: truehd_pcm_boundary_json_path.display().to_string(),
