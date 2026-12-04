@@ -352,9 +352,9 @@ impl PlaylistDiagnosticCapture {
             self.elementary_bases[item_index]
                 .and_then(|base| value.elementary_start.checked_sub(base))
         );
-        let delta = last_frame.as_ref().and_then(|value| value.map(|anchor_index|
+        let delta = (*last_frame).map(|anchor_index|
             frame_index.saturating_sub(anchor_index) as i64
-        ));
+        );
         (
             provenance,
             anchor.as_ref().map(|value| value.index as usize),
@@ -513,7 +513,7 @@ impl PlaylistDiagnosticCapture {
                 pts_90khz_subticks: Some(local_pts),
                 duration_90khz_subticks: frame.duration_90khz_subticks,
                 pts_provenance,
-                pts_anchor_pes_index,
+                pts_anchor_pes_index: anchor_pes_index,
                 pts_anchor_elementary_offset: anchor_offset,
                 pts_anchor_unwrapped_90khz: anchor_unwrapped,
                 pts_anchor_frame_delta: anchor_delta,
