@@ -11,7 +11,7 @@ use std::{fs, io::{BufReader, BufWriter, Read, Write}, path::Path};
 
 use crate::{
     ac3_timeline_from_frames, assemble_interleaved_track_to_writer, assemble_selected_track_to_writer, find_ac3_candidates,
-    repair_truehd_file, scan_disc_folder, split_mixed_clip_for_playitem_bounded, split_mixed_clip_for_playitem_diagnostics, TrueHdStreamValidator,
+    repair_truehd_file, scan_disc_folder, split_mixed_clip_for_playitem_bounded_stream, split_mixed_clip_for_playitem_diagnostics_stream, TrueHdStreamValidator,
     trim_playitem_timeline, truehd_timeline_from_compact_frames, AssembledTrackReport,
     DiscScanReport, PlaylistFrameSelectionPlan, PlayItemFrameSelection,
     ConnectionPlanEntry, PTS_SUBTICKS_PER_TICK,
