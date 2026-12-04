@@ -2578,6 +2578,7 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
     let video_timing_access_units_csv_path = output_dir.join("video-timing-access-units.csv");
     let audio_timing_csv_path = output_dir.join("audio-timing.csv");
     let audio_source_provenance_jsonl_path = output_dir.join("audio-source-provenance.jsonl");
+    let audio_timing_stream_path = output_dir.join(".audio-timing-stream.jsonl.tmp");
     let truehd_internal_timing_json_path = output_dir.join("truehd-internal-timing.json");
     let truehd_internal_timing_csv_path = output_dir.join("truehd-internal-timing.csv");
     let truehd_internal_boundaries_csv_path = output_dir.join("truehd-internal-boundaries.csv");
@@ -2606,7 +2607,10 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
     // collector. Frame payloads/PCM are copied only into the bounded boundary
     // edge windows; source/PES provenance is written incrementally as JSONL.
     let capture = Rc::new(RefCell::new(
-        PlaylistDiagnosticCapture::new(&scan.items, &audio_source_provenance_jsonl_path)?
+        PlaylistDiagnosticCapture::new(
+            &scan.items, &audio_source_provenance_jsonl_path,
+            full_audio_timing.then_some(audio_timing_stream_path.as_path()),
+        )?
     ));
     let stream_items = scan.items.iter().map(|item| {
         ensure!(item.stream_exists, "PlayItem {} references missing M2TS {}",
