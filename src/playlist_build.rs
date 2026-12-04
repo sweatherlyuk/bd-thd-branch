@@ -38,85 +38,53 @@ impl PlaylistFrameObserver for PlaylistDecisionObserver {
 fn apply_stream_selection_decisions(
     timelines: &[crate::PlayItemAudioTimeline],
     plan: &mut PlaylistFrameSelectionPlan,
-    decisions: &[FrameSelectionDecision],
+    dropped_decisions: &[FrameSelectionDecision],
     codec: StreamCodec,
+    elementary_bases: &[Option<u64>],
+    expected_decision_count: usize,
 ) -> Result<usize> {
-    ensure!(timelines.len() == plan.play_items.len(),
+    ensure!(timelines.len() == plan.play_items.len()
+        && timelines.len() == elementary_bases.len(),
         "streamed decision/timeline PlayItem counts differ");
-    let mut seen: Vec<Vec<bool>> = timelines.iter()
-        .map(|timeline| vec![false; timeline.frames.len()])
-        .collect();
-    let mut last_source_offsets = vec![None; timelines.len()];
-    let mut dropped = 0usize;
+    let expected_frames = timelines.iter().map(|timeline| timeline.frames.len()).sum::<usize>();
+    ensure!(expected_decision_count == expected_frames,
+        "shared {:?} selector emitted {} decisions for {} trimmed frames",
+        codec, expected_decision_count, expected_frames);
 
-    for decision in decisions.iter().filter(|decision| decision.codec == codec) {
+    let mut dropped = 0usize;
+    for decision in dropped_decisions.iter().filter(|decision| decision.codec == codec) {
+        ensure!(decision.disposition == FrameDisposition::Dropped,
+            "diagnostic capture retained a non-drop {:?} decision", codec);
         let item_index = decision.play_item_index.checked_sub(1)
             .context("streamed selection decision has a non-one-based PlayItem index")?;
         let timeline = timelines.get(item_index)
             .context("streamed selection decision references an unknown PlayItem")?;
         ensure!(timeline.play_item_index == Some(decision.play_item_index),
             "streamed selection decision PlayItem identity does not match diagnostic timeline");
-        // The shared runner's elementary offsets are playlist-global, while
-        // the legacy diagnostic timeline's offsets restart at each PlayItem.
-        // Both paths preserve frame order, so correlate the next decision with
-        // the next frame in that PlayItem and separately validate global offsets.
-        if let Some(previous) = last_source_offsets[item_index] {
-            ensure!(decision.source_offset > previous,
-                "shared selector source offsets are not increasing within PlayItem {}",
-                decision.play_item_index);
-        }
-        last_source_offsets[item_index] = Some(decision.source_offset);
-        let frame_index = seen[item_index].iter().position(|already_seen| !*already_seen)
-            .context("shared selector emitted more decisions than the diagnostic timeline contains")?;
-        ensure!(!seen[item_index][frame_index],
-            "streamed selector emitted duplicate decisions for PlayItem {} frame offset {}",
-            decision.play_item_index, decision.source_offset);
-        seen[item_index][frame_index] = true;
+        let base = elementary_bases[item_index]
+            .context("missing elementary-stream base for a dropped frame's PlayItem")?;
+        let local_offset = decision.source_offset.checked_sub(base)
+            .context("dropped frame precedes its PlayItem elementary-stream base")?;
+        let frame_index = timeline.frames.iter().position(|frame|
+            u64::try_from(frame.source_offset).ok() == Some(local_offset)
+        ).context("shared selector dropped a frame absent from the trimmed diagnostic timeline")?;
 
         let selection = &mut plan.play_items[item_index];
-        match decision.disposition {
-            FrameDisposition::Kept => {
-                ensure!(selection.selected_frame_indices.contains(&frame_index),
-                    "streamed selector kept a frame absent from the initial trimmed plan");
-            }
-            FrameDisposition::Dropped => {
-                let selected = selection.selected_frame_indices.iter()
-                    .position(|index| *index == frame_index)
-                    .context("streamed selector dropped a frame absent from the initial trimmed plan")?;
-                selection.selected_frame_indices.remove(selected);
-                selection.dropped_frame_indices.push(frame_index);
-                dropped += 1;
-            }
-        }
+        let selected = selection.selected_frame_indices.iter()
+            .position(|index| *index == frame_index)
+            .context("shared selector emitted a duplicate drop decision for one frame")?;
+        selection.selected_frame_indices.remove(selected);
+        selection.dropped_frame_indices.push(frame_index);
+        dropped += 1;
     }
 
-    for (item_index, item_seen) in seen.iter().enumerate() {
-        ensure!(item_seen.iter().all(|value| *value),
-            "shared selector did not report every trimmed {:?} frame for PlayItem {} (reported {}, expected {})",
-            codec, item_index + 1, item_seen.iter().filter(|value| **value).count(), item_seen.len());
-        plan.play_items[item_index].selected_frame_indices.sort_unstable();
-        plan.play_items[item_index].dropped_frame_indices.sort_unstable();
+    for selection in &mut plan.play_items {
+        selection.selected_frame_indices.sort_unstable();
+        selection.dropped_frame_indices.sort_unstable();
     }
     Ok(dropped)
 }
 
-fn ensure_selection_plans_match(
-    shared: &PlaylistFrameSelectionPlan,
-    legacy: &PlaylistFrameSelectionPlan,
-    codec: StreamCodec,
-) -> Result<()> {
-    ensure!(shared.play_items.len() == legacy.play_items.len(),
-        "shared and legacy {:?} selection plans have different PlayItem counts", codec);
-    for (item_index, (shared_item, legacy_item)) in
-        shared.play_items.iter().zip(&legacy.play_items).enumerate()
-    {
-        ensure!(shared_item.selected_frame_indices == legacy_item.selected_frame_indices
-            && shared_item.dropped_frame_indices == legacy_item.dropped_frame_indices,
-            "shared {:?} selector differs from the legacy diagnostic plan on PlayItem {}",
-            codec, item_index + 1);
-    }
-    Ok(())
-}
 
 
 
