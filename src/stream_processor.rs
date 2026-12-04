@@ -30,7 +30,10 @@ pub struct MixedAudioStreamSummary {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PesFrameAnchor {
     pub index: u64,
+    /// First elementary byte after the configured PES payload prefix.
+    pub elementary_start: u64,
     pub pts_90khz: Option<u64>,
+    pub pts_unwrapped_90khz: Option<i64>,
 }
 
 /// Physical file range intersecting an elementary-stream frame. The elementary
@@ -58,6 +61,19 @@ pub struct FrameProvenance {
     pub pes_anchors: Vec<PesFrameAnchor>,
     /// Physical M2TS/TS file ranges intersecting this frame, in source order.
     pub physical_sources: Vec<PhysicalSourceSpan>,
+}
+
+impl FrameProvenance {
+    /// PES timestamp is an exact AU-start anchor only when the AU begins at the
+    /// first elementary byte carried by that PES. Containing-PES timestamps are
+    /// otherwise retained as provenance, not promoted to an AU PTS.
+    pub fn exact_pes_start_anchor(&self) -> Option<&PesFrameAnchor> {
+        self.pes_anchors.iter().find(|anchor|
+            anchor.elementary_start == self.elementary_start
+                && anchor.pts_90khz.is_some()
+                && anchor.pts_unwrapped_90khz.is_some()
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -395,6 +411,8 @@ impl MixedAudioStreamProcessor {
                     let mut candidate = candidate;
                     candidate.containing_pes_pts_90khz = provenance.pes_anchors.first()
                         .and_then(|anchor| anchor.pts_90khz);
+                    candidate.containing_pes_unwrapped_pts_90khz = provenance.pes_anchors.first()
+                        .and_then(|anchor| anchor.pts_unwrapped_90khz);
                     on_ac3_frame(candidate, &bytes, provenance)?;
                     self.summary.ac3_frames = self.summary.ac3_frames.saturating_add(1);
                 }
@@ -522,12 +540,20 @@ where
     let report = crate::demux_pid_with_events(reader, pid, pes_payload_prefix, |event| {
         on_event(event)?;
         match event {
-            PesEvent::Payload { index, pts_90khz, elementary_offset, bytes, source } => {
+            PesEvent::Payload {
+                index, pts_90khz, pts_unwrapped_90khz, pes_payload_start,
+                elementary_offset, bytes, source, ..
+            } => {
                 let physical = physical_map(source, bytes.len(), elementary_offset)?;
                 processor.push_payload_event(
                     elementary_offset,
                     bytes,
-                    Some(PesFrameAnchor { index, pts_90khz }),
+                    Some(PesFrameAnchor {
+                        index,
+                        elementary_start: pes_payload_start,
+                        pts_90khz,
+                        pts_unwrapped_90khz,
+                    }),
                     physical,
                     &mut on_truehd_au,
                     &mut on_ac3_frame,
@@ -751,7 +777,7 @@ mod tests {
             PayloadProvenanceSpan {
                 elementary_start: 0,
                 elementary_end: 5,
-                pes: Some(PesFrameAnchor { index: 0, pts_90khz: Some(90_000) }),
+                pes: Some(PesFrameAnchor { index: 0, elementary_start: 0, pts_90khz: Some(90_000), pts_unwrapped_90khz: Some(90_000) }),
                 physical_sources: vec![PhysicalSourceSpan {
                     elementary_start: 0, elementary_end: 5,
                     segment_index: 0, path: "a.m2ts".into(),
@@ -762,7 +788,7 @@ mod tests {
             PayloadProvenanceSpan {
                 elementary_start: 5,
                 elementary_end: 10,
-                pes: Some(PesFrameAnchor { index: 1, pts_90khz: Some(180_000) }),
+                pes: Some(PesFrameAnchor { index: 1, elementary_start: 5, pts_90khz: Some(180_000), pts_unwrapped_90khz: Some(180_000) }),
                 physical_sources: vec![PhysicalSourceSpan {
                     elementary_start: 5, elementary_end: 10,
                     segment_index: 1, path: "b.m2ts".into(),
