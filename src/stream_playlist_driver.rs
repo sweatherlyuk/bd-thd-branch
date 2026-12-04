@@ -29,6 +29,10 @@ pub struct PlaylistStreamSourceItem {
     pub clip_id: String,
     pub connection_condition: Option<u8>,
     pub audio_pid: u16,
+    /// Selected MPLS primary-video PID, when unambiguous.
+    pub video_pid: Option<u16>,
+    /// Selected MPLS primary-video stream coding type, when unambiguous.
+    pub video_coding_type: Option<u8>,
 }
 
 /// Validated, non-overlapping playlist-order input for the streaming runner.
@@ -52,6 +56,9 @@ impl PlaylistStreamPlan {
                 "PlayItem {} has a non-positive IN/OUT interval", item.timing.play_item_index);
             ensure!(item.audio_pid <= 0x1fff,
                 "PlayItem {} selected audio PID is outside the TS PID range",
+                item.timing.play_item_index);
+            ensure!(item.video_pid.is_none_or(|pid| pid <= 0x1fff),
+                "PlayItem {} selected video PID is outside the TS PID range",
                 item.timing.play_item_index);
             ensure!(!item.clip_id.is_empty(), "PlayItem {} has an empty clip identity",
                 item.timing.play_item_index);
@@ -273,14 +280,35 @@ impl PlaylistStreamPlan {
     /// decisions synchronously; they must not retain unbounded frame/PCM data.
     pub fn run_observed<TrueHdObserver, Ac3Observer, EventCallback>(
         self,
-        mut truehd_observer: TrueHdObserver,
-        mut ac3_observer: Ac3Observer,
-        mut on_event: EventCallback,
+        truehd_observer: TrueHdObserver,
+        ac3_observer: Ac3Observer,
+        on_event: EventCallback,
     ) -> Result<PlaylistStreamRunReport>
     where
         TrueHdObserver: PlaylistFrameObserver + 'static,
         Ac3Observer: PlaylistFrameObserver + 'static,
         EventCallback: for<'a> FnMut(PesEvent<'a>) -> Result<()>,
+    {
+        self.run_observed_with_transport_packets(
+            truehd_observer, ac3_observer, on_event, |_, _| Ok(()),
+        )
+    }
+
+    /// Diagnostic run that also exposes raw transport packets from the same
+    /// SegmentedReader traversal. The callback is synchronous and must not
+    /// retain packet slices after it returns.
+    pub fn run_observed_with_transport_packets<TrueHdObserver, Ac3Observer, EventCallback, PacketCallback>(
+        self,
+        mut truehd_observer: TrueHdObserver,
+        mut ac3_observer: Ac3Observer,
+        mut on_event: EventCallback,
+        mut on_transport_packet: PacketCallback,
+    ) -> Result<PlaylistStreamRunReport>
+    where
+        TrueHdObserver: PlaylistFrameObserver + 'static,
+        Ac3Observer: PlaylistFrameObserver + 'static,
+        EventCallback: for<'a> FnMut(PesEvent<'a>) -> Result<()>,
+        PacketCallback: FnMut(u64, &[u8]) -> Result<()>,
     {
         let pid_schedule = self.pid_schedule()?;
         let items = self.stream_items();
@@ -295,7 +323,7 @@ impl PlaylistStreamPlan {
         ac3_writer.set_observer(ac3_observer);
 
         let (demux, mixed_audio, truehd) =
-            crate::demux_segmented_pid_schedule_to_mixed_processors_with_provenance(
+            crate::demux_segmented_pid_schedule_to_mixed_processors_with_transport_observer(
                 &mut reader,
                 &pid_schedule,
                 0,
@@ -309,7 +337,8 @@ impl PlaylistStreamPlan {
                     ac3_writer.push_ac3_frame(&candidate, bytes, provenance)?;
                     Ok(())
                 },
-            ).context("observing playlist-wide segmented audio stream")?;
+                &mut on_transport_packet,
+            ).context("observing playlist-wide segmented audio and video transport stream")?;
 
         let truehd_writer_report = truehd_writer.finish()?;
         let ac3_writer_report = ac3_writer.finish()?;
@@ -465,6 +494,8 @@ mod tests {
             clip_id: format!("{index:05}"),
             connection_condition: Some(if index == 1 { 0 } else { 5 }),
             audio_pid: pid,
+            video_pid: None,
+            video_coding_type: None,
         }
     }
 
