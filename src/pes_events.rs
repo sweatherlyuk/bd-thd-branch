@@ -397,7 +397,7 @@ mod tests {
                 PesEvent::Start { index, elementary_offset, source, .. } => {
                     starts.push((index, elementary_offset, source.packet_index));
                 }
-                PesEvent::Payload { index, elementary_offset, bytes, source } => {
+                PesEvent::Payload { index, elementary_offset, bytes, source, .. } => {
                     payloads.push((index, elementary_offset, source.packet_index, bytes.to_vec()));
                 }
                 PesEvent::End { index, elementary_end } => ends.push((index, elementary_end)),
