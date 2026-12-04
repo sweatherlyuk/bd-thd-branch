@@ -1444,6 +1444,78 @@ mod tests {
     }
 
     #[test]
+    fn single_and_multi_pid_reports_bound_pts_samples_without_losing_rollover_state() {
+        fn encode_pts(pts: u64) -> [u8; 5] {
+            [
+                ((((pts >> 30) & 0x07) << 1) as u8) | 1,
+                (pts >> 22) as u8,
+                ((((pts >> 15) & 0x7f) << 1) as u8) | 1,
+                (pts >> 7) as u8,
+                (((pts & 0x7f) << 1) as u8) | 1,
+            ]
+        }
+        fn pes_with_pts(pts: u64, payload: u8) -> Vec<u8> {
+            let declared = 9usize;
+            let mut pes = vec![
+                0, 0, 1, 0xbd,
+                (declared >> 8) as u8, declared as u8,
+                0x80, 0x80, 5,
+            ];
+            pes.extend_from_slice(&encode_pts(pts));
+            pes.push(payload);
+            pes
+        }
+        fn assert_samples(report: &DemuxReport) {
+            let modulus = crate::timing::PTS_MODULUS;
+            assert_eq!(report.pes_packets, 20);
+            assert_eq!(report.pes_segments.len(), 4);
+            assert_eq!(report.pes_segments_omitted, 16);
+            assert_eq!(report.pts_values_omitted, 16);
+            assert_eq!(report.pts_90khz, vec![modulus - 10, modulus - 9, 8, 9]);
+            assert_eq!(report.unwrapped_pts_90khz, vec![
+                (modulus - 10) as i64, (modulus - 9) as i64,
+                modulus as i64 + 8, modulus as i64 + 9,
+            ]);
+            assert_eq!(report.pes_segments[2].unwrapped_pts_90khz, Some(modulus as i64 + 8));
+            assert_eq!(report.pes_segments[3].unwrapped_pts_90khz, Some(modulus as i64 + 9));
+        }
+
+        let audio_pid = 0x1106;
+        let video_pid = 0x1012;
+        let modulus = crate::timing::PTS_MODULUS;
+        let mut transport = Vec::new();
+        for index in 0..20u64 {
+            let pts = (modulus - 10 + index) % modulus;
+            transport.extend_from_slice(&make_test_ts_packet(
+                audio_pid, index as u8, true, &pes_with_pts(pts, index as u8),
+            ));
+            transport.extend_from_slice(&make_test_ts_packet(
+                video_pid, index as u8, true, &pes_with_pts(pts, index as u8),
+            ));
+        }
+
+        let mut audio_output = Vec::new();
+        let mut video_output = Vec::new();
+        let (audio_multi, video_multi) = demux_two_pids_to_writers(
+            std::io::Cursor::new(transport.clone()),
+            audio_pid, video_pid, 0, 0, &mut audio_output, &mut video_output,
+        ).unwrap();
+        assert_samples(&audio_multi);
+        assert_samples(&video_multi);
+
+        let mut single_output = Vec::new();
+        let audio_single = demux_pid_to_writer(
+            std::io::Cursor::new(transport.clone()), audio_pid, 0, &mut single_output,
+        ).unwrap();
+        assert_samples(&audio_single);
+        let mut single_output = Vec::new();
+        let video_single = demux_pid_to_writer(
+            std::io::Cursor::new(transport), video_pid, 0, &mut single_output,
+        ).unwrap();
+        assert_samples(&video_single);
+    }
+
+    #[test]
     fn streaming_demux_matches_slice_demux_for_ts_and_m2ts_packets() {
         let pid = 0x1100;
         let pes = [0, 0, 1, 0xbd, 0, 7, 0x80, 0, 0, 0xf8, 0x72, 0x6f, 0xba];
