@@ -1856,7 +1856,7 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
             audio_demux_cache.insert(cache_key.clone(), (es_path.clone(), filtered_path.clone(), demux_report.clone(), stream_index.clone()));
             (es_path, filtered_path, demux_report, stream_index)
         };
-        let es_file = fs::File::open(&filtered_path).with_context(|| format!("opening temporary filtered TrueHD payload {}", filtered_path.display()))?;
+        let mut es_file = fs::File::open(&filtered_path).with_context(|| format!("opening temporary filtered TrueHD payload {}", filtered_path.display()))?;
         let mut source_es_file = fs::File::open(&es_path).with_context(|| format!("opening original elementary payload {}", es_path.display()))?;
         let filtered_payload_len = stream_index.filtered_len();
         let source_payload_len = stream_index.source_len();
@@ -1871,7 +1871,7 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
 
         let split = if include_truehd_internal_timing {
             split_mixed_clip_for_playitem_diagnostics_stream(
-                es_file, &demux_report.pes_segments, item.in_time_45khz, item.out_time_45khz, stream_index,
+                &mut es_file, &demux_report.pes_segments, item.in_time_45khz, item.out_time_45khz, stream_index,
             )
         } else {
             split_mixed_clip_for_playitem_bounded_stream(
