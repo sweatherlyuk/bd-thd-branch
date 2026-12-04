@@ -147,6 +147,8 @@ struct PlaylistDiagnosticCapture {
     pusi_global_ranges: Vec<(Option<u64>, Option<u64>)>,
     item_captures: Vec<PlaylistDiagnosticItemCapture>,
     decisions: Vec<FrameSelectionDecision>,
+    truehd_decision_count: usize,
+    ac3_decision_count: usize,
     truehd_filtered_items: Vec<(usize, usize, u64, usize)>,
     provenance_writer: BufWriter<fs::File>,
     audio_timing_writer: Option<BufWriter<fs::File>>,
@@ -208,6 +210,8 @@ impl PlaylistDiagnosticCapture {
             pusi_global_ranges: vec![(None, None); count],
             item_captures: (0..count).map(|_| PlaylistDiagnosticItemCapture::default()).collect(),
             decisions: Vec::new(),
+            truehd_decision_count: 0,
+            ac3_decision_count: 0,
             truehd_filtered_items: Vec::new(),
             provenance_writer,
             audio_timing_writer,
@@ -682,7 +686,13 @@ impl PlaylistDiagnosticCapture {
     }
 
     fn observe_decision(&mut self, decision: &FrameSelectionDecision) -> Result<()> {
-        self.decisions.push(decision.clone());
+        match decision.codec {
+            StreamCodec::TrueHd => self.truehd_decision_count = self.truehd_decision_count.saturating_add(1),
+            StreamCodec::Ac3 => self.ac3_decision_count = self.ac3_decision_count.saturating_add(1),
+        }
+        if decision.disposition == FrameDisposition::Dropped {
+            self.decisions.push(decision.clone());
+        }
         let codec = match decision.codec { StreamCodec::TrueHd => "TrueHD", StreamCodec::Ac3 => "AC-3" };
         let disposition = match decision.disposition {
             FrameDisposition::Kept => "kept",
