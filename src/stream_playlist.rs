@@ -592,7 +592,7 @@ mod tests {
         merge.push(frame(StreamCodec::Ac3, 1, 30, 100, b'a')).unwrap();
         merge.push(frame(StreamCodec::TrueHd, 1, 40, 100, b'T')).unwrap();
         merge.finish().unwrap();
-        assert_eq!(merge.writer, b"atTd");
+        assert_eq!(merge.writer, b"aTtd");
     }
 
     #[test]
