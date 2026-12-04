@@ -195,16 +195,28 @@ impl Ac3StreamScanner {
 
     pub fn push_bytes(&mut self, bytes: &[u8]) -> Ac3StreamScanOutput {
         self.pending.extend_from_slice(bytes);
-        self.scan(false)
+        self.scan(false, true)
+    }
+
+    /// Classification-only path for streaming sinks that do not need copied
+    /// non-AC-3 payload runs. This avoids copying every demux chunk a second time.
+    pub fn push_candidates(&mut self, bytes: &[u8]) -> Ac3StreamScanOutput {
+        self.pending.extend_from_slice(bytes);
+        self.scan(false, false)
     }
 
     /// Mark the logical stream EOF. Any truncated syncframe candidate is
     /// surfaced as incomplete and its bytes remain in the payload output.
     pub fn finish(&mut self) -> Ac3StreamScanOutput {
-        self.scan(true)
+        self.scan(true, true)
     }
 
-    fn scan(&mut self, eof: bool) -> Ac3StreamScanOutput {
+    /// Finish classification without materialising payload-run copies.
+    pub fn finish_candidates(&mut self) -> Ac3StreamScanOutput {
+        self.scan(true, false)
+    }
+
+    fn scan(&mut self, eof: bool, emit_payload: bool) -> Ac3StreamScanOutput {
         let mut output = Ac3StreamScanOutput::default();
         let mut cursor = 0usize;
         let mut pos = 0usize;
@@ -243,7 +255,7 @@ impl Ac3StreamScanner {
             };
             output.candidates.push(candidate.clone());
             if candidate.crc_valid() {
-                if cursor < pos {
+                if emit_payload && cursor < pos {
                     output.payload_runs.push((
                         self.pending_offset.saturating_add(cursor as u64),
                         self.pending[cursor..pos].to_vec(),
@@ -265,7 +277,7 @@ impl Ac3StreamScanner {
             self.pending.len().saturating_sub(6)
         };
         let emit_end = emit_end.max(cursor).min(self.pending.len());
-        if cursor < emit_end {
+        if emit_payload && cursor < emit_end {
             output.payload_runs.push((
                 self.pending_offset.saturating_add(cursor as u64),
                 self.pending[cursor..emit_end].to_vec(),
