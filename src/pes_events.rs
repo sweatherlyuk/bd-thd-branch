@@ -22,12 +22,15 @@ pub enum PesEvent<'a> {
     Start {
         index: u64,
         pts_90khz: Option<u64>,
+        pts_unwrapped_90khz: Option<i64>,
         elementary_offset: u64,
         source: PesSourcePosition,
     },
     Payload {
         index: u64,
         pts_90khz: Option<u64>,
+        pts_unwrapped_90khz: Option<i64>,
+        pes_payload_start: u64,
         elementary_offset: u64,
         bytes: &'a [u8],
         source: PesSourcePosition,
@@ -52,6 +55,8 @@ struct CurrentPes {
     prefix_remaining: usize,
     index: u64,
     pts: Option<u64>,
+    pts_unwrapped: Option<i64>,
+    payload_start: Option<u64>,
     elementary_start: u64,
     start_source: PesSourcePosition,
     started: bool,
@@ -67,11 +72,34 @@ impl CurrentPes {
             prefix_remaining: prefix,
             index,
             pts: None,
+            pts_unwrapped: None,
+            payload_start: None,
             elementary_start,
             start_source,
             started: false,
         }
     }
+}
+
+fn unwrap_next_pts_33(raw: u64, previous: Option<(u64, i64)>) -> Result<i64> {
+    let modulus = crate::timing::PTS_MODULUS;
+    ensure!(raw < modulus, "PTS value {raw} exceeds the 33-bit clock");
+    let unwrapped = match previous {
+        None => raw as i128,
+        Some((previous_raw, previous_unwrapped)) => {
+            let half = (modulus / 2) as i128;
+            let mut delta = raw as i128 - previous_raw as i128;
+            if delta > half {
+                delta -= modulus as i128;
+            } else if delta < -half {
+                delta += modulus as i128;
+            } else {
+                ensure!(delta.abs() != half, "ambiguous half-wrap PTS jump");
+            }
+            previous_unwrapped as i128 + delta
+        }
+    };
+    i64::try_from(unwrapped).context("unwrapped PTS exceeds signed 64-bit range")
 }
 
 fn parse_pts(header: &[u8]) -> Result<Option<u64>> {
@@ -108,6 +136,7 @@ fn feed_pes<'a, F>(
     mut input: &'a [u8],
     source: PesSourcePosition,
     elementary_bytes: &mut u64,
+    previous_pts: &mut Option<(u64, i64)>,
     callback: &mut F,
 ) -> Result<bool>
 where
@@ -139,9 +168,17 @@ where
         }
         if pes.header_end.is_some_and(|end| pes.header.len() >= end) {
             pes.pts = parse_pts(&pes.header)?;
+            pes.pts_unwrapped = if let Some(raw) = pes.pts {
+                let unwrapped = unwrap_next_pts_33(raw, *previous_pts)?;
+                *previous_pts = Some((raw, unwrapped));
+                Some(unwrapped)
+            } else {
+                None
+            };
             callback(PesEvent::Start {
                 index: pes.index,
                 pts_90khz: pes.pts,
+                pts_unwrapped_90khz: pes.pts_unwrapped,
                 elementary_offset: pes.elementary_start,
                 source: pes.start_source,
             })?;
@@ -166,6 +203,7 @@ where
 
     if !payload.is_empty() {
         let start = *elementary_bytes;
+        let pes_payload_start = *pes.payload_start.get_or_insert(start);
         let payload_source = PesSourcePosition {
             packet_index: source.packet_index,
             packet_byte_offset: source.packet_byte_offset,
@@ -178,6 +216,8 @@ where
         callback(PesEvent::Payload {
             index: pes.index,
             pts_90khz: pes.pts,
+            pts_unwrapped_90khz: pes.pts_unwrapped,
+            pes_payload_start,
             elementary_offset: start,
             bytes: payload,
             source: payload_source,
@@ -224,6 +264,7 @@ where
     let mut current: Option<CurrentPes> = None;
     let mut next_pes_index = 0u64;
     let mut reported_pes_index: Option<u64> = None;
+    let mut previous_pts: Option<(u64, i64)> = None;
     let mut seen_pusi = false;
     let mut last_cc = None;
     let mut packet_index = 0u64;
@@ -271,7 +312,10 @@ where
                 }
 
                 if let Some(pes) = current.as_mut() {
-                    let completed = feed_pes(pes, payload, source, &mut report.elementary_bytes, &mut callback)?;
+                    let completed = feed_pes(
+                        pes, payload, source, &mut report.elementary_bytes,
+                        &mut previous_pts, &mut callback,
+                    )?;
                     if pes.started && reported_pes_index != Some(pes.index) {
                         report.pes_segments.push(PesSegment {
                             elementary_start: pes.elementary_start, elementary_end: report.elementary_bytes,
