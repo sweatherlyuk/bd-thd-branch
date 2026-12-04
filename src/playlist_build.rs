@@ -338,6 +338,8 @@ impl PlaylistDiagnosticCapture {
             Some("pes_payload_start".to_owned())
         } else if anchor.is_some() {
             Some("forward_propagated_from_anchor".to_owned())
+        } else if frame.pts_90khz_subticks.is_some() {
+            Some("forward_propagated_from_playlist_state".to_owned())
         } else {
             None
         };
