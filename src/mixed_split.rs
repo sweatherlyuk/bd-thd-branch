@@ -9,7 +9,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    audio_split::{find_ac3_candidates, Ac3Candidate, TrueHdRange, TrueHdTimelineFrame},
+    audio_split::{find_ac3_candidates, Ac3Candidate, Ac3StreamScanner, TrueHdRange, TrueHdTimelineFrame},
     frame_duration_90khz_subticks, PesSegment,
 };
 use truehd::process::{decode::Decoder, parse::Parser};
@@ -43,6 +43,46 @@ pub struct MixedClipSplit {
     /// Per-AU internal-clock/parser diagnostics streamed to a temporary JSONL spool.
     pub truehd_diagnostics_spool: Option<tempfile::NamedTempFile>,
     pub report: MixedClipSplitReport,
+}
+
+
+/// A demux sink that classifies AC-3 candidates as elementary-stream bytes arrive.
+///
+/// The original payload is written to a disk-backed spool for source-offset
+/// diagnostics and compatibility with the existing AU parser. The scanner itself
+/// retains only its undecided frame-sized suffix; candidate metadata is compact.
+pub struct MixedClipStreamWriter<W: Write> {
+    output: W,
+    scanner: Ac3StreamScanner,
+    candidates: Vec<Ac3Candidate>,
+    source_len: u64,
+}
+
+impl<W: Write> MixedClipStreamWriter<W> {
+    pub fn new(output: W) -> Self {
+        Self { output, scanner: Ac3StreamScanner::new(), candidates: Vec::new(), source_len: 0 }
+    }
+
+    /// Finish the logical stream (not a physical M2TS segment), flushing the
+    /// scanner's final undecided suffix and returning the spool and AC-3 index.
+    pub fn finish(mut self) -> Result<(W, Vec<Ac3Candidate>, u64)> {
+        let final_scan = self.scanner.finish();
+        self.candidates.extend(final_scan.candidates);
+        self.output.flush().context("flushing streamed mixed-audio source spool")?;
+        Ok((self.output, self.candidates, self.source_len))
+    }
+}
+
+impl<W: Write> Write for MixedClipStreamWriter<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let scan = self.scanner.push_bytes(bytes);
+        self.candidates.extend(scan.candidates);
+        self.output.write_all(bytes)?;
+        self.source_len = self.source_len.saturating_add(bytes.len() as u64);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> { self.output.flush() }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -327,7 +367,7 @@ impl PcmBoundaryCapture {
 /// trim PlayItem IN/OUT points, apply seamless-branch selection, or repair restart
 /// headers/lossless checks. Callers must not concatenate its per-clip outputs.
 pub fn split_mixed_clip(data: &[u8], pes_segments: &[PesSegment]) -> Result<MixedClipSplit> {
-    split_mixed_clip_internal(data, pes_segments, None, true, true, false)
+    split_mixed_clip_internal(data, pes_segments, None, true, true, false, None)
 }
 
 /// Split a PlayItem payload and retain full PCM only for the two AUs at each
@@ -340,7 +380,7 @@ pub fn split_mixed_clip_for_playitem(
     out_time_45khz: u64,
 ) -> Result<MixedClipSplit> {
     ensure!(out_time_45khz > in_time_45khz, "PlayItem OUT must be after IN");
-    split_mixed_clip_internal(data, pes_segments, Some((in_time_45khz, out_time_45khz)), true, true, false)
+    split_mixed_clip_internal(data, pes_segments, Some((in_time_45khz, out_time_45khz)), true, true, false, None)
 }
 
 /// PlayItem split variant for production. Compressed payload bytes remain in
@@ -348,14 +388,32 @@ pub fn split_mixed_clip_for_playitem(
 /// PCM evidence are retained in memory.
 pub fn split_mixed_clip_for_playitem_bounded(data: &[u8], pes_segments: &[PesSegment], in_time_45khz: u64, out_time_45khz: u64) -> Result<MixedClipSplit> {
     ensure!(out_time_45khz > in_time_45khz, "PlayItem OUT must be after IN");
-    split_mixed_clip_internal(data, pes_segments, Some((in_time_45khz, out_time_45khz)), false, false, false)
+    split_mixed_clip_internal(data, pes_segments, Some((in_time_45khz, out_time_45khz)), false, false, false, None)
 }
 
 
 /// Stream heavy per-AU parser/restart diagnostics to a temporary JSONL file.
 pub fn split_mixed_clip_for_playitem_diagnostics(data: &[u8], pes_segments: &[PesSegment], in_time_45khz: u64, out_time_45khz: u64) -> Result<MixedClipSplit> {
     ensure!(out_time_45khz > in_time_45khz, "PlayItem OUT must be after IN");
-    split_mixed_clip_internal(data, pes_segments, Some((in_time_45khz, out_time_45khz)), false, false, true)
+    split_mixed_clip_internal(data, pes_segments, Some((in_time_45khz, out_time_45khz)), false, false, true, None)
+}
+
+/// Bounded playlist split using the AC-3 candidate index collected while demuxing.
+pub fn split_mixed_clip_for_playitem_bounded_stream(
+    data: &[u8], pes_segments: &[PesSegment], in_time_45khz: u64, out_time_45khz: u64,
+    candidates: Vec<Ac3Candidate>,
+) -> Result<MixedClipSplit> {
+    ensure!(out_time_45khz > in_time_45khz, "PlayItem OUT must be after IN");
+    split_mixed_clip_internal(data, pes_segments, Some((in_time_45khz, out_time_45khz)), false, false, false, Some(candidates))
+}
+
+/// Diagnostic split using the AC-3 candidate index collected while demuxing.
+pub fn split_mixed_clip_for_playitem_diagnostics_stream(
+    data: &[u8], pes_segments: &[PesSegment], in_time_45khz: u64, out_time_45khz: u64,
+    candidates: Vec<Ac3Candidate>,
+) -> Result<MixedClipSplit> {
+    ensure!(out_time_45khz > in_time_45khz, "PlayItem OUT must be after IN");
+    split_mixed_clip_internal(data, pes_segments, Some((in_time_45khz, out_time_45khz)), false, false, true, Some(candidates))
 }
 
 fn split_mixed_clip_internal(
@@ -365,13 +423,14 @@ fn split_mixed_clip_internal(
     retain_payload_bytes: bool,
     retain_access_unit_metadata: bool,
     stream_diagnostics: bool,
+    precomputed_candidates: Option<Vec<Ac3Candidate>>,
 ) -> Result<MixedClipSplit> {
     use truehd::process::extract::Extractor;
 
     // Scan the source once, then partition candidate ownership. CRC-valid
     // frames become the retained AC-3 index; only invalid candidates remain for
     // the final unclassified-byte check. The scanner emits source order.
-    let candidates = find_ac3_candidates(data, &[]);
+    let candidates = precomputed_candidates.unwrap_or_else(|| find_ac3_candidates(data, &[]));
     let scanned_ac3_candidate_count = candidates.len();
     let (valid_ac3, unresolved_candidates): (Vec<Ac3Candidate>, Vec<Ac3Candidate>) =
         candidates.into_iter().partition(Ac3Candidate::crc_valid);
