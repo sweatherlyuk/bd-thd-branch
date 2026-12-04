@@ -299,7 +299,7 @@ impl PlaylistStreamPlan {
                 &mut reader,
                 &pid_schedule,
                 0,
-                MixedAudioStreamProcessor::new(),
+                MixedAudioStreamProcessor::new_diagnostic(),
                 &mut on_event,
                 |au, provenance| {
                     truehd_writer.push_truehd_au(au, provenance)?;
