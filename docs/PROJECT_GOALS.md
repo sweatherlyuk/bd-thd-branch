@@ -34,7 +34,7 @@ Keep compact metadata linking frames and bytes to logical offsets, physical M2TS
 
 ## Required validation
 
-Tests must demonstrate bounded memory independent of playlist byte size; frames split across chunks/PES/files/PlayItems; one spanning frame counted once; two distinct complete boundary frames compared independently; repeated source clips; AC-3 CRC validation after continuation; TrueHD parser/decoder state continuity; output ordering; byte-for-byte preservation of retained compressed frames; and correct source provenance. Real-disc regression runs and Linux/Windows CI remain required.
+Tests must demonstrate bounded memory independent of playlist byte size; frames split across chunks/PES/files/PlayItems; one spanning frame counted once; two distinct complete boundary frames compared independently; repeated source clips; AC-3 CRC validation after continuation; TrueHD parser/decoder state continuity; output ordering; byte-for-byte preservation of retained compressed frames; and correct source provenance. Real-disc regression runs and Linux CI remain required.
 
 ## Existing project objectives remain in force
 
