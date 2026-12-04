@@ -28,11 +28,28 @@ pub struct MixedClipSplitReport {
     pub truehd_pcm_edge_evidence: Vec<TrueHdPcmEdgeEvidence>,
     pub ac3_frames: Vec<Ac3Candidate>,
     pub extractor_errors: usize,
+    /// Bounded detail records for extractor failures/terminal incomplete-data results.
+    pub extractor_error_events: Vec<TrueHdExtractorErrorEvent>,
+    /// Number of additional events omitted after the diagnostic cap.
+    pub extractor_error_events_omitted: usize,
     pub truehd_parse_errors: usize,
     pub truehd_decode_errors: usize,
     pub timestamp_prefix_bytes: usize,
     pub note: String,
 }
+
+/// Context for an Extractor error result. Offsets identify the input frontier
+/// and the end of the last complete AU, rather than claiming an exact failing byte.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrueHdExtractorErrorEvent {
+    pub error_debug: String,
+    pub filtered_input_end_offset: usize,
+    pub last_complete_au_end_offset: usize,
+    pub last_complete_source_end_offset: Option<usize>,
+    pub at_logical_eof: bool,
+}
+
+const MAX_EXTRACTOR_ERROR_EVENTS: usize = 64;
 
 #[derive(Debug)]
 pub struct MixedClipSplit {
@@ -503,6 +520,32 @@ fn split_mixed_clip_internal(
     )
 }
 
+fn record_extractor_error_event(
+    events: &mut Vec<TrueHdExtractorErrorEvent>,
+    omitted: &mut usize,
+    error_debug: String,
+    filtered_input_end_offset: usize,
+    last_complete_au_end_offset: usize,
+    runs: &[KeptRun],
+    at_logical_eof: bool,
+) {
+    if events.len() >= MAX_EXTRACTOR_ERROR_EVENTS {
+        *omitted = omitted.saturating_add(1);
+        return;
+    }
+    let last_complete_source_end_offset = last_complete_au_end_offset
+        .checked_sub(1)
+        .and_then(|offset| original_offset(runs, offset))
+        .and_then(|offset| offset.checked_add(1));
+    events.push(TrueHdExtractorErrorEvent {
+        error_debug,
+        filtered_input_end_offset,
+        last_complete_au_end_offset,
+        last_complete_source_end_offset,
+        at_logical_eof,
+    });
+}
+
 fn split_mixed_clip_from_filtered<R: Read + Seek>(
     mut filtered_file: R,
     index: MixedClipStreamIndex,
@@ -569,6 +612,8 @@ fn split_mixed_clip_from_filtered<R: Read + Seek>(
     let mut first_pts_anchor_seen = false;
     let mut next_pts_subticks: Option<i128> = None;
     let mut extractor_errors = 0usize;
+    let mut extractor_error_events = Vec::new();
+    let mut extractor_error_events_omitted = 0usize;
     let mut truehd_parse_errors = 0usize;
     let mut truehd_decode_errors = 0usize;
     let mut sample_cursor = 0u64;
@@ -594,11 +639,34 @@ fn split_mixed_clip_from_filtered<R: Read + Seek>(
         loop {
             let frame = match extractor.next() {
                 Some(Ok(frame)) => frame,
-                Some(Err(ExtractError::InsufficientData)) => {
-                    if filtered_read == filtered_len { extractor_errors += 1; }
+                Some(Err(error @ ExtractError::InsufficientData)) => {
+                    if filtered_read == filtered_len {
+                        extractor_errors += 1;
+                        record_extractor_error_event(
+                            &mut extractor_error_events,
+                            &mut extractor_error_events_omitted,
+                            format!("{error:?}"),
+                            filtered_read,
+                            expected_filtered_offset,
+                            &runs,
+                            true,
+                        );
+                    }
                     break;
                 }
-                Some(Err(_)) => { extractor_errors += 1; continue; }
+                Some(Err(error)) => {
+                    extractor_errors += 1;
+                    record_extractor_error_event(
+                        &mut extractor_error_events,
+                        &mut extractor_error_events_omitted,
+                        format!("{error:?}"),
+                        filtered_read,
+                        expected_filtered_offset,
+                        &runs,
+                        filtered_read == filtered_len,
+                    );
+                    continue;
+                }
                 None => break,
             };
         let filtered_start = frame.offset as usize;
@@ -895,6 +963,8 @@ fn split_mixed_clip_from_filtered<R: Read + Seek>(
             truehd_access_units, truehd_timeline_frames, truehd_pcm_edge_evidence,
             ac3_frames,
             extractor_errors,
+            extractor_error_events,
+            extractor_error_events_omitted,
             truehd_parse_errors,
             truehd_decode_errors,
             timestamp_prefix_bytes,
