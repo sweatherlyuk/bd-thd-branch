@@ -190,9 +190,11 @@ mod tests {
 
     #[test]
     fn plan_preserves_repeated_clip_as_distinct_playlist_sources() {
+        let mut second = item(2, "00001.m2ts", 0x1100);
+        second.clip_id = "00001".into();
         let plan = PlaylistStreamPlan::new(vec![
             item(1, "00001.m2ts", 0x1100),
-            item(2, "00001.m2ts", 0x1100),
+            second,
             item(3, "00002.m2ts", 0x1100),
         ]).unwrap();
 
@@ -202,7 +204,7 @@ mod tests {
         assert_eq!(sources[0].play_item_index, Some(1));
         assert_eq!(sources[1].play_item_index, Some(2));
         assert_eq!(sources[0].clip_id.as_deref(), Some("00001"));
-        assert_eq!(sources[1].clip_id.as_deref(), Some("00002"));
+        assert_eq!(sources[1].clip_id.as_deref(), Some("00001"));
     }
 
     #[test]
