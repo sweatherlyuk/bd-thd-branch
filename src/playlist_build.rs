@@ -5,7 +5,6 @@
 //! validation run before the candidate elementary stream is published.
 
 use anyhow::{ensure, Context, Result};
-use memmap2::MmapOptions;
 use serde::{Deserialize, Serialize};
 use std::{fs, io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write}, path::Path};
 
@@ -1417,17 +1416,24 @@ pub fn build_playlist_candidates(
         ensure!(!source_segments.is_empty(), "no source segments found for PlayItem {}", item.index);
         let m2ts = crate::SegmentedReader::new(source_segments.iter());
         let stem = format!("{:03}-clip-{}-pid-{:04x}", item.index, item.clip_id, pid);
-        let es_path = working_dir.join(format!("{stem}.es"));
-        let es_output = fs::File::create(&es_path).with_context(|| format!("creating temporary elementary payload {}", es_path.display()))?;
-        let mut es_writer = BufWriter::new(es_output);
+        let es_path = working_dir.join(format!("{stem}.source.es"));
+        let filtered_path = working_dir.join(format!("{stem}.truehd.es"));
+        let es_output = fs::File::create(&es_path)
+            .with_context(|| format!("creating temporary original elementary payload {}", es_path.display()))?;
+        let filtered_output = fs::File::create(&filtered_path)
+            .with_context(|| format!("creating temporary filtered TrueHD payload {}", filtered_path.display()))?;
+        let mut es_writer = crate::mixed_split::MixedClipStreamWriter::with_source_spool(
+            BufWriter::new(filtered_output), BufWriter::new(es_output),
+        );
         let demux_report = crate::demux_pid_to_writer(BufReader::new(m2ts), pid, 0, &mut es_writer)
             .with_context(|| format!("demuxing PlayItem {} PID 0x{pid:04x}", item.index))?;
-        es_writer.flush().context("flushing temporary elementary payload")?;
-        drop(es_writer);
-        let es_file = fs::File::open(&es_path).with_context(|| format!("opening temporary elementary payload {}", es_path.display()))?;
-        // SAFETY: the elementary file is immutable while this mapping is alive.
-        let es = unsafe { MmapOptions::new().map(&es_file) }
-            .with_context(|| format!("memory-mapping temporary elementary payload {}", es_path.display()))?;
+        let (filtered_writer, stream_index) = es_writer
+            .finish().context("finishing incremental mixed-audio filtering")?;
+        drop(filtered_writer);
+        let mut source_es_file = fs::File::open(&es_path)
+            .with_context(|| format!("opening temporary original elementary payload {}", es_path.display()))?;
+        let filtered_es_file = fs::File::open(&filtered_path)
+            .with_context(|| format!("opening temporary filtered TrueHD payload {}", filtered_path.display()))?;
         ensure!(demux_report.pes_packets > 0,
             "PlayItem {} contains no PES packets for PID 0x{pid:04x}", item.index);
         ensure!(demux_report.continuity_errors == 0,
@@ -1437,8 +1443,8 @@ pub fn build_playlist_candidates(
             "PlayItem {} PID 0x{pid:04x} has {} transport error indicators",
             item.index, demux_report.transport_errors);
 
-        let split = split_mixed_clip_for_playitem_bounded(
-            &es, &demux_report.pes_segments, item.in_time_45khz, item.out_time_45khz,
+        let split = split_mixed_clip_for_playitem_bounded_stream(
+            filtered_es_file, &demux_report.pes_segments, item.in_time_45khz, item.out_time_45khz, stream_index,
         ).with_context(|| format!("splitting mixed audio for PlayItem {}", item.index))?;
 
         let has_ac3 = !split.report.ac3_frames.is_empty();
@@ -1474,7 +1480,7 @@ pub fn build_playlist_candidates(
             timeline.source_path = Some(source_path);
             timeline.play_item_index = Some(item.index);
             timeline.connection_condition = Some(item.connection_condition);
-            ac3_pcm_edges.push(ac3_pcm_edges_for_timeline(&es, &split.report.ac3_frames, &timeline));
+            ac3_pcm_edges.push(ac3_pcm_edges_for_timeline_from_reader(&mut source_es_file, &split.report.ac3_frames, &timeline)?);
             ac3_timelines.push(timeline);
         }
     }
