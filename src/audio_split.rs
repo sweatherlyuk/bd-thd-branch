@@ -643,7 +643,17 @@ mod ac3_stream_scanner_tests {
         runs.extend(output.payload_runs);
         frames.extend(output.ac3_frames);
         candidates.extend(output.candidates);
-        (runs, frames, candidates)
+        let mut coalesced: Vec<(u64, Vec<u8>)> = Vec::new();
+        for (offset, bytes) in runs {
+            if let Some((previous_offset, previous_bytes)) = coalesced.last_mut() {
+                if previous_offset.saturating_add(previous_bytes.len() as u64) == offset {
+                    previous_bytes.extend_from_slice(&bytes);
+                    continue;
+                }
+            }
+            coalesced.push((offset, bytes));
+        }
+        (coalesced, frames, candidates)
     }
 
     #[test]
