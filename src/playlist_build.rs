@@ -1503,18 +1503,30 @@ fn record_frame_provenance(
         return Ok(());
     }
 
+    ensure!(
+        provenance.elementary_end.checked_sub(provenance.elementary_start) == Some(payload_bytes),
+        "frame elementary range does not match its compressed payload length"
+    );
     let mut span_bytes = 0u64;
+    let mut covered_until = provenance.elementary_start;
     for span in spans {
         let length = span.elementary_end.checked_sub(span.elementary_start)
             .context("physical source span has a reversed elementary range")?;
-        ensure!(length > 0
-            && span.source_byte_end.checked_sub(span.source_byte_start) == Some(length),
-            "physical source span has inconsistent elementary/source byte lengths");
+        ensure!(
+            span.elementary_start == covered_until && length > 0
+                && span.source_byte_end.checked_sub(span.source_byte_start) == Some(length),
+            "physical source spans contain a gap, overlap, or inconsistent byte length at elementary byte {covered_until}"
+        );
+        covered_until = span.elementary_end;
         span_bytes = span_bytes.checked_add(length)
             .context("physical source span byte total overflow")?;
     }
-    ensure!(span_bytes == payload_bytes,
-        "frame source spans account for {span_bytes} bytes but compressed frame has {payload_bytes}");
+    ensure!(
+        covered_until == provenance.elementary_end && span_bytes == payload_bytes,
+        "frame source spans account for {span_bytes} bytes through elementary byte {covered_until}, but frame range is {}..{} ({payload_bytes} bytes)",
+        provenance.elementary_start,
+        provenance.elementary_end
+    );
     summary.source_span_bytes = summary.source_span_bytes.checked_add(span_bytes)
         .context("source-span provenance byte total overflow")?;
     summary.frames_with_complete_physical_coverage =
