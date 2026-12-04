@@ -579,7 +579,7 @@ impl PlaylistDiagnosticCapture {
                         pts_90khz_subticks: Some(local_pts),
                         duration_90khz_subticks: Some(duration),
                         pts_provenance,
-                        pts_anchor_pes_index,
+                        pts_anchor_pes_index: anchor_pes_index,
                         pts_anchor_elementary_offset: anchor_offset,
                         pts_anchor_unwrapped_90khz: anchor_unwrapped,
                         pts_anchor_frame_delta: anchor_delta,
