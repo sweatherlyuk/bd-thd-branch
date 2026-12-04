@@ -120,6 +120,9 @@ struct PlaylistDiagnosticCapture {
     ac3_anchor_frame_indices: Vec<Option<usize>>,
     pusi_prefix: Vec<PusiPrefixPlayItemDiagnostic>,
     pusi_global_ranges: Vec<(Option<u64>, Option<u64>)>,
+    active_pes_start_items: HashMap<u64, usize>,
+    truehd_frame_provenance: FrameProvenanceSummary,
+    ac3_frame_provenance: FrameProvenanceSummary,
     item_captures: Vec<PlaylistDiagnosticItemCapture>,
     decisions: Vec<FrameSelectionDecision>,
     truehd_decision_count: usize,
@@ -169,6 +172,8 @@ impl PlaylistDiagnosticCapture {
             pid: item.matched_truehd_pids.first().copied().unwrap_or_default(),
             leading_unanchored_bytes: 0,
             leading_unanchored_packets: 0,
+            pes_started_in_previous_play_item_payload_bytes: 0,
+            pes_started_in_previous_play_item_payload_packets: 0,
             elementary_start: None,
             elementary_end: None,
             truehd_access_units_overlapping_prefix: 0,
@@ -189,6 +194,9 @@ impl PlaylistDiagnosticCapture {
             ac3_anchor_frame_indices: vec![None; count],
             pusi_prefix,
             pusi_global_ranges: vec![(None, None); count],
+            active_pes_start_items: HashMap::new(),
+            truehd_frame_provenance: FrameProvenanceSummary::default(),
+            ac3_frame_provenance: FrameProvenanceSummary::default(),
             item_captures: (0..count).map(|_| PlaylistDiagnosticItemCapture::default()).collect(),
             decisions: Vec::new(),
             truehd_decision_count: 0,
@@ -217,10 +225,14 @@ impl PlaylistDiagnosticCapture {
 
     fn observe_pes_event(&mut self, event: crate::PesEvent<'_>) -> Result<()> {
         match event {
-            crate::PesEvent::Start { .. } => {}
+            crate::PesEvent::Start { index, source, .. } => {
+                if let Some(item_index) = self.item_for_packet(source.packet_byte_offset) {
+                    self.active_pes_start_items.insert(index, item_index);
+                }
+            }
             crate::PesEvent::Payload {
                 index, pts_90khz, pts_unwrapped_90khz, pes_payload_start,
-                elementary_offset, bytes: _, source,
+                elementary_offset, bytes, source,
             } => {
                 self.observe_payload(source.packet_byte_offset, elementary_offset);
                 if let Some(item_index) = self.item_for_packet(source.packet_byte_offset) {
@@ -230,9 +242,20 @@ impl PlaylistDiagnosticCapture {
                         pts_90khz,
                         pts_unwrapped_90khz,
                     });
+                    if self.active_pes_start_items.get(&index)
+                        .is_some_and(|start_item| *start_item != item_index)
+                    {
+                        let row = &mut self.pusi_prefix[item_index];
+                        row.pes_started_in_previous_play_item_payload_bytes =
+                            row.pes_started_in_previous_play_item_payload_bytes.saturating_add(bytes.len());
+                        row.pes_started_in_previous_play_item_payload_packets =
+                            row.pes_started_in_previous_play_item_payload_packets.saturating_add(1);
+                    }
                 }
             }
-            crate::PesEvent::End { .. } => {}
+            crate::PesEvent::End { index, .. } => {
+                self.active_pes_start_items.remove(&index);
+            }
             crate::PesEvent::UnanchoredPayload {
                 elementary_offset, bytes, source, leading,
             } => {
@@ -465,6 +488,10 @@ impl PlaylistDiagnosticCapture {
     }
 
     fn observe_frame(&mut self, frame: &StreamFrame) -> Result<()> {
+        match frame.codec {
+            StreamCodec::TrueHd => record_frame_provenance(&mut self.truehd_frame_provenance, frame)?,
+            StreamCodec::Ac3 => record_frame_provenance(&mut self.ac3_frame_provenance, frame)?,
+        }
         let (item_index, local_offset) = self.local_offset(frame)?;
         let frame_index = match frame.codec {
             StreamCodec::TrueHd => self.item_captures[item_index].truehd_all_frames,
@@ -692,6 +719,23 @@ impl PlaylistDiagnosticCapture {
     }
 
     fn finish(&mut self) -> Result<()> {
+        ensure!(
+            self.truehd_frame_provenance.frame_payload_bytes == self.truehd_frame_provenance.source_span_bytes,
+            "TrueHD frame provenance accounted {} payload bytes but {} source-span bytes",
+            self.truehd_frame_provenance.frame_payload_bytes,
+            self.truehd_frame_provenance.source_span_bytes
+        );
+        ensure!(
+            self.ac3_frame_provenance.frame_payload_bytes == self.ac3_frame_provenance.source_span_bytes,
+            "AC-3 frame provenance accounted {} payload bytes but {} source-span bytes",
+            self.ac3_frame_provenance.frame_payload_bytes,
+            self.ac3_frame_provenance.source_span_bytes
+        );
+        ensure!(
+            self.truehd_frame_provenance.frames_without_physical_source_spans == 0
+                && self.ac3_frame_provenance.frames_without_physical_source_spans == 0,
+            "playlist frame provenance is missing physical source spans"
+        );
         for index in 0..self.items.len() {
             ensure!(
                 self.item_captures[index].truehd_trimmed_frames.min(4) == self.item_captures[index].truehd_timeline_edges.len(),
@@ -1340,8 +1384,12 @@ pub struct PusiPrefixPlayItemDiagnostic {
     pub play_item_index: usize,
     pub clip_id: String,
     pub pid: u16,
+    /// Payload observed before the first PES start in this PlayItem, with no active PES.
     pub leading_unanchored_bytes: usize,
     pub leading_unanchored_packets: usize,
+    /// Payload in this PlayItem belonging to a PES whose PUSI/PES start was in an earlier PlayItem.
+    pub pes_started_in_previous_play_item_payload_bytes: usize,
+    pub pes_started_in_previous_play_item_payload_packets: usize,
     pub elementary_start: Option<u64>,
     pub elementary_end: Option<u64>,
     /// Extracted TrueHD AUs whose source byte ranges overlap the unanchored prefix.
@@ -1350,6 +1398,64 @@ pub struct PusiPrefixPlayItemDiagnostic {
     pub prefix_bytes_before_first_truehd_au: Option<usize>,
     pub first_truehd_au_source_offset: Option<usize>,
     pub last_truehd_au_source_offset: Option<usize>,
+}
+
+/// Bounded aggregate of source-byte provenance observed for one codec.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FrameProvenanceSummary {
+    pub frames_observed: usize,
+    pub frames_with_complete_physical_coverage: usize,
+    pub frames_crossing_play_item_boundaries: usize,
+    pub frames_crossing_physical_m2ts_boundaries: usize,
+    pub frames_without_physical_source_spans: usize,
+    pub frame_payload_bytes: u64,
+    pub source_span_bytes: u64,
+    pub physical_source_span_count: usize,
+}
+
+fn record_frame_provenance(summary: &mut FrameProvenanceSummary, frame: &StreamFrame) -> Result<()> {
+    let payload_bytes = u64::try_from(frame.compressed_bytes.len())
+        .context("frame payload length exceeds u64")?;
+    let spans = &frame.provenance.physical_sources;
+    summary.frames_observed = summary.frames_observed.saturating_add(1);
+    summary.frame_payload_bytes = summary.frame_payload_bytes.checked_add(payload_bytes)
+        .context("frame payload provenance byte total overflow")?;
+    summary.physical_source_span_count = summary.physical_source_span_count
+        .checked_add(spans.len()).context("physical source span count overflow")?;
+
+    if spans.is_empty() {
+        summary.frames_without_physical_source_spans =
+            summary.frames_without_physical_source_spans.saturating_add(1);
+        return Ok(());
+    }
+
+    let mut span_bytes = 0u64;
+    for span in spans {
+        let length = span.elementary_end.checked_sub(span.elementary_start)
+            .context("physical source span has a reversed elementary range")?;
+        ensure!(length > 0
+            && span.source_byte_end.checked_sub(span.source_byte_start) == Some(length),
+            "physical source span has inconsistent elementary/source byte lengths");
+        span_bytes = span_bytes.checked_add(length)
+            .context("physical source span byte total overflow")?;
+    }
+    ensure!(span_bytes == payload_bytes,
+        "frame source spans account for {span_bytes} bytes but compressed frame has {payload_bytes}");
+    summary.source_span_bytes = summary.source_span_bytes.checked_add(span_bytes)
+        .context("source-span provenance byte total overflow")?;
+    summary.frames_with_complete_physical_coverage =
+        summary.frames_with_complete_physical_coverage.saturating_add(1);
+
+    let first = &spans[0];
+    if spans.iter().skip(1).any(|span| span.play_item_index != first.play_item_index) {
+        summary.frames_crossing_play_item_boundaries =
+            summary.frames_crossing_play_item_boundaries.saturating_add(1);
+    }
+    if spans.iter().skip(1).any(|span| span.segment_index != first.segment_index) {
+        summary.frames_crossing_physical_m2ts_boundaries =
+            summary.frames_crossing_physical_m2ts_boundaries.saturating_add(1);
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2352,6 +2458,10 @@ pub struct PlaylistTimingReport {
     pub play_item_count: usize,
     pub truehd_access_unit_count: usize,
     pub ac3_frame_count: usize,
+    pub truehd_trimmed_access_unit_count: usize,
+    pub ac3_trimmed_frame_count: usize,
+    pub truehd_frame_provenance: FrameProvenanceSummary,
+    pub ac3_frame_provenance: FrameProvenanceSummary,
     pub duplicate_truehd_aus_removed: usize,
     pub duplicate_ac3_frames_removed: usize,
     pub ac3_pcm_boundary_json: String,
@@ -2366,6 +2476,7 @@ pub struct PlaylistTimingReport {
     pub pusi_prefix_play_items: Vec<PusiPrefixPlayItemDiagnostic>,
     pub pusi_prefix_json: String,
     pub pusi_prefix_csv: String,
+    pub frame_provenance_json: String,
     pub video_timing_json: String,
     pub video_timing_boundaries_csv: String,
     pub video_timing_pes_csv: String,
@@ -2583,6 +2694,10 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
     let mut ac3_presence: Option<bool> = None;
     let mut truehd_access_unit_count = 0usize;
     let mut ac3_frame_count = 0usize;
+    let mut truehd_trimmed_access_unit_count = 0usize;
+    let mut ac3_trimmed_frame_count = 0usize;
+    let mut truehd_frame_provenance = FrameProvenanceSummary::default();
+    let mut ac3_frame_provenance = FrameProvenanceSummary::default();
     let mut pusi_prefix_play_items;
     let mut selection_decisions;
     let mut truehd_recent_filtered_items = Vec::new();
@@ -2593,6 +2708,8 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
     {
         let mut captured = capture.borrow_mut();
         pusi_prefix_play_items = captured.pusi_prefix.clone();
+        truehd_frame_provenance = captured.truehd_frame_provenance.clone();
+        ac3_frame_provenance = captured.ac3_frame_provenance.clone();
         selection_decisions = captured.decisions.clone();
         truehd_recent_filtered_items = captured.truehd_recent_filtered_items.clone();
         elementary_bases = captured.elementary_bases.clone();
@@ -2603,6 +2720,10 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
             truehd_access_unit_count = truehd_access_unit_count
                 .saturating_add(item_capture.truehd_all_frames);
             ac3_frame_count = ac3_frame_count.saturating_add(item_capture.ac3_all_frames);
+            truehd_trimmed_access_unit_count = truehd_trimmed_access_unit_count
+                .saturating_add(item_capture.truehd_trimmed_frames);
+            ac3_trimmed_frame_count = ac3_trimmed_frame_count
+                .saturating_add(item_capture.ac3_trimmed_frames);
 
             let has_ac3 = item_capture.ac3_all_frames > 0;
             if let Some(previous) = ac3_presence {
@@ -2749,18 +2870,30 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
     );
     let pusi_prefix_json_path = output_dir.join("pusi-prefix.json");
     let pusi_prefix_csv_path = output_dir.join("pusi-prefix.csv");
+    let frame_provenance_json_path = output_dir.join("frame-provenance.json");
     crate::write_json(&serde_json::json!({
-        "note": "Leading PUSI=0 TS payload before the first PUSI=1 PES start is retained as unanchored elementary-stream bytes and has no directly associated PTS. If the clip begins mid-AU, the incomplete leading AU cannot be reconstructed; the TrueHD extractor may resynchronise at the next complete AU. The overlap count includes extracted TrueHD AUs whose source byte ranges intersect the prefix. prefix_bytes_before_first_truehd_au measures how much of the prefix precedes the first extracted complete AU.",
+        "note": "leading_unanchored_* counts only PUSI=0 payload observed while no PES is active in the current PlayItem. Payload that continues a PES started in an earlier PlayItem is not unanchored: it is counted separately in pes_started_in_previous_play_item_payload_*. A zero leading-unanchored count therefore does not imply that no PES or codec frame crosses a PlayItem boundary.",
         "play_items": &pusi_prefix_play_items
     }), &pusi_prefix_json_path)?;
+    crate::write_json(&serde_json::json!({
+        "note": "TrueHD and AC-3 frame byte provenance is derived from the live frame-to-source span map. Each completed compressed frame must be covered exactly once by contiguous physical source spans; frame_payload_bytes must equal source_span_bytes. Cross-PlayItem and cross-M2TS counts are based on distinct logical PlayItem identities and physical source segment indices respectively. Video frame provenance is not yet measured: the current video timing scanner does not attach complete physical source spans to access units, so no cross-boundary video-frame count is asserted.",
+        "truehd": &truehd_frame_provenance,
+        "ac3": &ac3_frame_provenance,
+        "video": {
+            "status": "not_measured",
+            "reason": "Video access-unit records do not currently carry complete physical source spans; a boundary count would be speculative."
+        }
+    }), &frame_provenance_json_path)?;
     let mut pusi_prefix_csv = String::from(
-        "play_item_index,clip_id,pid,leading_unanchored_bytes,leading_unanchored_packets,elementary_start,elementary_end,truehd_access_units_overlapping_prefix,prefix_bytes_before_first_truehd_au,first_truehd_au_source_offset,last_truehd_au_source_offset\n"
+        "play_item_index,clip_id,pid,leading_unanchored_bytes,leading_unanchored_packets,pes_started_in_previous_play_item_payload_bytes,pes_started_in_previous_play_item_payload_packets,elementary_start,elementary_end,truehd_access_units_overlapping_prefix,prefix_bytes_before_first_truehd_au,first_truehd_au_source_offset,last_truehd_au_source_offset\n"
     );
     for row in &pusi_prefix_play_items {
         pusi_prefix_csv.push_str(&format!(
-            "{},{},{},{},{},{},{},{},{},{},{}\n",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
             row.play_item_index, csv_field(&row.clip_id), row.pid,
             row.leading_unanchored_bytes, row.leading_unanchored_packets,
+            row.pes_started_in_previous_play_item_payload_bytes,
+            row.pes_started_in_previous_play_item_payload_packets,
             row.elementary_start.map(|v| v.to_string()).unwrap_or_default(),
             row.elementary_end.map(|v| v.to_string()).unwrap_or_default(),
             row.truehd_access_units_overlapping_prefix,
@@ -2880,8 +3013,13 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
         truehd_parse_errors,
         truehd_decode_errors,
         pusi_prefix_play_items,
+        truehd_trimmed_access_unit_count,
+        ac3_trimmed_frame_count,
+        truehd_frame_provenance,
+        ac3_frame_provenance,
         pusi_prefix_json: pusi_prefix_json_path.display().to_string(),
         pusi_prefix_csv: pusi_prefix_csv_path.display().to_string(),
+        frame_provenance_json: frame_provenance_json_path.display().to_string(),
         video_timing_json: video_timing_json_path.display().to_string(),
         video_timing_boundaries_csv: video_timing_csv_path.display().to_string(),
         video_timing_pes_csv: video_timing_pes_csv_path.display().to_string(),
