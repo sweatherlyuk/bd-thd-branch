@@ -6,11 +6,25 @@
 //! bytes are split across two source files. No segment contents are concatenated
 //! or retained in memory.
 
+use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
     io::{self, Read},
     path::{Path, PathBuf},
 };
+
+/// A physical source-file transition in the logical byte stream. The logical
+/// offset is the exact byte position at which reads move from the outgoing
+/// source segment to the incoming one; codec and demux layers can retain this
+/// provenance without treating the transition as end-of-stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SegmentBoundary {
+    pub logical_offset: u64,
+    pub outgoing_segment_index: usize,
+    pub incoming_segment_index: usize,
+    pub outgoing_path: String,
+    pub incoming_path: String,
+}
 
 /// A lazy, forward-only reader over multiple files treated as one byte stream.
 ///
@@ -21,6 +35,8 @@ pub struct SegmentedReader {
     paths: Vec<PathBuf>,
     next_path: usize,
     current: Option<File>,
+    logical_offset: u64,
+    boundaries: Vec<SegmentBoundary>,
 }
 
 impl SegmentedReader {
@@ -38,12 +54,25 @@ impl SegmentedReader {
             paths: paths.into_iter().map(|path| path.as_ref().to_path_buf()).collect(),
             next_path: 0,
             current: None,
+            logical_offset: 0,
+            boundaries: Vec::new(),
         }
     }
 
     /// Number of source files in this logical stream.
     pub fn segment_count(&self) -> usize {
         self.paths.len()
+    }
+
+    /// Physical source transitions encountered so far. These remain available
+    /// after EOF and are not hidden by the logical Read interface.
+    pub fn segment_boundaries(&self) -> &[SegmentBoundary] {
+        &self.boundaries
+    }
+
+    /// Number of logical bytes returned to callers so far.
+    pub fn logical_offset(&self) -> u64 {
+        self.logical_offset
     }
 
     /// Zero-based index of the file currently being read, or `None` before
@@ -56,8 +85,18 @@ impl SegmentedReader {
         if self.next_path >= self.paths.len() {
             return Ok(false);
         }
-        let path = &self.paths[self.next_path];
+        let incoming_index = self.next_path;
+        let path = &self.paths[incoming_index];
         let file = File::open(path)?;
+        if incoming_index > 0 {
+            self.boundaries.push(SegmentBoundary {
+                logical_offset: self.logical_offset,
+                outgoing_segment_index: incoming_index - 1,
+                incoming_segment_index: incoming_index,
+                outgoing_path: self.paths[incoming_index - 1].display().to_string(),
+                incoming_path: path.display().to_string(),
+            });
+        }
         self.next_path += 1;
         self.current = Some(file);
         Ok(true)
@@ -86,7 +125,12 @@ impl Read for SegmentedReader {
                     // stream. Drop it and continue with the next segment.
                     self.current = None;
                 }
-                Ok(count) => return Ok(count),
+                Ok(count) => {
+                    self.logical_offset = self.logical_offset
+                        .checked_add(count as u64)
+                        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "logical stream offset overflow"))?;
+                    return Ok(count);
+                },
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => return Err(error),
             }
@@ -151,6 +195,26 @@ mod tests {
         std::fs::remove_file(first).unwrap();
         std::fs::remove_file(empty).unwrap();
         std::fs::remove_file(third).unwrap();
+    }
+
+    #[test]
+    fn records_physical_boundary_without_ending_the_logical_stream() {
+        let first = temp_file("boundary-a", b"abc");
+        let second = temp_file("boundary-b", b"defg");
+        let mut reader = SegmentedReader::new([&first, &second]);
+        let mut received = Vec::new();
+        reader.read_to_end(&mut received).unwrap();
+
+        assert_eq!(received, b"abcdefg");
+        assert_eq!(reader.logical_offset(), 7);
+        assert_eq!(reader.segment_boundaries().len(), 1);
+        let boundary = &reader.segment_boundaries()[0];
+        assert_eq!(boundary.logical_offset, 3);
+        assert_eq!(boundary.outgoing_segment_index, 0);
+        assert_eq!(boundary.incoming_segment_index, 1);
+
+        std::fs::remove_file(first).unwrap();
+        std::fs::remove_file(second).unwrap();
     }
 
     #[test]
