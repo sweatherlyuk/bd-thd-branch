@@ -5,7 +5,8 @@
 //! outgoing frame is either emitted or dropped. There is no PTS sort and no
 //! same-PTS duplicate inference.
 
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
+use std::io::Write;
 
 use crate::{
     Ac3Candidate, FrameProvenance, TrueHdAccessUnit,
@@ -77,6 +78,34 @@ pub struct StreamFrame {
     pub compressed_bytes: Vec<u8>,
 }
 
+fn validate_frame_provenance(provenance: &FrameProvenance, byte_len: usize, play_item_index: usize) -> Result<()> {
+    ensure!(
+        provenance.elementary_end.checked_sub(provenance.elementary_start) == Some(byte_len as u64),
+        "frame provenance byte range does not match compressed payload length"
+    );
+    if let Some(source_item) = provenance.physical_sources.first()
+        .and_then(|span| span.play_item_index)
+    {
+        ensure!(source_item == play_item_index,
+            "frame PlayItem identity does not match its first physical source span");
+    }
+    if !provenance.physical_sources.is_empty() {
+        let mut covered_until = provenance.elementary_start;
+        for span in &provenance.physical_sources {
+            ensure!(span.elementary_start == covered_until,
+                "physical frame provenance has a gap or overlap at byte {covered_until}");
+            ensure!(span.elementary_end > span.elementary_start
+                && span.source_byte_end - span.source_byte_start
+                    == span.elementary_end - span.elementary_start,
+                "physical frame provenance has an invalid byte range");
+            covered_until = span.elementary_end;
+        }
+        ensure!(covered_until == provenance.elementary_end,
+            "physical frame provenance does not cover the complete compressed frame");
+    }
+    Ok(())
+}
+
 impl StreamFrame {
     pub fn from_truehd(
         au: TrueHdAccessUnit<'_>,
@@ -86,6 +115,7 @@ impl StreamFrame {
         connection_condition: Option<u8>,
         pts_90khz_subticks: Option<i64>,
     ) -> Result<Self> {
+        validate_frame_provenance(&provenance, au.bytes.len(), play_item_index)?;
         let pcm = match (au.pcm_samples, au.sample_rate_hz, au.channel_count) {
             (Some(samples), Some(rate), Some(channels)) =>
                 Some(PcmFrame::from_truehd(samples, rate, channels)?),
@@ -121,6 +151,7 @@ impl StreamFrame {
         pts_90khz_subticks: Option<i64>,
         pcm: Option<PcmFrame>,
     ) -> Result<Self> {
+        validate_frame_provenance(&provenance, bytes.len(), play_item_index)?;
         ensure!(candidate.crc_valid(), "cannot queue an AC-3 frame without both valid CRC regions");
         ensure!(candidate.header.frame_size_bytes == bytes.len(),
             "AC-3 frame byte count does not match its parsed syncframe size");
@@ -320,6 +351,94 @@ impl BoundaryFrameQueue {
     }
 }
 
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StreamSelectionReport {
+    pub selected_frame_count: usize,
+    pub dropped_frame_count: usize,
+    pub output_bytes: u64,
+    pub max_pending_frames: usize,
+}
+
+/// Connects the bounded boundary queue directly to a writer. Selected
+/// compressed bytes are written unchanged as soon as the next frame proves
+/// that they are no longer a boundary candidate.
+pub struct StreamSelectionWriter<W: Write> {
+    queue: BoundaryFrameQueue,
+    writer: W,
+    report: StreamSelectionReport,
+    finished: bool,
+}
+
+impl<W: Write> StreamSelectionWriter<W> {
+    pub fn new(codec: StreamCodec, writer: W) -> Self {
+        Self {
+            queue: BoundaryFrameQueue::new(codec),
+            writer,
+            report: StreamSelectionReport::default(),
+            finished: false,
+        }
+    }
+
+    pub fn push_frame(&mut self, frame: StreamFrame) -> Result<Vec<FrameSelectionDecision>> {
+        ensure!(!self.finished, "cannot add frames after selection writer EOF");
+        let writer = &mut self.writer;
+        let report = &mut self.report;
+        let decisions = self.queue.push(frame, |frame| {
+            writer.write_all(&frame.compressed_bytes)
+                .context("writing selected streamed compressed frame")?;
+            report.selected_frame_count = report.selected_frame_count.saturating_add(1);
+            report.output_bytes = report.output_bytes
+                .checked_add(frame.compressed_bytes.len() as u64)
+                .context("streamed selected output byte count overflow")?;
+            Ok(())
+        })?;
+        for decision in &decisions {
+            if decision.disposition == FrameDisposition::Dropped {
+                self.report.dropped_frame_count = self.report.dropped_frame_count.saturating_add(1);
+            }
+        }
+        self.report.max_pending_frames = self.report.max_pending_frames
+            .max(self.queue.max_pending_frames_observed());
+        Ok(decisions)
+    }
+
+    pub fn finish(&mut self) -> Result<StreamSelectionReport> {
+        ensure!(!self.finished, "selection writer was already finalised");
+        self.finished = true;
+        let writer = &mut self.writer;
+        let report = &mut self.report;
+        let final_decision = self.queue.finish(|frame| {
+            writer.write_all(&frame.compressed_bytes)
+                .context("writing final selected streamed frame")?;
+            report.selected_frame_count = report.selected_frame_count.saturating_add(1);
+            report.output_bytes = report.output_bytes
+                .checked_add(frame.compressed_bytes.len() as u64)
+                .context("streamed selected output byte count overflow")?;
+            Ok(())
+        })?;
+        if final_decision.is_some_and(|decision|
+            decision.disposition == FrameDisposition::Dropped)
+        {
+            self.report.dropped_frame_count = self.report.dropped_frame_count.saturating_add(1);
+        }
+        self.report.max_pending_frames = self.report.max_pending_frames
+            .max(self.queue.max_pending_frames_observed());
+        Ok(self.report.clone())
+    }
+
+    pub fn report(&self) -> &StreamSelectionReport {
+        &self.report
+    }
+
+    pub fn into_inner(self) -> Result<W> {
+        ensure!(self.finished, "finish the selection writer before retrieving its output");
+        ensure!(self.queue.pending_frame_count() == 0,
+            "selection writer still has an undecided pending frame");
+        Ok(self.writer)
+    }
+}
+
 fn decision(
     frame: &StreamFrame,
     disposition: FrameDisposition,
@@ -460,6 +579,21 @@ mod tests {
         assert_eq!(decisions[0].reason, "drop_outgoing_confirmed_pcm_duplicate");
         queue.finish(|f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
         assert_eq!(emitted, vec![4]);
+    }
+
+    #[test]
+    fn selection_writer_emits_unchanged_selected_bytes_and_reports_drops() {
+        let mut writer = StreamSelectionWriter::new(StreamCodec::Ac3, Vec::new());
+        writer.push_frame(frame(StreamCodec::Ac3, 0, 0, 10, None, &[1.0, 2.0])).unwrap();
+        writer.push_frame(frame(StreamCodec::Ac3, 0, 4, 12, None, &[3.0, 4.0])).unwrap();
+        let decisions = writer.push_frame(frame(StreamCodec::Ac3, 1, 8, 20, None, &[3.0, 4.0])).unwrap();
+        assert_eq!(decisions[0].disposition, FrameDisposition::Dropped);
+        let report = writer.finish().unwrap();
+        assert_eq!(report.selected_frame_count, 2);
+        assert_eq!(report.dropped_frame_count, 1);
+        assert_eq!(report.output_bytes, 8);
+        assert_eq!(report.max_pending_frames, 1);
+        assert_eq!(writer.into_inner().unwrap(), vec![0, 0, 0, 0, 8, 8, 8, 8]);
     }
 
     #[test]
