@@ -195,6 +195,10 @@ impl PlaylistDiagnosticCapture {
             ac3_decision_count: 0,
             truehd_recent_filtered_items: (0..count).map(|_| VecDeque::new()).collect(),
             include_truehd_internal_timing,
+            truehd_internal_timing_spool,
+            truehd_internal_timing_writer,
+            truehd_internal_item_ranges: vec![None; count],
+            truehd_internal_spool_offset: 0,
             audio_timing_writer,
         })
     }
