@@ -348,9 +348,12 @@ where
                 break;
             }
             if *boundary > previous_packet_start {
-                // Reset only the TS continuity-counter expectation. Keep the
-                // PES assembler and codec state alive across this transition.
+                // Reset transport continuity and per-PlayItem PUSI-prefix
+                // accounting, but keep any in-flight PES and codec state alive.
+                // A PUSI=0 payload after a prior PlayItem's PES end is therefore
+                // reported as this item's leading unanchored prefix.
                 last_cc = None;
+                seen_pusi = false;
             }
             next_play_item_boundary += 1;
         }
