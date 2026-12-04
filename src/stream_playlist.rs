@@ -608,7 +608,7 @@ mod tests {
     #[test]
     fn online_merge_matches_global_pts_order_with_one_watermark_per_codec() {
         let mut merge = InterleavedFrameMergeWriter::new(Vec::new());
-        merge.push(merge_merge_frame(StreamCodec::TrueHd, 1, 0, 100, b'T')).unwrap();
+        merge.push(merge_frame(StreamCodec::TrueHd, 1, 0, 100, b'T')).unwrap();
         merge.push(merge_frame(StreamCodec::TrueHd, 1, 1, 200, b'U')).unwrap();
         merge.push(merge_frame(StreamCodec::Ac3, 1, 2, 150, b'a')).unwrap();
         merge.push(merge_frame(StreamCodec::Ac3, 1, 3, 250, b'b')).unwrap();
@@ -660,6 +660,18 @@ mod tests {
         let mut merge = InterleavedFrameMergeWriter::new_with_limits(Vec::new(), 1, 1024);
         merge.push(merge_frame(StreamCodec::TrueHd, 1, 0, 100, b'a')).unwrap();
         assert!(merge.push(merge_frame(StreamCodec::TrueHd, 1, 1, 200, b'b')).is_err());
+    }
+
+    #[test]
+    fn merge_fails_closed_if_a_later_frame_precedes_already_written_pts() {
+        let mut merge = InterleavedFrameMergeWriter::new(Vec::new());
+        merge.push(merge_frame(StreamCodec::TrueHd, 1, 0, 100, b'a')).unwrap();
+        merge.push(merge_frame(StreamCodec::TrueHd, 1, 1, 200, b'b')).unwrap();
+        merge.push(merge_frame(StreamCodec::Ac3, 1, 2, 150, b'c')).unwrap();
+        // The watermark has safely emitted PTS 100. A later playlist item
+        // regressing below that already-written key cannot be repaired within
+        // the bounded pending window, so the merge must fail rather than lie.
+        assert!(merge.push(merge_frame(StreamCodec::TrueHd, 2, 3, 90, b'd')).is_err());
     }
 
     #[test]
