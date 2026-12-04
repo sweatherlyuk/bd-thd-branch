@@ -14,9 +14,9 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use crate::{
-    DemuxReport, InterleavedFrameSink, InterleavedStreamMergeReport,
+    DemuxReport, DiscardPlaylistFrameSink, InterleavedFrameSink, InterleavedStreamMergeReport,
     MixedAudioStreamProcessor, MixedAudioStreamSummary, PesEvent, PlayItemTiming,
-    PlaylistStreamWriter, PlaylistStreamWriterReport, SegmentedReader,
+    PlaylistFrameObserver, PlaylistStreamWriter, PlaylistStreamWriterReport, SegmentedReader,
     SegmentedSource, StreamCodec, StreamPlaylistItem, TrueHdStreamSummary,
     stream_playlist::TeePlaylistFrameSink,
 };
@@ -261,6 +261,67 @@ impl PlaylistStreamPlan {
             truehd_output,
             ac3_output,
             interleaved_output,
+        })
+    }
+
+    /// Run the authoritative playlist audio pipeline without retaining output bytes.
+    ///
+    /// This is the diagnostic counterpart to `run`: it uses the same segmented
+    /// reader, PID schedule, PES demux, mixed codec processor, playlist PTS mapper,
+    /// IN/OUT window handling and boundary selector, but sends selected frames to
+    /// discard sinks. Observers receive the exact mapped candidates and selector
+    /// decisions synchronously; they must not retain unbounded frame/PCM data.
+    pub fn run_observed<TrueHdObserver, Ac3Observer, EventCallback>(
+        self,
+        mut truehd_observer: TrueHdObserver,
+        mut ac3_observer: Ac3Observer,
+        mut on_event: EventCallback,
+    ) -> Result<PlaylistStreamRunReport>
+    where
+        TrueHdObserver: PlaylistFrameObserver + 'static,
+        Ac3Observer: PlaylistFrameObserver + 'static,
+        EventCallback: for<'a> FnMut(PesEvent<'a>) -> Result<()>,
+    {
+        let pid_schedule = self.pid_schedule()?;
+        let items = self.stream_items();
+        let mut reader = SegmentedReader::with_sources(self.sources());
+        let mut truehd_writer = PlaylistStreamWriter::new(
+            StreamCodec::TrueHd, items.clone(), DiscardPlaylistFrameSink,
+        )?;
+        let mut ac3_writer = PlaylistStreamWriter::new(
+            StreamCodec::Ac3, items, DiscardPlaylistFrameSink,
+        )?;
+        truehd_writer.set_observer(truehd_observer);
+        ac3_writer.set_observer(ac3_observer);
+
+        let (demux, mixed_audio, truehd) =
+            crate::demux_segmented_pid_schedule_to_mixed_processors_with_provenance(
+                &mut reader,
+                &pid_schedule,
+                0,
+                MixedAudioStreamProcessor::new(),
+                &mut on_event,
+                |au, provenance| {
+                    truehd_writer.push_truehd_au(au, provenance)?;
+                    Ok(())
+                },
+                |candidate, bytes, provenance| {
+                    ac3_writer.push_ac3_frame(&candidate, bytes, provenance)?;
+                    Ok(())
+                },
+            ).context("observing playlist-wide segmented audio stream")?;
+
+        let truehd_writer_report = truehd_writer.finish()?;
+        let ac3_writer_report = ac3_writer.finish()?;
+        let _truehd_sink = truehd_writer.into_inner()?;
+        let _ac3_sink = ac3_writer.into_inner()?;
+
+        Ok(PlaylistStreamRunReport {
+            demux,
+            mixed_audio,
+            truehd,
+            truehd_writer: truehd_writer_report,
+            ac3_writer: ac3_writer_report,
         })
     }
 
