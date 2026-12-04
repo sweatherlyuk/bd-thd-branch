@@ -624,6 +624,7 @@ mod tests {
             source_offset,
             pts_90khz_subticks: Some(pts),
             duration_90khz_subticks: Some(1),
+            truehd_input_timing_16: None,
             major_sync,
             pcm: Some(pcm(samples)),
             pcm_decode_error: None,
