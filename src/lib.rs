@@ -910,13 +910,11 @@ impl DemuxReport {
         }
     }
 
-    pub(crate) fn record_pts(&mut self, raw: u64, unwrapped: Option<i64>) {
+    pub(crate) fn record_pts(&mut self, raw: u64, unwrapped: i64) {
         let omitted = push_bounded_report_sample(&mut self.pts_90khz, raw);
-        if let Some(value) = unwrapped {
-            let unwrapped_omitted =
-                push_bounded_report_sample(&mut self.unwrapped_pts_90khz, value);
-            debug_assert_eq!(omitted, unwrapped_omitted);
-        }
+        let unwrapped_omitted =
+            push_bounded_report_sample(&mut self.unwrapped_pts_90khz, unwrapped);
+        debug_assert_eq!(omitted, unwrapped_omitted);
         if omitted {
             self.pts_values_omitted = self.pts_values_omitted.saturating_add(1);
         }
@@ -1031,7 +1029,7 @@ pub fn demux_pid_to_writer<R: Read, W: Write>(mut reader: R, pid: u16, pes_paylo
         let packet_unwrapped_pts = if let Some(raw) = packet_pts {
             let unwrapped = crate::pes_events::unwrap_next_pts_33(raw, previous_pts)?;
             previous_pts = Some((raw, unwrapped));
-            rep.record_pts(raw, Some(unwrapped));
+            rep.record_pts(raw, unwrapped);
             Some(unwrapped)
         } else {
             None
@@ -1188,7 +1186,7 @@ impl<'a> MultiPidDemuxState<'a> {
         let packet_unwrapped_pts = if let Some(raw) = packet_pts {
             let unwrapped = crate::pes_events::unwrap_next_pts_33(raw, self.previous_pts)?;
             self.previous_pts = Some((raw, unwrapped));
-            self.report.record_pts(raw, Some(unwrapped));
+            self.report.record_pts(raw, unwrapped);
             Some(unwrapped)
         } else {
             None
