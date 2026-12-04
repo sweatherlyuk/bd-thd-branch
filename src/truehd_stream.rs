@@ -1,0 +1,203 @@
+//! Incremental TrueHD access-unit extraction, parsing and decoding.
+//!
+//! This processor owns the codec state across arbitrary input chunks. It never
+//! stores a completed compressed AU: each AU is exposed to the caller during the
+//! callback and can be written, compared, or released before the next AU is read.
+//! Only the extractor's incomplete-AU/sync-search tail and codec state persist.
+
+use anyhow::{ensure, Context, Result};
+use truehd::process::{
+    decode::{DecodedAccessUnit, Decoder},
+    extract::Extractor,
+    parse::Parser,
+};
+use truehd::utils::errors::ExtractError;
+
+/// A borrowed view of one complete TrueHD access unit.
+///
+/// The byte and PCM slices are valid only for the duration of the callback. A
+/// consumer that needs to defer a boundary decision must copy that AU into its
+/// own explicitly bounded pending-frame queue.
+pub struct TrueHdAccessUnit<'a> {
+    pub offset: usize,
+    pub bytes: &'a [u8],
+    pub major_sync: bool,
+    pub input_timing_16: Option<u16>,
+    pub decoded_samples: Option<usize>,
+    pub sample_rate_hz: Option<u32>,
+    pub channel_count: Option<usize>,
+    /// Valid sample range only; the decoder buffer's unused capacity is excluded.
+    pub pcm_samples: Option<&'a [[i32; 16]]>,
+}
+
+/// Counters and byte-frontier information for a completed logical stream.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TrueHdStreamSummary {
+    pub input_bytes: usize,
+    pub access_units: usize,
+    pub extractor_errors: usize,
+    pub parse_errors: usize,
+    pub decode_errors: usize,
+    pub last_complete_au_end_offset: usize,
+}
+
+/// Stateful, forward-only TrueHD processor.
+///
+/// Feed it arbitrary chunks with `push_bytes`. The extractor, parser and decoder
+/// remain alive between calls. Call `finish` exactly once at the actual logical
+/// EOF; physical M2TS, PES and PlayItem boundaries must not call it.
+pub struct TrueHdStreamProcessor {
+    extractor: Extractor,
+    parser: Parser,
+    decoder: Decoder,
+    summary: TrueHdStreamSummary,
+    finished: bool,
+}
+
+impl Default for TrueHdStreamProcessor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TrueHdStreamProcessor {
+    pub fn new() -> Self {
+        Self {
+            extractor: Extractor::default(),
+            parser: Parser::default(),
+            decoder: Decoder::default(),
+            summary: TrueHdStreamSummary::default(),
+            finished: false,
+        }
+    }
+
+    /// Supply another input chunk and synchronously deliver every complete AU
+    /// now available. The callback runs before the processor advances to the
+    /// next AU, so the completed compressed bytes need not accumulate.
+    pub fn push_bytes<F>(&mut self, bytes: &[u8], mut on_access_unit: F) -> Result<()>
+    where
+        F: FnMut(TrueHdAccessUnit<'_>) -> Result<()>,
+    {
+        ensure!(!self.finished, "cannot feed TrueHD data after logical EOF");
+        self.summary.input_bytes = self.summary.input_bytes
+            .checked_add(bytes.len())
+            .context("TrueHD input byte count overflow")?;
+        self.extractor.push_bytes(bytes);
+        self.drain_available(&mut on_access_unit)
+    }
+
+    /// Finalise only at logical playlist EOF. A partial AU or unclassified tail
+    /// is an error; an incomplete intermediate chunk is simply retained by the
+    /// extractor until a later call to `push_bytes`.
+    pub fn finish<F>(&mut self, mut on_access_unit: F) -> Result<TrueHdStreamSummary>
+    where
+        F: FnMut(TrueHdAccessUnit<'_>) -> Result<()>,
+    {
+        ensure!(!self.finished, "TrueHD stream processor was already finalised");
+        self.drain_available(&mut on_access_unit)?;
+        self.finished = true;
+
+        ensure!(self.summary.access_units > 0, "no TrueHD access units were extracted");
+        ensure!(
+            self.summary.last_complete_au_end_offset == self.summary.input_bytes,
+            "unclassified or incomplete TrueHD tail at logical EOF: last complete AU ends at {}, input ends at {} ({} bytes remain)",
+            self.summary.last_complete_au_end_offset,
+            self.summary.input_bytes,
+            self.summary.input_bytes.saturating_sub(self.summary.last_complete_au_end_offset)
+        );
+        Ok(self.summary)
+    }
+
+    pub fn summary(&self) -> TrueHdStreamSummary {
+        self.summary
+    }
+
+    fn drain_available<F>(&mut self, on_access_unit: &mut F) -> Result<()>
+    where
+        F: FnMut(TrueHdAccessUnit<'_>) -> Result<()>,
+    {
+        loop {
+            let frame = match self.extractor.next() {
+                Some(Ok(frame)) => frame,
+                Some(Err(ExtractError::InsufficientData)) | None => break,
+                Some(Err(_error)) => {
+                    self.summary.extractor_errors = self.summary.extractor_errors.saturating_add(1);
+                    continue;
+                }
+            };
+
+            let frame_start = frame.offset as usize;
+            let frame_end = frame_start.checked_add(frame.data.len())
+                .context("TrueHD access-unit end offset overflow")?;
+            ensure!(
+                frame_end <= self.summary.input_bytes,
+                "TrueHD extractor returned AU ending beyond supplied input"
+            );
+            ensure!(
+                frame_start >= self.summary.last_complete_au_end_offset,
+                "TrueHD extractor returned overlapping or out-of-order access units"
+            );
+
+            let parsed = self.parser.parse_recovering(&frame);
+            let (input_timing_16, decoded) = if let Some(access_unit) = parsed.as_ref() {
+                let timing = Some(access_unit.input_timing);
+                match self.decoder.decode_presentation(access_unit, 0) {
+                    Ok(decoded) => (timing, Some(decoded)),
+                    Err(_) => {
+                        self.summary.decode_errors = self.summary.decode_errors.saturating_add(1);
+                        (timing, None)
+                    }
+                }
+            } else {
+                self.summary.parse_errors = self.summary.parse_errors.saturating_add(1);
+                self.decoder.reset_for_next_major_sync();
+                (frame.data.get(2..4).map(|b| u16::from_be_bytes([b[0], b[1]])), None)
+            };
+
+            if let Some(decoded) = decoded.as_ref() {
+                ensure!(
+                    decoded.sample_length <= decoded.pcm_data.len(),
+                    "TrueHD decoded sample length exceeds PCM buffer capacity"
+                );
+            }
+            let view = TrueHdAccessUnit {
+                offset: frame_start,
+                bytes: &frame.data,
+                major_sync: frame.is_major_sync(),
+                input_timing_16,
+                decoded_samples: decoded.as_ref().map(|value| value.sample_length),
+                sample_rate_hz: decoded.as_ref().map(|value| value.sampling_frequency),
+                channel_count: decoded.as_ref().map(|value| value.channel_count),
+                pcm_samples: decoded.as_ref().map(|value| &value.pcm_data[..value.sample_length]),
+            };
+            on_access_unit(view)?;
+
+            self.summary.access_units = self.summary.access_units.saturating_add(1);
+            self.summary.last_complete_au_end_offset = frame_end;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn processor_rejects_input_after_logical_eof() {
+        let mut processor = TrueHdStreamProcessor::new();
+        let result = processor.finish(|_| Ok(()));
+        assert!(result.is_err());
+        assert!(processor.push_bytes(&[], |_| Ok(())).is_err());
+    }
+
+    #[test]
+    fn processor_does_not_treat_an_intermediate_short_chunk_as_eof() {
+        let mut processor = TrueHdStreamProcessor::new();
+        processor.push_bytes(&[0x00, 0x00, 0x00], |_| Ok(())).unwrap();
+        assert_eq!(processor.summary().input_bytes, 3);
+        assert_eq!(processor.summary().access_units, 0);
+        // The short input is not finalised until finish() is explicitly called.
+        assert!(processor.finish(|_| Ok(())).is_err());
+    }
+}
