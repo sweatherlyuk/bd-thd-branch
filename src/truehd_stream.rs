@@ -7,7 +7,7 @@
 
 use anyhow::{ensure, Context, Result};
 use truehd::process::{
-    decode::{DecodedAccessUnit, Decoder},
+    decode::Decoder,
     extract::Extractor,
     parse::Parser,
 };
@@ -35,7 +35,7 @@ pub struct TrueHdAccessUnit<'a> {
 }
 
 /// Counters and byte-frontier information for a completed logical stream.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrueHdStreamSummary {
     pub input_bytes: usize,
     pub access_units: usize,
@@ -43,6 +43,8 @@ pub struct TrueHdStreamSummary {
     pub parse_errors: usize,
     pub decode_errors: usize,
     pub last_complete_au_end_offset: usize,
+    pub extractor_error_events: Vec<crate::mixed_split::TrueHdExtractorErrorEvent>,
+    pub extractor_error_events_omitted: usize,
 }
 
 /// Stateful, forward-only TrueHD processor.
@@ -109,11 +111,11 @@ impl TrueHdStreamProcessor {
             self.summary.input_bytes,
             self.summary.input_bytes.saturating_sub(self.summary.last_complete_au_end_offset)
         );
-        Ok(self.summary)
+        Ok(self.summary.clone())
     }
 
     pub fn summary(&self) -> TrueHdStreamSummary {
-        self.summary
+        self.summary.clone()
     }
 
     fn drain_available<F>(&mut self, on_access_unit: &mut F) -> Result<()>
@@ -124,8 +126,25 @@ impl TrueHdStreamProcessor {
             let frame = match self.extractor.next() {
                 Some(Ok(frame)) => frame,
                 Some(Err(ExtractError::InsufficientData)) | None => break,
-                Some(Err(_error)) => {
+                Some(Err(error)) => {
                     self.summary.extractor_errors = self.summary.extractor_errors.saturating_add(1);
+                    if self.summary.extractor_error_events.len() < 64 {
+                        self.summary.extractor_error_events.push(
+                            crate::mixed_split::TrueHdExtractorErrorEvent {
+                                error_debug: format!("{error:?}"),
+                                filtered_input_end_offset: self.summary.input_bytes,
+                                last_complete_au_end_offset: self.summary.last_complete_au_end_offset,
+                                unconsumed_filtered_bytes: self.summary.input_bytes
+                                    .saturating_sub(self.summary.last_complete_au_end_offset),
+                                last_complete_source_end_offset: None,
+                                unconsumed_source_start_offset: None,
+                                at_logical_eof: false,
+                            }
+                        );
+                    } else {
+                        self.summary.extractor_error_events_omitted =
+                            self.summary.extractor_error_events_omitted.saturating_add(1);
+                    }
                     continue;
                 }
             };
