@@ -351,6 +351,195 @@ pub fn codec_timing(data: &[u8], codec: VideoCodec) -> CodecTiming {
     }
 }
 
+
+/// One access-unit boundary emitted by the incremental Annex-B scanner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamingAccessUnit {
+    pub access_unit_index: u64,
+    pub elementary_start: u64,
+    pub elementary_end: u64,
+    pub containing_pes_index: u64,
+    pub containing_pes_pts_90khz: Option<u64>,
+    pub containing_pes_unwrapped_pts_90khz: Option<i64>,
+    pub is_pes_timestamp_anchor: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PrefixByte {
+    offset: u64,
+    pes_index: u64,
+    pts_90khz: Option<u64>,
+    unwrapped_pts_90khz: Option<i64>,
+}
+
+struct PendingNal {
+    start: PrefixByte,
+    header: Vec<u8>,
+}
+
+struct PendingAccessUnit {
+    index: u64,
+    start: u64,
+    pes_index: u64,
+    pts_90khz: Option<u64>,
+    unwrapped_pts_90khz: Option<i64>,
+    is_anchor: bool,
+}
+
+/// Incremental picture-start detector. It buffers at most three possible
+/// Annex-B prefix bytes and the first three bytes of the current NAL; slice
+/// payloads and complete access units are never retained.
+pub struct StreamingAccessUnitScanner {
+    codec: VideoCodec,
+    zeroes: std::collections::VecDeque<PrefixByte>,
+    nal: Option<PendingNal>,
+    current_au: Option<PendingAccessUnit>,
+    last_anchor_pes: Option<u64>,
+    next_index: u64,
+    total_bytes: u64,
+}
+
+impl StreamingAccessUnitScanner {
+    pub fn new(codec: VideoCodec) -> Self {
+        Self {
+            codec,
+            zeroes: std::collections::VecDeque::with_capacity(3),
+            nal: None,
+            current_au: None,
+            last_anchor_pes: None,
+            next_index: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn needed_header_bytes(&self) -> usize {
+        match self.codec {
+            VideoCodec::Mpeg2 => 1,
+            VideoCodec::Avc => 2,
+            VideoCodec::Hevc => 3,
+        }
+    }
+
+    fn feed_nal_byte<F>(&mut self, byte: u8, on_access_unit: &mut F)
+    where
+        F: FnMut(StreamingAccessUnit),
+    {
+        let Some(nal) = self.nal.as_mut() else { return; };
+        if nal.header.len() >= self.needed_header_bytes() { return; }
+        nal.header.push(byte);
+        if nal.header.len() != self.needed_header_bytes() { return; }
+
+        let is_picture_start = match self.codec {
+            VideoCodec::Mpeg2 => nal.header[0] == 0x00,
+            VideoCodec::Avc => {
+                let kind = nal.header[0] & 0x1f;
+                (1..=5).contains(&kind) && first_ue_is_zero(&nal.header[1..]) == Some(true)
+            }
+            VideoCodec::Hevc => {
+                let kind = (nal.header[0] >> 1) & 0x3f;
+                kind <= 31 && nal.header[2] & 0x80 != 0
+            }
+        };
+        if is_picture_start {
+            let start = nal.start;
+            self.start_access_unit(start, on_access_unit);
+        }
+    }
+
+    fn start_access_unit<F>(&mut self, start: PrefixByte, on_access_unit: &mut F)
+    where
+        F: FnMut(StreamingAccessUnit),
+    {
+        if let Some(previous) = self.current_au.take() {
+            if start.offset > previous.start {
+                on_access_unit(StreamingAccessUnit {
+                    access_unit_index: previous.index,
+                    elementary_start: previous.start,
+                    elementary_end: start.offset,
+                    containing_pes_index: previous.pes_index,
+                    containing_pes_pts_90khz: previous.pts_90khz,
+                    containing_pes_unwrapped_pts_90khz: previous.unwrapped_pts_90khz,
+                    is_pes_timestamp_anchor: previous.is_anchor,
+                });
+            }
+        }
+
+        let is_anchor = self.last_anchor_pes != Some(start.pes_index);
+        if is_anchor {
+            self.last_anchor_pes = Some(start.pes_index);
+        }
+        self.current_au = Some(PendingAccessUnit {
+            index: self.next_index,
+            start: start.offset,
+            pes_index: start.pes_index,
+            pts_90khz: start.pts_90khz,
+            unwrapped_pts_90khz: start.unwrapped_pts_90khz,
+            is_anchor,
+        });
+        self.next_index += 1;
+    }
+
+    pub fn push<F>(&mut self, chunk: crate::video_stream::PesPayloadChunk<'_>, on_access_unit: &mut F)
+    where
+        F: FnMut(StreamingAccessUnit),
+    {
+        for (index, &byte) in chunk.bytes.iter().enumerate() {
+            let meta = PrefixByte {
+                offset: chunk.elementary_offset + index as u64,
+                pes_index: chunk.pes_index,
+                pts_90khz: chunk.pts_90khz,
+                unwrapped_pts_90khz: chunk.unwrapped_pts_90khz,
+            };
+            self.total_bytes = meta.offset.saturating_add(1);
+
+            if byte == 0 {
+                if self.zeroes.len() == 3 {
+                    self.zeroes.pop_front();
+                    self.feed_nal_byte(0, on_access_unit);
+                }
+                self.zeroes.push_back(meta);
+                continue;
+            }
+
+            if byte == 1 && self.zeroes.len() >= 2 {
+                let start = *self.zeroes.front().expect("at least two zero bytes");
+                self.zeroes.clear();
+                self.nal = Some(PendingNal { start, header: Vec::with_capacity(3) });
+                continue;
+            }
+
+            while self.zeroes.pop_front().is_some() {
+                self.feed_nal_byte(0, on_access_unit);
+            }
+            self.feed_nal_byte(byte, on_access_unit);
+        }
+    }
+
+    /// Flush the final picture using the total elementary-stream byte count.
+    pub fn finish<F>(&mut self, total_bytes: u64, on_access_unit: &mut F)
+    where
+        F: FnMut(StreamingAccessUnit),
+    {
+        while self.zeroes.pop_front().is_some() {
+            self.feed_nal_byte(0, on_access_unit);
+        }
+        let end = total_bytes.max(self.total_bytes);
+        if let Some(previous) = self.current_au.take() {
+            if end > previous.start {
+                on_access_unit(StreamingAccessUnit {
+                    access_unit_index: previous.index,
+                    elementary_start: previous.start,
+                    elementary_end: end,
+                    containing_pes_index: previous.pes_index,
+                    containing_pes_pts_90khz: previous.pts_90khz,
+                    containing_pes_unwrapped_pts_90khz: previous.unwrapped_pts_90khz,
+                    is_pes_timestamp_anchor: previous.is_anchor,
+                });
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -424,6 +613,50 @@ mod tests {
         let timing = hevc_vui_timing(&mut bits).unwrap();
         assert_eq!(timing.frame_rate.as_deref(), Some("48000/1001"));
         assert!(timing.fixed_cadence);
+    }
+
+
+    #[test]
+    fn incremental_avc_scanner_handles_start_codes_split_at_every_byte() {
+        use crate::video_stream::PesPayloadChunk;
+        let bytes = [0,0,1,0x41,0x80, 0,0,0,1,0x41,0x80];
+        let mut scanner = StreamingAccessUnitScanner::new(VideoCodec::Avc);
+        let mut units = Vec::new();
+        for (index, byte) in bytes.iter().enumerate() {
+            scanner.push(PesPayloadChunk {
+                pes_index: 7,
+                elementary_offset: index as u64,
+                pts_90khz: Some(900),
+                unwrapped_pts_90khz: Some(900),
+                bytes: std::slice::from_ref(byte),
+            }, &mut |unit| units.push(unit));
+        }
+        scanner.finish(bytes.len() as u64, &mut |unit| units.push(unit));
+        assert_eq!(units.len(), 2);
+        assert_eq!((units[0].elementary_start, units[0].elementary_end), (0, 5));
+        assert_eq!((units[1].elementary_start, units[1].elementary_end), (5, 11));
+        assert!(units[0].is_pes_timestamp_anchor);
+        assert!(!units[1].is_pes_timestamp_anchor);
+    }
+
+    #[test]
+    fn incremental_scanner_attributes_cross_pes_prefix_to_its_first_byte() {
+        use crate::video_stream::PesPayloadChunk;
+        let mut scanner = StreamingAccessUnitScanner::new(VideoCodec::Hevc);
+        let mut units = Vec::new();
+        scanner.push(PesPayloadChunk {
+            pes_index: 2, elementary_offset: 0, pts_90khz: Some(100),
+            unwrapped_pts_90khz: Some(100), bytes: &[0, 0],
+        }, &mut |unit| units.push(unit));
+        scanner.push(PesPayloadChunk {
+            pes_index: 3, elementary_offset: 2, pts_90khz: Some(200),
+            unwrapped_pts_90khz: Some(200), bytes: &[1, 0x02, 0x01, 0x80],
+        }, &mut |unit| units.push(unit));
+        scanner.finish(6, &mut |unit| units.push(unit));
+        assert_eq!(units.len(), 1);
+        assert_eq!(units[0].containing_pes_index, 2);
+        assert_eq!(units[0].containing_pes_pts_90khz, Some(100));
+        assert!(units[0].is_pes_timestamp_anchor);
     }
 
     #[test]
