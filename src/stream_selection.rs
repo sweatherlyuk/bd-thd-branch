@@ -95,8 +95,8 @@ fn validate_frame_provenance(provenance: &FrameProvenance, byte_len: usize, play
             ensure!(span.elementary_start == covered_until,
                 "physical frame provenance has a gap or overlap at byte {covered_until}");
             ensure!(span.elementary_end > span.elementary_start
-                && span.source_byte_end - span.source_byte_start
-                    == span.elementary_end - span.elementary_start,
+                && span.source_byte_end.checked_sub(span.source_byte_start)
+                    == Some(span.elementary_end - span.elementary_start),
                 "physical frame provenance has an invalid byte range");
             covered_until = span.elementary_end;
         }
