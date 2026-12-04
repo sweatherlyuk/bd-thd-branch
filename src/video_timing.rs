@@ -679,6 +679,44 @@ impl VideoTimingCollector {
         self.playlist_start = self.playlist_start.saturating_add(i64::try_from(duration).unwrap_or(i64::MAX));
     }
 
+    /// Consume a per-PlayItem transport-packet spool captured by the shared
+    /// playlist reader. Only the selected video PID is present in this spool;
+    /// demux it to a short-lived elementary stream and parse immediately.
+    pub fn push_item_from_transport_spool(
+        &mut self,
+        item: &crate::DiscPlayItemReport,
+        transport: &mut std::fs::File,
+    ) {
+        let selection = (item.playlist_primary_video_pids.len() == 1
+            && item.playlist_primary_video_coding_types.len() == 1)
+            .then(|| (item.playlist_primary_video_pids[0], item.playlist_primary_video_coding_types[0]));
+        let Some((pid, coding_type)) = selection else {
+            self.push_item(item, None);
+            return;
+        };
+        let key = (item.stream_path.clone(), pid, coding_type);
+        if self.cache.contains_key(&key) {
+            self.push_item(item, None);
+            return;
+        }
+
+        let result = (|| -> Result<ClipVideoProbe> {
+            use std::io::{Seek, SeekFrom, Write};
+            transport.seek(SeekFrom::Start(0)).context("rewinding captured video transport packets")?;
+            let mut elementary = tempfile::NamedTempFile::new()
+                .context("creating temporary video elementary-stream spool")?;
+            let demux = crate::demux_pid_to_writer(transport, pid, 0, elementary.as_file_mut())
+                .with_context(|| format!("demultiplexing captured video PID 0x{pid:04x}"))?;
+            elementary.flush().context("flushing captured video elementary-stream spool")?;
+            let source_len = std::fs::metadata(&item.stream_path)
+                .with_context(|| format!("reading video clip metadata {}", item.stream_path))?.len();
+            let file = elementary.reopen().context("reopening captured video elementary stream")?;
+            probe_clip_from_es_file(coding_type, source_len, file, demux)
+        })().map_err(|error| format!("{error:#}"));
+        self.cache.insert(key, result);
+        self.push_item(item, None);
+    }
+
     pub fn finish(self) -> VideoTimingReport {
         let boundaries = build_boundaries(&self.diagnostics);
         VideoTimingReport {
