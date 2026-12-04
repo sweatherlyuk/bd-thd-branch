@@ -140,20 +140,11 @@ struct PlaylistDiagnosticCapture {
     truehd_total_frames: usize,
     ac3_total_frames: usize,
     include_truehd_internal_timing: bool,
-    provenance_writer: BufWriter<fs::File>,
     audio_timing_writer: Option<BufWriter<fs::File>>,
 }
 
-fn should_record_pes_timestamp_anchor(pts_90khz: Option<u64>, pts_unwrapped_90khz: Option<i64>) -> bool {
-    pts_90khz.is_some() || pts_unwrapped_90khz.is_some()
-}
-
-fn should_record_frame_drop(decision: &FrameSelectionDecision) -> bool {
-    decision.disposition == FrameDisposition::Dropped
-}
-
 impl PlaylistDiagnosticCapture {
-    fn new(items: &[DiscPlayItemReport], provenance_path: &Path, timing_path: Option<&Path>, include_truehd_internal_timing: bool) -> Result<Self> {
+
         let mut source_ranges = Vec::with_capacity(items.len());
         let mut playlist_bases = Vec::with_capacity(items.len());
         let mut source_offset = 0u64;
@@ -173,9 +164,6 @@ impl PlaylistDiagnosticCapture {
             ).context("playlist diagnostic PTS base overflow")?;
         }
 
-        let provenance_file = fs::File::create(provenance_path)
-            .with_context(|| format!("creating {}", provenance_path.display()))?;
-        let provenance_writer = BufWriter::new(provenance_file);
         let audio_timing_writer = timing_path.map(|path| {
             fs::File::create(path).with_context(|| format!("creating {}", path.display()))
                 .map(BufWriter::new)
@@ -214,7 +202,6 @@ impl PlaylistDiagnosticCapture {
             truehd_total_frames: 0,
             ac3_total_frames: 0,
             include_truehd_internal_timing,
-            provenance_writer,
             audio_timing_writer,
         })
     }
@@ -236,26 +223,6 @@ impl PlaylistDiagnosticCapture {
             crate::PesEvent::Start {
                 index, pts_90khz, pts_unwrapped_90khz, elementary_offset, source,
             } => {
-                // Timestamp-bearing PES starts are useful timing anchors.
-                // Payload callbacks can occur once per TS packet and must not
-                // be expanded into millions of low-value JSON records.
-                if should_record_pes_timestamp_anchor(pts_90khz, pts_unwrapped_90khz) {
-                    let value = serde_json::json!({
-                        "event": "pes_timestamp_anchor",
-                        "pes_index": index,
-                        "pts_90khz": pts_90khz,
-                        "pts_unwrapped_90khz": pts_unwrapped_90khz,
-                        "elementary_offset": elementary_offset,
-                        "source": {
-                            "packet_index": source.packet_index,
-                            "packet_byte_offset": source.packet_byte_offset,
-                            "payload_offset_in_packet": source.payload_offset_in_packet,
-                            "packet_size": source.packet_size
-                        }
-                    });
-                    serde_json::to_writer(&mut self.provenance_writer, &value)?;
-                    self.provenance_writer.write_all(b"\n")?;
-                }
             }
             crate::PesEvent::Payload {
                 index, pts_90khz, pts_unwrapped_90khz, pes_payload_start,
@@ -711,25 +678,6 @@ impl PlaylistDiagnosticCapture {
         }
         // Kept frames are the normal case and do not need provenance rows.
         // Branch timing/PCM reports already retain a bounded window around joins.
-        if should_record_frame_drop(decision) {
-            let codec = match decision.codec {
-                StreamCodec::TrueHd => "TrueHD",
-                StreamCodec::Ac3 => "AC-3",
-            };
-            let clip_id = self.items.iter()
-                .find(|item| item.index == decision.play_item_index)
-                .map(|item| item.clip_id.as_str());
-            let value = serde_json::json!({
-                "event": "frame_dropped",
-                "codec": codec,
-                "play_item_index": decision.play_item_index,
-                "clip_id": clip_id,
-                "source_offset": decision.source_offset,
-                "reason": decision.reason
-            });
-            serde_json::to_writer(&mut self.provenance_writer, &value)?;
-            self.provenance_writer.write_all(b"\n")?;
-        }
         Ok(())
     }
 
@@ -771,7 +719,6 @@ impl PlaylistDiagnosticCapture {
             ac3_edges.sort_by_key(|edge| edge.source_offset);
             self.item_captures[index].ac3_pcm_first = ac3_edges;
         }
-        self.provenance_writer.flush().context("flushing audio source provenance report")?;
         if let Some(writer) = self.audio_timing_writer.as_mut() {
             writer.flush().context("flushing streamed audio timing rows")?;
         }
@@ -799,27 +746,6 @@ impl PlaylistFrameObserver for PlaylistDiagnosticObserver {
 #[cfg(test)]
 mod playlist_diagnostic_capture_tests {
     use super::*;
-
-    #[test]
-    fn provenance_records_only_timestamped_pes_starts() {
-        assert!(!should_record_pes_timestamp_anchor(None, None));
-        assert!(should_record_pes_timestamp_anchor(Some(90_000), None));
-        assert!(should_record_pes_timestamp_anchor(None, Some(90_000)));
-    }
-
-    #[test]
-    fn provenance_records_dropped_frames_but_not_kept_frames() {
-        let mut decision = FrameSelectionDecision {
-            codec: StreamCodec::TrueHd,
-            play_item_index: 1,
-            source_offset: 1234,
-            disposition: FrameDisposition::Kept,
-            reason: "kept",
-        };
-        assert!(!should_record_frame_drop(&decision));
-        decision.disposition = FrameDisposition::Dropped;
-        assert!(should_record_frame_drop(&decision));
-    }
 
     #[test]
     fn first_two_pcm_edge_indices_start_after_any_untrimmed_candidates() {
@@ -2421,8 +2347,6 @@ pub struct PlaylistTimingReport {
     pub video_timing_access_units_csv: String,
     pub audio_timing_json: String,
     pub audio_timing_csv: String,
-    #[serde(default)]
-    pub audio_source_provenance_jsonl: String,
     pub truehd_branch_timing_json: String,
     pub truehd_branch_timing_csv: String,
     pub truehd_pcm_boundary_json: String,
@@ -2479,7 +2403,6 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
     let video_timing_pes_csv_path = output_dir.join("video-timing-pes.csv");
     let video_timing_access_units_csv_path = output_dir.join("video-timing-access-units.csv");
     let audio_timing_csv_path = output_dir.join("audio-timing.csv");
-    let audio_source_provenance_jsonl_path = output_dir.join("audio-source-provenance.jsonl");
     let audio_timing_stream_path = output_dir.join(".audio-timing-stream.jsonl.tmp");
     let truehd_internal_timing_json_path = output_dir.join("truehd-internal-timing.json");
     let truehd_internal_timing_csv_path = output_dir.join("truehd-internal-timing.csv");
@@ -2510,8 +2433,7 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
     // edge windows; source/PES provenance is written incrementally as JSONL.
     let capture = Rc::new(RefCell::new(
         PlaylistDiagnosticCapture::new(
-            &scan.items, &audio_source_provenance_jsonl_path,
-            full_audio_timing.then_some(audio_timing_stream_path.as_path()),
+            &scan.items, full_audio_timing.then_some(audio_timing_stream_path.as_path()),
             include_truehd_internal_timing,
         )?
     ));
@@ -2892,7 +2814,6 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
         video_timing_access_units_csv: video_timing_access_units_csv_path.display().to_string(),
         audio_timing_json: audio_timing_json_path.display().to_string(),
         audio_timing_csv: if full_audio_timing { audio_timing_csv_path.display().to_string() } else { String::new() },
-        audio_source_provenance_jsonl: audio_source_provenance_jsonl_path.display().to_string(),
         truehd_branch_timing_json: truehd_branch_timing_json_path.display().to_string(),
         truehd_branch_timing_csv: truehd_branch_timing_csv_path.display().to_string(),
         truehd_pcm_boundary_json: truehd_pcm_boundary_json_path.display().to_string(),
