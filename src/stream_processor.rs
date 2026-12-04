@@ -543,7 +543,7 @@ fn unwrap_playlist_pts(raw: u64, previous: Option<(u64, i64)>) -> Result<i64> {
 
 fn demux_pid_to_mixed_processors_internal<R, FO, FT, FA, FM>(
     reader: R,
-    pid: u16,
+    pid_schedule: &[(u64, u16)],
     pes_payload_prefix: usize,
     mut processor: MixedAudioStreamProcessor,
     mut on_event: FO,
@@ -566,8 +566,8 @@ where
     let mut clock_previous: Option<(u64, i64)> = None;
     let mut current_pes_index: Option<u64> = None;
     let mut current_pes_unwrapped: Option<i64> = None;
-    let report = crate::pes_events::demux_pid_with_events_at_boundaries(
-        reader, pid, pes_payload_prefix, play_item_boundary_offsets, |event| {
+    let report = crate::pes_events::demux_pid_with_events_for_playlist(
+        reader, pid_schedule, pes_payload_prefix, play_item_boundary_offsets, |event| {
         on_event(event)?;
         match event {
             PesEvent::Payload {
@@ -647,7 +647,7 @@ where
     FA: FnMut(Ac3Candidate, &[u8], FrameProvenance) -> Result<()>,
 {
     demux_pid_to_mixed_processors_internal(
-        reader, pid, pes_payload_prefix, processor, on_event, on_truehd_au, on_ac3_frame,
+        reader, &[(0, pid)], pes_payload_prefix, processor, on_event, on_truehd_au, on_ac3_frame,
         &[],
         |_, _, _| Ok(Vec::new()),
     )
@@ -684,6 +684,28 @@ pub fn demux_segmented_pid_to_mixed_processors_with_provenance<FO, FT, FA>(
     pid: u16,
     pes_payload_prefix: usize,
     processor: MixedAudioStreamProcessor,
+    on_event: FO,
+    on_truehd_au: FT,
+    on_ac3_frame: FA,
+) -> Result<(DemuxReport, MixedAudioStreamSummary, TrueHdStreamSummary)>
+where
+    FO: for<'a> FnMut(PesEvent<'a>) -> Result<()>,
+    FT: FnMut(TrueHdAccessUnit<'_>, FrameProvenance) -> Result<()>,
+    FA: FnMut(Ac3Candidate, &[u8], FrameProvenance) -> Result<()>,
+{
+    demux_segmented_pid_schedule_to_mixed_processors_with_provenance(
+        reader, &[(0, pid)], pes_payload_prefix, processor, on_event, on_truehd_au, on_ac3_frame,
+    )
+}
+
+/// Playlist-aware segmented demux. The PID schedule is indexed by logical
+/// source byte offset, allowing STN/CLPI-selected PIDs to change per PlayItem
+/// without finalising the shared PES or codec processors.
+pub fn demux_segmented_pid_schedule_to_mixed_processors_with_provenance<FO, FT, FA>(
+    reader: &mut SegmentedReader,
+    pid_schedule: &[(u64, u16)],
+    pes_payload_prefix: usize,
+    processor: MixedAudioStreamProcessor,
     mut on_event: FO,
     on_truehd_au: FT,
     on_ac3_frame: FA,
@@ -702,7 +724,7 @@ where
         boundaries: Rc::clone(&boundaries),
     };
     let mut result = demux_pid_to_mixed_processors_internal(
-        tracking_reader, pid, pes_payload_prefix, processor, &mut on_event,
+        tracking_reader, pid_schedule, pes_payload_prefix, processor, &mut on_event,
         on_truehd_au, on_ac3_frame,
         &play_item_boundary_offsets,
         |source, payload_len, elementary_start| {
