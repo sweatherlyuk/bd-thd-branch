@@ -129,3 +129,43 @@ where
     let (summary, truehd_summary) = processor.finish(&mut on_truehd_au, &mut on_ac3_frame)?;
     Ok((report, summary, truehd_summary))
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixed_processor_accepts_irregular_chunks_and_finishes_truehd_at_logical_eof() {
+        let source = truehd::process::EXAMPLE_DATA;
+        let mut processor = MixedAudioStreamProcessor::new();
+        let mut au_count = 0usize;
+        let mut ac3_count = 0usize;
+
+        for chunk in source.chunks(37) {
+            processor.push_payload(
+                chunk,
+                |_| { au_count += 1; Ok(()) },
+                |_, _| { ac3_count += 1; Ok(()) },
+            ).unwrap();
+        }
+
+        let (summary, truehd_summary) = processor.finish(
+            |_| { au_count += 1; Ok(()) },
+            |_, _| { ac3_count += 1; Ok(()) },
+        ).unwrap();
+
+        assert!(au_count > 0);
+        assert_eq!(ac3_count, 0);
+        assert_eq!(summary.demuxed_bytes, source.len() as u64);
+        assert_eq!(summary.truehd_input_bytes, source.len());
+        assert_eq!(truehd_summary.access_units, au_count);
+    }
+
+    #[test]
+    fn processor_rejects_payload_after_logical_eof() {
+        let mut processor = MixedAudioStreamProcessor::new();
+        assert!(processor.finish(|_| Ok(()), |_, _| Ok(())).is_err());
+        assert!(processor.push_payload(&[], |_| Ok(()), |_, _| Ok(())).is_err());
+    }
+}
