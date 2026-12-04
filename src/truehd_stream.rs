@@ -121,6 +121,39 @@ impl TrueHdStreamProcessor {
         Ok(self.summary.clone())
     }
 
+    /// Diagnostic finalisation records an incomplete tail instead of failing
+    /// the observer run. Production/output finalisation remains strict via finish().
+    pub fn finish_diagnostic<F>(&mut self, mut on_access_unit: F) -> Result<TrueHdStreamSummary>
+    where
+        F: FnMut(TrueHdAccessUnit<'_>) -> Result<()>,
+    {
+        ensure!(!self.finished, "TrueHD stream processor was already finalised");
+        self.drain_available(&mut on_access_unit)?;
+        self.finished = true;
+        ensure!(self.summary.access_units > 0, "no TrueHD access units were extracted");
+        if self.summary.last_complete_au_end_offset != self.summary.input_bytes {
+            self.summary.extractor_errors = self.summary.extractor_errors.saturating_add(1);
+            if self.summary.extractor_error_events.len() < 64 {
+                self.summary.extractor_error_events.push(
+                    crate::mixed_split::TrueHdExtractorErrorEvent {
+                        error_debug: "incomplete or unclassified TrueHD tail at logical EOF".to_owned(),
+                        filtered_input_end_offset: self.summary.input_bytes,
+                        last_complete_au_end_offset: self.summary.last_complete_au_end_offset,
+                        unconsumed_filtered_bytes: self.summary.input_bytes
+                            .saturating_sub(self.summary.last_complete_au_end_offset),
+                        last_complete_source_end_offset: None,
+                        unconsumed_source_start_offset: None,
+                        at_logical_eof: true,
+                    }
+                );
+            } else {
+                self.summary.extractor_error_events_omitted =
+                    self.summary.extractor_error_events_omitted.saturating_add(1);
+            }
+        }
+        Ok(self.summary.clone())
+    }
+
     pub fn summary(&self) -> TrueHdStreamSummary {
         self.summary.clone()
     }
