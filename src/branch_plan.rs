@@ -80,6 +80,21 @@ impl PlayItemAudioTimeline {
         let retained_tail_start = self.frame_count.min(2);
         self.frames.get(retained_tail_start + index - tail_start)
     }
+
+    /// Map a retained boundary frame's source offset back to its original
+    /// presentation-order index without retaining the intervening frames.
+    pub fn frame_index_for_source_offset(&self, source_offset: usize) -> Option<usize> {
+        let retained = self.frames.iter().position(|frame|
+            usize::try_from(frame.source_offset).ok() == Some(source_offset)
+        )?;
+        if self.frame_count == self.frames.len() {
+            Some(retained)
+        } else if retained < 2 {
+            Some(retained)
+        } else {
+            self.frame_count.checked_sub(self.frames.len() - retained)
+        }
+    }
 }
 
 
