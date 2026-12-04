@@ -496,7 +496,6 @@ impl PlaylistDiagnosticCapture {
 
         let prefix_range = self.pusi_global_ranges[item_index];
         if frame.codec == StreamCodec::TrueHd {
-            let item = &self.items[item_index];
             let pcm = frame.pcm.as_ref();
             let edge = Self::truehd_edge(frame, local_offset as u64)?;
             let containing = frame.provenance.pes_anchors.first();
