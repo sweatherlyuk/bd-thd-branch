@@ -669,8 +669,10 @@ mod tests {
     fn demux_report_retains_only_first_and_last_pes_metadata_samples() {
         let pid = 0x1104;
         let mut transport = Vec::new();
+        let modulus = crate::timing::PTS_MODULUS;
         for index in 0..20u64 {
-            let pes = pes_with_pts(1_000 + index, &[index as u8]);
+            let pts = (modulus - 10 + index) % modulus;
+            let pes = pes_with_pts(pts, &[index as u8]);
             transport.extend_from_slice(&packet(pid, (index as u8) & 0x0f, true, &pes));
         }
 
@@ -679,8 +681,11 @@ mod tests {
         assert_eq!(report.pes_packets, 20);
         assert_eq!(report.pes_segments.len(), 4);
         assert_eq!(report.pes_segments_omitted, 16);
-        assert_eq!(report.pts_90khz, vec![1_000, 1_001, 1_018, 1_019]);
-        assert_eq!(report.unwrapped_pts_90khz, vec![1_000, 1_001, 1_018, 1_019]);
+        assert_eq!(report.pts_90khz, vec![modulus - 10, modulus - 9, 8, 9]);
+        assert_eq!(report.unwrapped_pts_90khz, vec![
+            (modulus - 10) as i64, (modulus - 9) as i64,
+            modulus as i64 + 8, modulus as i64 + 9,
+        ]);
         assert_eq!(report.pts_values_omitted, 16);
         assert_eq!(report.pes_segments[0].elementary_start, 0);
         assert_eq!(report.pes_segments[1].elementary_start, 1);
