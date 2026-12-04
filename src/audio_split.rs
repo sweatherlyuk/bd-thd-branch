@@ -197,6 +197,17 @@ pub struct Ac3StreamScanner {
 impl Ac3StreamScanner {
     pub fn new() -> Self { Self::default() }
 
+    /// Earliest source offset still retained for AC-3 classification. Bytes
+    /// before this frontier have been irrevocably emitted as payload or frames.
+    pub fn pending_offset(&self) -> u64 {
+        self.pending_offset
+    }
+
+    /// Exclusive source offset of all bytes supplied so far.
+    pub fn input_end_offset(&self) -> u64 {
+        self.pending_offset.saturating_add(self.pending.len() as u64)
+    }
+
     pub fn push_bytes(&mut self, bytes: &[u8]) -> Ac3StreamScanOutput {
         self.pending.extend_from_slice(bytes);
         self.scan(false, true, false)
