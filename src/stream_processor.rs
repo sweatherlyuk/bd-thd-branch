@@ -271,6 +271,9 @@ fn physical_spans_for_payload(
     Ok(spans)
 }
 
+const MAX_PAYLOAD_PROVENANCE_SPANS: usize = 500_000;
+const MAX_KEPT_TRUEHD_RUNS: usize = 500_000;
+
 #[derive(Debug)]
 struct PendingTrueHdPrefix {
     play_item_index: usize,
@@ -354,6 +357,8 @@ impl MixedAudioStreamProcessor {
         let end = source_offset.checked_add(bytes.len() as u64)
             .context("demuxed byte range overflow")?;
         if !bytes.is_empty() {
+            ensure!(self.payload_provenance.len() < MAX_PAYLOAD_PROVENANCE_SPANS,
+                "mixed audio source-provenance queue exceeded its bounded limit of {MAX_PAYLOAD_PROVENANCE_SPANS} spans");
             if let Some(anchor) = pes.as_ref() {
                 for span in &physical_sources {
                     if let Some(item_index) = span.play_item_index {
@@ -483,6 +488,8 @@ impl MixedAudioStreamProcessor {
         let filtered_start = self.filtered_bytes;
         let filtered_end = filtered_start.checked_add(bytes.len())
             .context("filtered TrueHD byte count overflow")?;
+        ensure!(self.kept_runs.len() < MAX_KEPT_TRUEHD_RUNS,
+            "TrueHD filtered-source mapping queue exceeded its bounded limit of {MAX_KEPT_TRUEHD_RUNS} runs");
         self.kept_runs.push_back(KeptRun {
             filtered_start, filtered_end, source_start,
         });
