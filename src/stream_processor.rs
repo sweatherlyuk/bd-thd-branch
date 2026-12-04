@@ -500,11 +500,18 @@ impl MixedAudioStreamProcessor {
                 on_truehd_au(au, provenance)
             })?
         };
-        ensure!(self.kept_runs.is_empty(), "unconsumed TrueHD source-provenance mappings remain at logical EOF");
-        self.truehd_source_frontier = self.summary.demuxed_bytes;
-        self.prune_payload_provenance();
-        ensure!(self.payload_provenance.is_empty(),
-            "unconsumed payload provenance remains at logical EOF");
+        if self.allow_incomplete_truehd_tail {
+            // The remaining mapping spans describe the explicitly reported
+            // incomplete tail; no frame can be emitted from them at EOF.
+            self.kept_runs.clear();
+            self.payload_provenance.clear();
+        } else {
+            ensure!(self.kept_runs.is_empty(), "unconsumed TrueHD source-provenance mappings remain at logical EOF");
+            self.truehd_source_frontier = self.summary.demuxed_bytes;
+            self.prune_payload_provenance();
+            ensure!(self.payload_provenance.is_empty(),
+                "unconsumed payload provenance remains at logical EOF");
+        }
         self.summary.truehd_input_bytes = truehd_summary.input_bytes;
         Ok((self.summary, truehd_summary))
     }
