@@ -60,6 +60,9 @@ pub struct FrameProvenance {
     pub elementary_end: u64,
     /// All PES packets intersecting this frame, in elementary-stream order.
     pub pes_anchors: Vec<PesFrameAnchor>,
+    /// The first PES PTS anchor for this PlayItem when a verified 16-byte
+    /// TrueHD timestamp prefix precedes its first AU.
+    pub initial_timestamp_prefix_anchor: Option<PesFrameAnchor>,
     /// Physical M2TS/TS file ranges intersecting this frame, in source order.
     pub physical_sources: Vec<PhysicalSourceSpan>,
 }
