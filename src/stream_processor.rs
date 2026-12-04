@@ -254,6 +254,7 @@ where
     FA: FnMut(Ac3Candidate, &[u8]) -> Result<()>,
 {
     let report = crate::demux_pid_with_events(reader, pid, pes_payload_prefix, |event| {
+        on_event(event)?;
         match event {
             PesEvent::Payload { elementary_offset, bytes, .. }
             | PesEvent::UnanchoredPayload { elementary_offset, bytes, .. } => {
@@ -263,7 +264,7 @@ where
             }
             _ => {}
         }
-        on_event(event)
+        Ok(())
     })?;
     let (summary, truehd_summary) = processor.finish(&mut on_truehd_au, &mut on_ac3_frame)?;
     Ok((report, summary, truehd_summary))
