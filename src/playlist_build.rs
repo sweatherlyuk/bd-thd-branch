@@ -560,8 +560,12 @@ impl PlaylistDiagnosticCapture {
             StreamCodec::TrueHd => self.item_captures[item_index].truehd_timeline_frames.len(),
             StreamCodec::Ac3 => self.item_captures[item_index].ac3_candidates.len(),
         };
+        let all_frame_index = match frame.codec {
+            StreamCodec::TrueHd => self.item_captures[item_index].truehd_all_frames,
+            StreamCodec::Ac3 => self.item_captures[item_index].ac3_all_frames,
+        };
         let (pts_provenance, anchor_pes_index, anchor_offset, anchor_unwrapped, anchor_delta) =
-            self.anchor_fields(item_index, frame_index, frame);
+            self.anchor_fields(item_index, all_frame_index, frame);
         let local_pts = self.local_pts(item_index, frame)?;
         let duration = frame.duration_90khz_subticks
             .context("trimmed diagnostic frame has no decoded/header-derived duration")?;
