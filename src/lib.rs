@@ -28,7 +28,7 @@ pub mod truehd_repair;
 pub mod truehd_internal_timing;
 pub mod fragment_extract;
 pub mod segmented_reader;
-pub use segmented_reader::SegmentedReader;
+pub use segmented_reader::{SegmentedReader, SegmentedSource, SegmentBoundary};
 pub use fragment_extract::{extract_truehd_fragment, FragmentExtractionReport};
 pub use playlist_build::{build_playlist_candidates, build_playlist_timing_diagnostics, build_playlist_timing_diagnostics_with_options, build_playlist_timing_diagnostics_with_report_options, BuiltPlayItemReport, PlaylistBuildReport, PlaylistTimingReport};
 pub use assemble::{
