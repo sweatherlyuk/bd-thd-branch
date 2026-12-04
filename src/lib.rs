@@ -871,9 +871,61 @@ pub struct DemuxReport {
     /// PTS values unwrapped across the 33-bit MPEG clock rollover.
     #[serde(default)]
     pub unwrapped_pts_90khz: Vec<i64>,
-    /// Per-PES elementary payload ranges, retaining PTS association for AU mapping.
+    /// Bounded first/last PES samples. Complete PES timing remains attached to
+    /// live frame provenance; these report samples are only compact evidence.
     #[serde(default)]
     pub pes_segments: Vec<PesSegment>,
+    /// Number of PES segment records omitted from the bounded report sample.
+    #[serde(default)]
+    pub pes_segments_omitted: u64,
+    /// Number of PTS-bearing PES records omitted from the bounded report sample.
+    #[serde(default)]
+    pub pts_values_omitted: u64,
+    /// Number of leading unanchored packet details omitted from the bounded sample.
+    #[serde(default)]
+    pub leading_unanchored_packet_details_omitted: u64,
+}
+
+const MAX_DEMUX_REPORT_SAMPLES: usize = 4;
+
+fn push_bounded_report_sample<T>(samples: &mut Vec<T>, value: T) -> bool {
+    if samples.len() < MAX_DEMUX_REPORT_SAMPLES {
+        samples.push(value);
+        false
+    } else {
+        // Preserve the first two and most recent two records. The newest
+        // record remains last so the active PES range can still be extended.
+        samples.remove(2);
+        samples.push(value);
+        true
+    }
+}
+
+impl DemuxReport {
+    pub(crate) fn record_pes_segment(&mut self, segment: PesSegment) {
+        if push_bounded_report_sample(&mut self.pes_segments, segment) {
+            self.pes_segments_omitted = self.pes_segments_omitted.saturating_add(1);
+        }
+    }
+
+    pub(crate) fn record_pts(&mut self, raw: u64, unwrapped: Option<i64>) {
+        let omitted = push_bounded_report_sample(&mut self.pts_90khz, raw);
+        if let Some(value) = unwrapped {
+            let unwrapped_omitted =
+                push_bounded_report_sample(&mut self.unwrapped_pts_90khz, value);
+            debug_assert_eq!(omitted, unwrapped_omitted);
+        }
+        if omitted {
+            self.pts_values_omitted = self.pts_values_omitted.saturating_add(1);
+        }
+    }
+
+    pub(crate) fn record_leading_unanchored_packet(&mut self, packet: LeadingUnanchoredPacket) {
+        if push_bounded_report_sample(&mut self.leading_unanchored_packet_details, packet) {
+            self.leading_unanchored_packet_details_omitted =
+                self.leading_unanchored_packet_details_omitted.saturating_add(1);
+        }
+    }
 }
 
 /// Return the declared total PES packet size, when PES_packet_length is nonzero.
@@ -933,9 +985,9 @@ pub fn demux_pid_to_writer<R: Read, W: Write>(mut reader: R, pid: u16, pes_paylo
     let mut report = DemuxReport {
         pid, packet_size, source_segment_boundaries: Vec::new(), pes_packets: 0, elementary_bytes: 0, continuity_errors: 0, transport_errors: 0, demux_error: None,
         leading_unanchored_bytes: 0, leading_unanchored_packets: 0, leading_unanchored_elementary_start: None,
-        leading_unanchored_elementary_end: None, leading_unanchored_packet_details: Vec::new(),
+        leading_unanchored_elementary_end: None, leading_unanchored_packet_details: Vec::new(), leading_unanchored_packet_details_omitted: 0,
         continuation_unanchored_bytes: 0, continuation_unanchored_packets: 0,
-        pts_90khz: Vec::new(), unwrapped_pts_90khz: Vec::new(), pes_segments: Vec::new(),
+        pts_90khz: Vec::new(), unwrapped_pts_90khz: Vec::new(), pes_segments: Vec::new(), pes_segments_omitted: 0, pts_values_omitted: 0,
     };
     let mut seen_pusi = false;
     let mut last_cc: Option<u8> = None;
@@ -955,7 +1007,8 @@ pub fn demux_pid_to_writer<R: Read, W: Write>(mut reader: R, pid: u16, pes_paylo
         source_packet_index.set(source_packet_index.get().checked_add(1).context("source packet index overflow")?);
         Ok(true)
     };
-    let flush = |pes: &mut Vec<u8>, out: &mut W, rep: &mut DemuxReport, prefix: usize, pts: &mut Option<u64>| -> Result<()> {
+    let mut previous_pts: Option<(u64, i64)> = None;
+    let mut flush = |pes: &mut Vec<u8>, out: &mut W, rep: &mut DemuxReport, prefix: usize, pts: &mut Option<u64>| -> Result<()> {
         if pes.is_empty() { return Ok(()); }
         ensure!(pes.len() >= 9, "truncated PES header for PID 0x{:04x}", rep.pid);
         ensure!(pes[0..3] == [0, 0, 1], "invalid PES start code for PID 0x{:04x}", rep.pid);
@@ -973,8 +1026,18 @@ pub fn demux_pid_to_writer<R: Read, W: Write>(mut reader: R, pid: u16, pes_paylo
         rep.pes_packets += 1;
         rep.elementary_bytes = elementary_end;
         let packet_pts = pts.take();
-        if let Some(p) = packet_pts { rep.pts_90khz.push(p); }
-        rep.pes_segments.push(PesSegment { elementary_start, elementary_end, pts_90khz: packet_pts, unwrapped_pts_90khz: None });
+        let packet_unwrapped_pts = if let Some(raw) = packet_pts {
+            let unwrapped = crate::pes_events::unwrap_next_pts_33(raw, previous_pts)?;
+            previous_pts = Some((raw, unwrapped));
+            rep.record_pts(raw, Some(unwrapped));
+            Some(unwrapped)
+        } else {
+            None
+        };
+        rep.record_pes_segment(PesSegment {
+            elementary_start, elementary_end, pts_90khz: packet_pts,
+            unwrapped_pts_90khz: packet_unwrapped_pts,
+        });
         pes.clear();
         Ok(())
     };
@@ -1033,7 +1096,7 @@ pub fn demux_pid_to_writer<R: Read, W: Write>(mut reader: R, pid: u16, pes_paylo
                     .checked_add(payload.len()).context("leading unanchored byte count overflow")?;
                 report.leading_unanchored_packets += 1;
                 report.leading_unanchored_elementary_end = Some(report.elementary_bytes);
-                report.leading_unanchored_packet_details.push(LeadingUnanchoredPacket {
+                report.record_leading_unanchored_packet(LeadingUnanchoredPacket {
                     source_packet_index: source_packet_index.get(),
                     source_packet_byte_offset: source_packet_index.get().checked_mul(packet_size as u64)
                         .context("source packet byte offset overflow")?,
@@ -1052,14 +1115,6 @@ pub fn demux_pid_to_writer<R: Read, W: Write>(mut reader: R, pid: u16, pes_paylo
     }
     flush(&mut current_pes, output, &mut report, pes_payload_prefix, &mut current_pts)?;
     ensure!(report.pes_packets > 0 || report.leading_unanchored_bytes > 0, "no PES packets or leading elementary payload found for PID 0x{:04x}", pid);
-    report.unwrapped_pts_90khz = crate::timing::unwrap_pts_33(&report.pts_90khz)?;
-    let mut unwrapped_index = 0usize;
-    for segment in &mut report.pes_segments {
-        if segment.pts_90khz.is_some() {
-            segment.unwrapped_pts_90khz = report.unwrapped_pts_90khz.get(unwrapped_index).copied();
-            unwrapped_index += 1;
-        }
-    }
     Ok(report)
 }
 /// Demux two distinct PIDs during a single transport-stream traversal.
@@ -1086,10 +1141,10 @@ impl<'a> MultiPidDemuxState<'a> {
                 leading_unanchored_bytes: 0, leading_unanchored_packets: 0,
                 leading_unanchored_elementary_start: None,
                 leading_unanchored_elementary_end: None,
-                leading_unanchored_packet_details: Vec::new(),
+                leading_unanchored_packet_details: Vec::new(), leading_unanchored_packet_details_omitted: 0,
                 continuation_unanchored_bytes: 0, continuation_unanchored_packets: 0,
                 pts_90khz: Vec::new(), unwrapped_pts_90khz: Vec::new(),
-                pes_segments: Vec::new(),
+                pes_segments: Vec::new(), pes_segments_omitted: 0, pts_values_omitted: 0,
             },
             pes_payload_prefix,
             current_pes: Vec::new(),
@@ -1126,8 +1181,8 @@ impl<'a> MultiPidDemuxState<'a> {
         self.report.pes_packets += 1;
         self.report.elementary_bytes = elementary_end;
         let packet_pts = self.current_pts.take();
-        if let Some(pts) = packet_pts { self.report.pts_90khz.push(pts); }
-        self.report.pes_segments.push(PesSegment {
+        if let Some(pts) = packet_pts { self.report.record_pts(pts, None); }
+        self.report.record_pes_segment(PesSegment {
             elementary_start, elementary_end, pts_90khz: packet_pts,
             unwrapped_pts_90khz: None,
         });
