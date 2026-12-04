@@ -1,9 +1,9 @@
 name: CI
 
 on:
+  # Run CI once for every branch commit; PRs use the same push result.
   push:
-    branches: [main]
-  pull_request:
+    branches: ['**']
   workflow_dispatch:
 
 permissions:
