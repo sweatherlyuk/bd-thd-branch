@@ -6,7 +6,7 @@
 
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{fs, io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write}, path::Path};
+use std::{cell::RefCell, fs, io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write}, path::Path, rc::Rc};
 
 use crate::{
     ac3_timeline_from_frames, assemble_interleaved_track_to_writer, assemble_selected_track_to_writer, find_ac3_candidates,
@@ -14,8 +14,99 @@ use crate::{
     trim_playitem_timeline, truehd_timeline_from_compact_frames, AssembledTrackReport,
     DiscScanReport, PlaylistFrameSelectionPlan, PlayItemFrameSelection,
     ConnectionPlanEntry, PTS_SUBTICKS_PER_TICK, PlaylistStreamPlan,
-    PlaylistStreamSourceItem, PlayItemTiming,
+    PlaylistStreamSourceItem, PlayItemTiming, PlaylistFrameObserver,
+    FrameSelectionDecision, FrameDisposition, StreamCodec,
 };
+
+
+/// Collects the exact decisions emitted by the shared streaming selector.
+/// The shared Rc lets the completed runner return its events without retaining
+/// any frame payload or PCM outside the callback.
+#[derive(Clone)]
+struct PlaylistDecisionObserver(Rc<RefCell<Vec<FrameSelectionDecision>>>);
+
+impl PlaylistFrameObserver for PlaylistDecisionObserver {
+    fn on_selection_decision(&mut self, decision: &FrameSelectionDecision) -> Result<()> {
+        self.0.borrow_mut().push(decision.clone());
+        Ok(())
+    }
+}
+
+/// Apply decisions from PlaylistStreamWriter to the compact legacy diagnostic
+/// timeline. This does not re-run PCM matching: source offset + PlayItem index
+/// identify the exact frame that the authoritative selector kept or dropped.
+fn apply_stream_selection_decisions(
+    timelines: &[crate::PlayItemAudioTimeline],
+    plan: &mut PlaylistFrameSelectionPlan,
+    decisions: &[FrameSelectionDecision],
+    codec: StreamCodec,
+) -> Result<usize> {
+    ensure!(timelines.len() == plan.play_items.len(),
+        "streamed decision/timeline PlayItem counts differ");
+    let mut seen: Vec<Vec<bool>> = timelines.iter()
+        .map(|timeline| vec![false; timeline.frames.len()])
+        .collect();
+    let mut dropped = 0usize;
+
+    for decision in decisions.iter().filter(|decision| decision.codec == codec) {
+        let item_index = decision.play_item_index.checked_sub(1)
+            .context("streamed selection decision has a non-one-based PlayItem index")?;
+        let timeline = timelines.get(item_index)
+            .context("streamed selection decision references an unknown PlayItem")?;
+        ensure!(timeline.play_item_index == Some(decision.play_item_index),
+            "streamed selection decision PlayItem identity does not match diagnostic timeline");
+        let frame_index = timeline.frames.iter().position(|frame|
+            frame.source_offset == decision.source_offset
+        ).context("streamed selection decision has no matching diagnostic frame offset")?;
+        ensure!(!seen[item_index][frame_index],
+            "streamed selector emitted duplicate decisions for PlayItem {} frame offset {}",
+            decision.play_item_index, decision.source_offset);
+        seen[item_index][frame_index] = true;
+
+        let selection = &mut plan.play_items[item_index];
+        match decision.disposition {
+            FrameDisposition::Kept => {
+                ensure!(selection.selected_frame_indices.contains(&frame_index),
+                    "streamed selector kept a frame absent from the initial trimmed plan");
+            }
+            FrameDisposition::Dropped => {
+                let selected = selection.selected_frame_indices.iter()
+                    .position(|index| *index == frame_index)
+                    .context("streamed selector dropped a frame absent from the initial trimmed plan")?;
+                selection.selected_frame_indices.remove(selected);
+                selection.dropped_frame_indices.push(frame_index);
+                dropped += 1;
+            }
+        }
+    }
+
+    for (item_index, item_seen) in seen.iter().enumerate() {
+        ensure!(item_seen.iter().all(|value| *value),
+            "shared selector did not report every trimmed {:?} frame for PlayItem {} (reported {}, expected {})",
+            codec, item_index + 1, item_seen.iter().filter(|value| **value).count(), item_seen.len());
+        plan.play_items[item_index].selected_frame_indices.sort_unstable();
+        plan.play_items[item_index].dropped_frame_indices.sort_unstable();
+    }
+    Ok(dropped)
+}
+
+fn ensure_selection_plans_match(
+    shared: &PlaylistFrameSelectionPlan,
+    legacy: &PlaylistFrameSelectionPlan,
+    codec: StreamCodec,
+) -> Result<()> {
+    ensure!(shared.play_items.len() == legacy.play_items.len(),
+        "shared and legacy {:?} selection plans have different PlayItem counts", codec);
+    for (item_index, (shared_item, legacy_item)) in
+        shared.play_items.iter().zip(&legacy.play_items).enumerate()
+    {
+        ensure!(shared_item.selected_frame_indices == legacy_item.selected_frame_indices
+            && shared_item.dropped_frame_indices == legacy_item.dropped_frame_indices,
+            "shared {:?} selector differs from the legacy diagnostic plan on PlayItem {}",
+            codec, item_index + 1);
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodecDecodeCheck {
@@ -2153,14 +2244,70 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
     crate::video_timing::write_pes_csv(&video_timing, &video_timing_pes_csv_path)?;
     crate::video_timing::write_access_units_csv(&video_timing, &video_timing_access_units_csv_path)?;
 
-    let mut truehd_plan = initial_pcm_selection_plan(&truehd_timelines)?;
-    let duplicate_truehd_aus_removed = apply_pcm_duplicate_selection(
-        &truehd_timelines, &truehd_pcm_edges, &truehd_major_sync_edges, &mut truehd_plan,
+    // Run the same playlist-wide demux, codec processors, PTS mapper, IN/OUT
+    // trimming and boundary selector used by process. The observer retains only
+    // compact selector decisions; compressed payload and PCM remain in the
+    // shared writer's bounded pending-frame window.
+    let stream_items = scan.items.iter().map(|item| {
+        ensure!(item.stream_exists, "PlayItem {} references missing M2TS {}",
+            item.index, item.stream_path);
+        ensure!(item.matched_truehd_pids.len() == 1,
+            "PlayItem {} clip {} has {} corroborated TrueHD PIDs; refusing to guess",
+            item.index, item.clip_id, item.matched_truehd_pids.len());
+        Ok(PlaylistStreamSourceItem {
+            stream_path: item.stream_path.clone().into(),
+            timing: PlayItemTiming {
+                play_item_index: item.index,
+                in_time_45khz: item.in_time_45khz,
+                out_time_45khz: item.out_time_45khz,
+            },
+            clip_id: item.clip_id.clone(),
+            connection_condition: Some(item.connection_condition),
+            audio_pid: item.matched_truehd_pids[0],
+        })
+    }).collect::<Result<Vec<_>>>()?;
+    let stream_plan = PlaylistStreamPlan::new(stream_items)
+        .context("constructing authoritative diagnostic streaming plan")?;
+    let truehd_decisions = Rc::new(RefCell::new(Vec::new()));
+    let ac3_decisions = Rc::new(RefCell::new(Vec::new()));
+    let stream_report = stream_plan.run_observed(
+        PlaylistDecisionObserver(Rc::clone(&truehd_decisions)),
+        PlaylistDecisionObserver(Rc::clone(&ac3_decisions)),
+        |_| Ok(()),
+    ).context("running authoritative playlist audio diagnostics")?;
+    ensure!(stream_report.demux.continuity_errors == 0,
+        "playlist audio PID schedule has {} transport continuity errors",
+        stream_report.demux.continuity_errors);
+    ensure!(stream_report.demux.transport_errors == 0,
+        "playlist audio PID schedule has {} transport error indicators",
+        stream_report.demux.transport_errors);
+
+    // Keep the legacy PCM-derived calculation temporarily as an equivalence
+    // oracle while the remaining diagnostic evidence is moved onto observers.
+    // Reports below are driven by the actual shared selector decisions.
+    let mut legacy_truehd_plan = initial_pcm_selection_plan(&truehd_timelines)?;
+    apply_pcm_duplicate_selection(
+        &truehd_timelines, &truehd_pcm_edges, &truehd_major_sync_edges,
+        &mut legacy_truehd_plan,
     )?;
+    let mut truehd_plan = initial_pcm_selection_plan(&truehd_timelines)?;
+    let duplicate_truehd_aus_removed = apply_stream_selection_decisions(
+        &truehd_timelines, &mut truehd_plan, &truehd_decisions.borrow(),
+        StreamCodec::TrueHd,
+    )?;
+    ensure_selection_plans_match(&truehd_plan, &legacy_truehd_plan, StreamCodec::TrueHd)
+        .context("shared TrueHD selector/legacy diagnostic parity check")?;
+
     let (ac3_plan, duplicate_ac3_frames_removed) = if ac3_presence.unwrap_or(false) {
-        let mut plan = initial_pcm_selection_plan(&ac3_timelines)?;
-        let removed = apply_ac3_pcm_duplicate_selection(&ac3_timelines, &ac3_pcm_edges, &mut plan)?;
-        (Some(plan), removed)
+        let mut legacy_plan = initial_pcm_selection_plan(&ac3_timelines)?;
+        apply_ac3_pcm_duplicate_selection(&ac3_timelines, &ac3_pcm_edges, &mut legacy_plan)?;
+        let mut shared_plan = initial_pcm_selection_plan(&ac3_timelines)?;
+        let removed = apply_stream_selection_decisions(
+            &ac3_timelines, &mut shared_plan, &ac3_decisions.borrow(), StreamCodec::Ac3,
+        )?;
+        ensure_selection_plans_match(&shared_plan, &legacy_plan, StreamCodec::Ac3)
+            .context("shared AC-3 selector/legacy diagnostic parity check")?;
+        (Some(shared_plan), removed)
     } else { (None, 0) };
     let ac3_pcm_boundary = ac3_plan.as_ref().map(|plan|
         build_ac3_pcm_boundary_diagnostics(&ac3_timelines, plan, &ac3_pcm_edges)
