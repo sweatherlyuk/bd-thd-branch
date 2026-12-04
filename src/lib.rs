@@ -61,7 +61,7 @@ pub mod truehd_stream;
 pub use truehd_stream::{TrueHdAccessUnit, TrueHdStreamProcessor, TrueHdStreamSummary};
 pub use segmented_reader::{SegmentedReader, SegmentedSource, SegmentBoundary};
 pub use fragment_extract::{extract_truehd_fragment, FragmentExtractionReport};
-pub use playlist_build::{build_playlist_candidates, build_playlist_timing_diagnostics, build_playlist_timing_diagnostics_with_options, build_playlist_timing_diagnostics_with_report_options, BuiltPlayItemReport, PlaylistBuildReport, PlaylistTimingReport};
+pub use playlist_build::{build_playlist_candidates, build_playlist_timing_diagnostics, build_playlist_timing_diagnostics_with_options, build_playlist_timing_diagnostics_with_report_options, BuiltPlayItemReport, FrameProvenanceSummary, PusiPrefixPlayItemDiagnostic, PlaylistBuildReport, PlaylistTimingReport};
 pub use assemble::{
     assemble_interleaved_track, assemble_interleaved_track_to_writer, assemble_selected_track, assemble_selected_track_to_writer, AssembledInterleavedTrack,
     AssembledTrack, AssembledTrackReport, InterleavedTrackReport,
