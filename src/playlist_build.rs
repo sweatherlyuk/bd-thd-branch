@@ -1507,7 +1507,7 @@ pub fn build_playlist_candidates(
             .map(|candidate| candidate.stream_path.clone())
             .collect::<Vec<_>>();
         ensure!(!source_segments.is_empty(), "no source segments found for PlayItem {}", item.index);
-        let m2ts = crate::SegmentedReader::new(source_segments.iter());
+        let mut m2ts = crate::SegmentedReader::new(source_segments.iter());
         let stem = format!("{:03}-clip-{}-pid-{:04x}", item.index, item.clip_id, pid);
         let es_path = working_dir.join(format!("{stem}.source.es"));
         let filtered_path = working_dir.join(format!("{stem}.truehd.es"));
@@ -1518,7 +1518,7 @@ pub fn build_playlist_candidates(
         let mut es_writer = crate::mixed_split::MixedClipStreamWriter::with_source_spool(
             BufWriter::new(filtered_output), BufWriter::new(es_output),
         );
-        let demux_report = crate::demux_pid_to_writer(BufReader::new(m2ts), pid, 0, &mut es_writer)
+        let demux_report = crate::demux_segmented_pid_to_writer(&mut m2ts, pid, 0, &mut es_writer)
             .with_context(|| format!("demuxing PlayItem {} PID 0x{pid:04x}", item.index))?;
         let (filtered_writer, stream_index) = if source_segments.len() > 1 {
             es_writer.finish_deferred()
