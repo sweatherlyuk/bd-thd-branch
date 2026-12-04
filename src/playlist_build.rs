@@ -343,7 +343,9 @@ impl PlaylistDiagnosticCapture {
             }
         }
         let anchor = active;
-        let provenance = if frame.provenance.exact_pes_start_anchor().is_some() {
+        let provenance = if frame.truehd_initial_timestamp_prefix {
+            Some("initial_timestamp_prefix".to_owned())
+        } else if frame.provenance.exact_pes_start_anchor().is_some() {
             Some("pes_payload_start".to_owned())
         } else if anchor.is_some() {
             Some("forward_propagated_from_anchor".to_owned())
@@ -466,6 +468,7 @@ impl PlaylistDiagnosticCapture {
             "playlist_pts_90khz_subticks": frame.pts_90khz_subticks,
             "duration_90khz_subticks": frame.duration_90khz_subticks,
             "truehd_major_sync": frame.major_sync,
+            "truehd_initial_timestamp_prefix": frame.truehd_initial_timestamp_prefix,
             "truehd_input_timing_16": frame.truehd_input_timing_16,
             "truehd_restart_output_timings": frame.truehd_restart_output_timings,
             "parser_branch_advance_samples": frame.parser_branch_advance_samples,
