@@ -53,6 +53,13 @@ pub struct TrueHdExtractorErrorEvent {
 
 const MAX_EXTRACTOR_ERROR_EVENTS: usize = 64;
 
+/// TrueHD's extractor reports InsufficientData when asked for another AU after
+/// consuming all complete input. That is normal at logical EOF if no bytes remain
+/// beyond the last complete AU. A non-empty tail remains an error.
+fn is_clean_extractor_eof(last_complete_au_end_offset: usize, filtered_input_end_offset: usize) -> bool {
+    last_complete_au_end_offset == filtered_input_end_offset
+}
+
 #[derive(Debug)]
 pub struct MixedClipSplit {
     pub truehd_bytes: Vec<u8>,
@@ -645,7 +652,13 @@ fn split_mixed_clip_from_filtered<R: Read + Seek>(
             let frame = match extractor.next() {
                 Some(Ok(frame)) => frame,
                 Some(Err(error @ ExtractError::InsufficientData)) => {
-                    if filtered_read == filtered_len {
+                    // InsufficientData is the extractor's normal "need more bytes"
+                    // result. At logical EOF it is clean when the last complete AU ends
+                    // exactly at the supplied input frontier; only an unconsumed tail is
+                    // an actionable extractor error.
+                    if filtered_read == filtered_len
+                        && !is_clean_extractor_eof(expected_filtered_offset, filtered_read)
+                    {
                         extractor_errors += 1;
                         record_extractor_error_event(
                             &mut extractor_error_events,
@@ -1417,6 +1430,13 @@ mod tests {
 #[cfg(test)]
 mod extractor_error_diagnostic_tests {
     use super::*;
+
+    #[test]
+    fn clean_eof_requires_last_complete_au_to_reach_input_frontier() {
+        assert!(is_clean_extractor_eof(100, 100));
+        assert!(!is_clean_extractor_eof(99, 100));
+        assert!(!is_clean_extractor_eof(0, 100));
+    }
 
     #[test]
     fn extractor_error_event_maps_last_complete_au_back_to_source_offset() {
