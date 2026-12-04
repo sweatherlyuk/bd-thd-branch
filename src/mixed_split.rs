@@ -885,6 +885,11 @@ fn split_mixed_clip_from_filtered<R: Read + Seek>(
     let valid_ac3_candidate_count = valid_ac3.len();
     let mut ac3_frames = valid_ac3;
     let mut ac3_bytes = Vec::new();
+    for frame in &mut ac3_frames {
+        let (pts, unwrapped) = pes_timing(pes_segments, frame.offset);
+        frame.containing_pes_pts_90khz = pts;
+        frame.containing_pes_unwrapped_pts_90khz = unwrapped;
+    }
     let timestamp_prefix_bytes = if filtered_len >= 16 {
         filtered_file.seek(SeekFrom::Start(0)).context("rewinding filtered TrueHD payload spool")?;
         let mut prefix = [0u8; 16];
@@ -1259,20 +1264,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn incremental_mixed_writer_preserves_source_and_matches_batch_ac3_index() {
+    fn incremental_mixed_writer_filters_only_crc_valid_ac3_and_tracks_source_offsets() {
         let mut source = vec![0x55; 19];
         source.extend_from_slice(&valid_ac3_frame());
         source.extend_from_slice(&[0x33; 27]);
-        let expected = find_ac3_candidates(&source, &[]);
+        let expected_candidates = find_ac3_candidates(&source, &[]);
+        let expected_filtered = [&source[..19], &source[19 + 128..]].concat();
         let mut writer = MixedClipStreamWriter::new(Vec::new());
         for byte in &source {
             writer.write_all(std::slice::from_ref(byte)).unwrap();
         }
-        let (spooled, candidates, source_len) = writer.finish().unwrap();
-        assert_eq!(spooled, source);
-        assert_eq!(source_len, source.len() as u64);
-        assert_eq!(candidates, expected);
-        assert_eq!(candidates.iter().filter(|candidate| candidate.crc_valid()).count(), 1);
+        let (filtered, index) = writer.finish().unwrap();
+        assert_eq!(filtered, expected_filtered);
+        assert_eq!(index.source_len(), source.len());
+        assert_eq!(index.filtered_len(), expected_filtered.len());
+        assert_eq!(index.candidates, expected_candidates);
+        assert_eq!(index.candidates.iter().filter(|candidate| candidate.crc_valid()).count(), 1);
+        assert_eq!(index.runs.len(), 2);
+        assert_eq!(index.runs[0].original_start, 0);
+        assert_eq!(index.runs[0].length, 19);
+        assert_eq!(index.runs[1].original_start, 147);
+        assert_eq!(index.runs[1].length, 27);
     }
 
     #[test]
