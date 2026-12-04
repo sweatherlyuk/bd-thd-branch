@@ -60,6 +60,7 @@ pub struct TrueHdStreamProcessor {
     summary: TrueHdStreamSummary,
     finished: bool,
     prefix_probe: Vec<u8>,
+}
 
 impl Default for TrueHdStreamProcessor {
     fn default() -> Self {
