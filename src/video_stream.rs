@@ -332,6 +332,63 @@ mod tests {
         out
     }
 
+    fn ts_packet(pid: u16, pusi: bool, cc: u8, payload: &[u8]) -> Vec<u8> {
+        assert!(payload.len() <= 184);
+        let mut packet = vec![0xff; 188];
+        packet[0] = 0x47;
+        packet[1] = (if pusi { 0x40 } else { 0 }) | ((pid >> 8) as u8 & 0x1f);
+        packet[2] = pid as u8;
+        if payload.len() == 184 {
+            packet[3] = 0x10 | (cc & 0x0f);
+            packet[4..188].copy_from_slice(payload);
+        } else {
+            packet[3] = 0x30 | (cc & 0x0f);
+            let adaptation_len = 183 - payload.len();
+            packet[4] = adaptation_len as u8;
+            if adaptation_len > 0 { packet[5] = 0; }
+            let start = 5 + adaptation_len;
+            packet[start..start + payload.len()].copy_from_slice(payload);
+        }
+        packet
+    }
+
+    struct ChunkedReader<R> {
+        inner: R,
+        max_chunk: usize,
+    }
+
+    impl<R: Read> Read for ChunkedReader<R> {
+        fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+            let limit = output.len().min(self.max_chunk);
+            self.inner.read(&mut output[..limit])
+        }
+    }
+
+    #[test]
+    fn handles_fragmented_pes_header_and_prefix_across_transport_packets() {
+        let pid = 0x1011;
+        let elementary = [0xaa, 0xbb, 0xcc, 0xdd, 1, 2, 3];
+        let mut pes = vec![0, 0, 1, 0xe0, 0, 10, 0x80, 0, 0];
+        pes.extend_from_slice(&elementary);
+        let chunks: [&[u8]; 5] = [&pes[..4], &pes[4..9], &pes[9..10], &pes[10..12], &pes[12..]];
+        let mut transport = Vec::new();
+        for (index, chunk) in chunks.iter().enumerate() {
+            transport.extend_from_slice(&ts_packet(pid, index == 0, index as u8, chunk));
+        }
+
+        let mut reader = ChunkedReader { inner: Cursor::new(transport), max_chunk: 2 };
+        let mut output = Vec::new();
+        let report = demux_pid_reader(&mut reader, pid, 4, |chunk| {
+            output.extend_from_slice(chunk.bytes);
+            Ok(())
+        }).unwrap();
+
+        assert_eq!(output, [1, 2, 3]);
+        assert_eq!(report.transport_packets, 5);
+        assert_eq!(report.pes_packets, 1);
+        assert_eq!(report.elementary_bytes, 3);
+    }
+
     #[test]
     fn streams_payload_without_assembling_elementary_stream_in_demuxer() {
         let pid = 0x1011;
