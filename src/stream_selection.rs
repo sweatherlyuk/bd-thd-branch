@@ -316,12 +316,12 @@ impl PlaylistPtsMapper {
 
         let timing = self.timings[position];
         let scale = i128::from(crate::PTS_SUBTICKS_PER_TICK);
-        let exact_anchor = provenance.exact_pes_start_anchor()
-            .and_then(|anchor| anchor.pts_unwrapped_90khz)
-            .or_else(|| initial_timestamp_prefix.then(|| {
-                provenance.initial_timestamp_prefix_anchor.as_ref()
-                    .and_then(|anchor| anchor.pts_unwrapped_90khz)
-            }).flatten());
+        let prefix_anchor = initial_timestamp_prefix.then(|| {
+            provenance.initial_timestamp_prefix_anchor.as_ref()
+                .and_then(|anchor| anchor.pts_unwrapped_90khz)
+        }).flatten();
+        let exact_anchor = prefix_anchor.or_else(|| provenance.exact_pes_start_anchor()
+            .and_then(|anchor| anchor.pts_unwrapped_90khz));
         let mapped = if let Some(clip_pts_90khz) = exact_anchor {
             let clip_pts = i128::from(clip_pts_90khz) * scale;
             let in_pts = i128::from(timing.in_time_45khz) * 2 * scale;
