@@ -1374,6 +1374,88 @@ mod tests {
         assert_eq!(serde_json::to_value(actual_report).unwrap(), serde_json::to_value(expected_report).unwrap());
     }
 
+    fn make_length_delimited_pes_with_following_unanchored_payload(pid: u16) -> (Vec<u8>, Vec<u8>) {
+        let pes_payload = vec![0x35; 351];
+        let declared_length = 3 + pes_payload.len();
+        let mut pes = vec![
+            0, 0, 1, 0xbd,
+            (declared_length >> 8) as u8, declared_length as u8,
+            0x80, 0, 0,
+        ];
+        pes.extend_from_slice(&pes_payload);
+
+        let continuation = vec![0x79; 1441];
+        let mut transport_stream = Vec::new();
+        let mut continuity_counter = 0u8;
+        for (index, chunk) in pes.chunks(184).enumerate() {
+            transport_stream.extend_from_slice(&make_test_ts_packet(
+                pid, continuity_counter, index == 0, chunk,
+            ));
+            continuity_counter = continuity_counter.wrapping_add(1);
+        }
+        for chunk in continuation.chunks(184) {
+            transport_stream.extend_from_slice(&make_test_ts_packet(
+                pid, continuity_counter, false, chunk,
+            ));
+            continuity_counter = continuity_counter.wrapping_add(1);
+        }
+
+        let mut expected = pes_payload;
+        expected.extend_from_slice(&continuation);
+        (transport_stream, expected)
+    }
+
+    #[test]
+    fn segmented_demux_preserves_unanchored_payload_after_declared_pes_end() {
+        let pid = 0x1100;
+        let (transport_stream, expected) =
+            make_length_delimited_pes_with_following_unanchored_payload(pid);
+        // The first file ends after the length-delimited PES. The next file
+        // starts with PUSI=0 payload that continues the codec access unit.
+        let boundary = 2 * 188;
+        let first_path = std::env::temp_dir().join(format!(
+            "bd-thd-segmented-demux-{}-first.ts", std::process::id()
+        ));
+        let second_path = std::env::temp_dir().join(format!(
+            "bd-thd-segmented-demux-{}-second.ts", std::process::id()
+        ));
+        std::fs::write(&first_path, &transport_stream[..boundary]).unwrap();
+        std::fs::write(&second_path, &transport_stream[boundary..]).unwrap();
+
+        let reader = SegmentedReader::new([first_path.as_path(), second_path.as_path()]);
+        let mut actual = Vec::new();
+        let report = demux_pid_to_writer(reader, pid, 0, &mut actual).unwrap();
+
+        assert_eq!(actual, expected);
+        assert_eq!(report.pes_packets, 1);
+        assert_eq!(report.elementary_bytes, expected.len() as u64);
+        assert_eq!(report.continuation_unanchored_bytes, 1441);
+        assert_eq!(report.continuation_unanchored_packets, 8);
+        assert_eq!(report.pes_segments[0].elementary_end, 351);
+
+        std::fs::remove_file(first_path).unwrap();
+        std::fs::remove_file(second_path).unwrap();
+    }
+
+    #[test]
+    fn two_pid_demux_preserves_unanchored_payload_after_declared_pes_end() {
+        let audio_pid = 0x1100;
+        let video_pid = 0x1011;
+        let (transport_stream, expected) =
+            make_length_delimited_pes_with_following_unanchored_payload(audio_pid);
+        let mut actual_audio = Vec::new();
+        let mut actual_video = Vec::new();
+        let (audio_report, _video_report) = demux_two_pids_to_writers(
+            std::io::Cursor::new(transport_stream),
+            audio_pid, video_pid, 0, 0,
+            &mut actual_audio, &mut actual_video,
+        ).unwrap();
+
+        assert_eq!(actual_audio, expected);
+        assert_eq!(audio_report.continuation_unanchored_bytes, 1441);
+        assert_eq!(audio_report.continuation_unanchored_packets, 8);
+    }
+
     #[test]
     fn streaming_demux_rejects_a_truncated_transport_packet() {
         let pid = 0x1100;
