@@ -780,6 +780,23 @@ mod tests {
     }
 
     #[test]
+    fn continuity_accounting_is_constant_state_and_reports_pts_regressions() {
+        let mut report = PlaylistStreamWriterReport::default();
+        let mut previous = None;
+        record_continuity_interval(&mut report, &mut previous, 100, 10);
+        record_continuity_interval(&mut report, &mut previous, 115, 10);
+        record_continuity_interval(&mut report, &mut previous, 90, 10);
+        record_continuity_interval(&mut report, &mut previous, 100, 10);
+
+        assert_eq!(report.timeline_frame_count, 4);
+        assert_eq!(report.timeline_gap_count, 1);
+        assert_eq!(report.largest_gap_90khz_subticks, 5);
+        assert_eq!(report.timeline_overlap_count, 0);
+        assert_eq!(report.timeline_pts_regression_count, 1);
+        assert_eq!(previous, Some((100, 10)));
+    }
+
+    #[test]
     fn interleaved_sink_releases_pcm_and_provenance_before_pending_merge() {
         let (mut truehd_sink, _ac3_sink, _handle) =
             InterleavedFrameSink::pair(Vec::new());

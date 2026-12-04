@@ -981,6 +981,7 @@ fn check_timeline_continuity(
     }
     Ok(TimelineContinuityCheck {
         frame_count: frames.len(), gap_count: gaps, overlap_count: overlaps,
+        pts_order_regression_count: 0,
         largest_gap_subticks: largest_gap, largest_overlap_subticks: largest_overlap,
         status: if gaps == 0 && overlaps == 0 { "passed".into() } else { "warning".into() },
     })
