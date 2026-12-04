@@ -196,11 +196,11 @@ impl MixedAudioStreamProcessor {
         FT: FnMut(TrueHdAccessUnit<'_>) -> Result<()>,
     {
         ensure!(!self.finished, "mixed audio processor was already finalised");
+        // Logical EOF is terminal even if final validation or a consumer
+        // callback fails; neither underlying processor can be resumed.
+        self.finished = true;
         let scanned = self.ac3.finish_with_frame_payloads();
         self.process_scan_output(scanned, &mut on_truehd_au, &mut on_ac3_frame)?;
-        // Logical EOF is terminal even when final validation fails; the inner
-        // scanner/extractor has already been finalised and must not be reused.
-        self.finished = true;
         let mappings = &mut self.kept_runs;
         let truehd_summary = self.truehd.finish(|au| {
             validate_and_retire_au_mapping(mappings, au.offset, au.bytes.len())?;
