@@ -6,7 +6,7 @@
 
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{cell::RefCell, collections::VecDeque, fs, io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write}, path::Path, rc::Rc};
+use std::{cell::RefCell, collections::{HashMap, VecDeque}, fs, io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write}, path::Path, rc::Rc};
 
 use crate::{
     ac3_timeline_from_frames, assemble_interleaved_track_to_writer, assemble_selected_track_to_writer, find_ac3_candidates,
@@ -149,10 +149,11 @@ struct PlaylistDiagnosticCapture {
     decisions: Vec<FrameSelectionDecision>,
     truehd_filtered_items: Vec<(usize, usize, u64, usize)>,
     provenance_writer: BufWriter<fs::File>,
+    audio_timing_writer: Option<BufWriter<fs::File>>,
 }
 
 impl PlaylistDiagnosticCapture {
-    fn new(items: &[DiscPlayItemReport], provenance_path: &Path) -> Result<Self> {
+    fn new(items: &[DiscPlayItemReport], provenance_path: &Path, timing_path: Option<&Path>) -> Result<Self> {
         let mut source_ranges = Vec::with_capacity(items.len());
         let mut playlist_bases = Vec::with_capacity(items.len());
         let mut source_offset = 0u64;
@@ -175,6 +176,10 @@ impl PlaylistDiagnosticCapture {
         let provenance_file = fs::File::create(provenance_path)
             .with_context(|| format!("creating {}", provenance_path.display()))?;
         let provenance_writer = BufWriter::new(provenance_file);
+        let audio_timing_writer = timing_path.map(|path| {
+            fs::File::create(path).with_context(|| format!("creating {}", path.display()))
+                .map(BufWriter::new)
+        }).transpose()?;
         let pusi_prefix = items.iter().map(|item| PusiPrefixPlayItemDiagnostic {
             play_item_index: item.index,
             clip_id: item.clip_id.clone(),
@@ -205,6 +210,7 @@ impl PlaylistDiagnosticCapture {
             decisions: Vec::new(),
             truehd_filtered_items: Vec::new(),
             provenance_writer,
+            audio_timing_writer,
         })
     }
 
@@ -624,7 +630,55 @@ impl PlaylistDiagnosticCapture {
                 capture.ac3_pcm_last.push_back(edge);
             }
         }
+        self.write_timing_row(
+            frame, item_index, frame_index, local_offset, local_pts, duration,
+            containing, pts_provenance.as_deref(), anchor_pes_index,
+            anchor_offset, anchor_unwrapped, anchor_delta,
+        )?;
         self.write_frame_event("trimmed_frame", frame, local_offset)
+    }
+
+    fn write_timing_row(
+        &mut self,
+        frame: &StreamFrame,
+        item_index: usize,
+        frame_index: usize,
+        local_offset: usize,
+        local_pts: i64,
+        duration: i64,
+        containing: Option<&crate::PesFrameAnchor>,
+        pts_provenance: Option<&str>,
+        anchor_pes_index: Option<usize>,
+        anchor_offset: Option<u64>,
+        anchor_unwrapped: Option<i64>,
+        anchor_delta: Option<i64>,
+    ) -> Result<()> {
+        let Some(writer) = self.audio_timing_writer.as_mut() else { return Ok(()); };
+        let codec = match frame.codec { StreamCodec::TrueHd => "TrueHD", StreamCodec::Ac3 => "AC-3" };
+        let item = &self.items[item_index];
+        let value = serde_json::json!({
+            "codec": codec,
+            "play_item_index": item.index,
+            "clip_id": item.clip_id,
+            "mpls_in_time_45khz": item.in_time_45khz,
+            "mpls_out_time_45khz": item.out_time_45khz,
+            "access_unit_index": frame_index,
+            "source_elementary_offset": local_offset,
+            "global_source_offset": frame.source_offset,
+            "byte_length": frame.compressed_bytes.len(),
+            "pts_90khz_subticks": local_pts,
+            "duration_90khz_subticks": duration,
+            "containing_pes_pts_90khz": containing.and_then(|anchor| anchor.pts_90khz),
+            "containing_pes_unwrapped_pts_90khz": containing.and_then(|anchor| anchor.pts_unwrapped_90khz),
+            "pts_provenance": pts_provenance,
+            "pts_anchor_pes_index": anchor_pes_index,
+            "pts_anchor_elementary_offset": anchor_offset,
+            "pts_anchor_unwrapped_90khz": anchor_unwrapped,
+            "pts_anchor_frame_delta": anchor_delta
+        });
+        serde_json::to_writer(&mut *writer, &value)?;
+        writer.write_all(b"\n")?;
+        Ok(())
     }
 
     fn observe_decision(&mut self, decision: &FrameSelectionDecision) -> Result<()> {
@@ -676,6 +730,9 @@ impl PlaylistDiagnosticCapture {
             self.item_captures[index].ac3_pcm_first = ac3_edges;
         }
         self.provenance_writer.flush().context("flushing audio source provenance report")?;
+        if let Some(writer) = self.audio_timing_writer.as_mut() {
+            writer.flush().context("flushing streamed audio timing rows")?;
+        }
         Ok(())
     }
 }
