@@ -276,19 +276,59 @@ where
     R: Read,
     F: for<'a> FnMut(PesEvent<'a>) -> Result<()>,
 {
-    demux_pid_with_events_with_schedule(reader, pid_schedule, pes_payload_prefix, play_item_boundary_offsets, callback)
+    demux_pid_with_events_for_playlist_and_transport_observer(
+        reader, pid_schedule, pes_payload_prefix, play_item_boundary_offsets, callback, |_, _| Ok(()),
+    )
+}
+
+/// Variant that also exposes each raw 188-byte TS or 192-byte M2TS packet
+/// during the same source traversal. The packet callback runs before PID filtering.
+pub fn demux_pid_with_events_for_playlist_and_transport_observer<R, F, T>(
+    reader: R,
+    pid_schedule: &[(u64, u16)],
+    pes_payload_prefix: usize,
+    play_item_boundary_offsets: &[u64],
+    callback: F,
+    on_transport_packet: T,
+) -> Result<DemuxReport>
+where
+    R: Read,
+    F: for<'a> FnMut(PesEvent<'a>) -> Result<()>,
+    T: FnMut(u64, &[u8]) -> Result<()>,
+{
+    demux_pid_with_events_with_schedule_and_transport_observer(
+        reader, pid_schedule, pes_payload_prefix, play_item_boundary_offsets, callback, on_transport_packet,
+    )
 }
 
 fn demux_pid_with_events_with_schedule<R, F>(
+    reader: R,
+    pid_schedule: &[(u64, u16)],
+    pes_payload_prefix: usize,
+    play_item_boundary_offsets: &[u64],
+    callback: F,
+) -> Result<DemuxReport>
+where
+    R: Read,
+    F: for<'a> FnMut(PesEvent<'a>) -> Result<()>,
+{
+    demux_pid_with_events_with_schedule_and_transport_observer(
+        reader, pid_schedule, pes_payload_prefix, play_item_boundary_offsets, callback, |_, _| Ok(()),
+    )
+}
+
+fn demux_pid_with_events_with_schedule_and_transport_observer<R, F, T>(
     mut reader: R,
     pid_schedule: &[(u64, u16)],
     pes_payload_prefix: usize,
     play_item_boundary_offsets: &[u64],
     mut callback: F,
+    mut on_transport_packet: T,
 ) -> Result<DemuxReport>
 where
     R: Read,
     F: for<'a> FnMut(PesEvent<'a>) -> Result<()>,
+    T: FnMut(u64, &[u8]) -> Result<()>,
 {
     ensure!(!pid_schedule.is_empty(), "playlist PID schedule is empty");
     ensure!(pid_schedule[0].0 == 0, "playlist PID schedule must start at logical offset zero");
@@ -357,6 +397,7 @@ where
             }
             next_play_item_boundary += 1;
         }
+        on_transport_packet(packet_start, &packet)?;
         let ts = &packet[sync_offset..sync_offset + 188];
         ensure!(ts[0] == 0x47, "TS sync byte missing at packet {packet_index}");
         let tei = ts[1] & 0x80 != 0;
