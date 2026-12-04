@@ -411,6 +411,12 @@ mod tests {
         assert_eq!(payloads.iter().map(|entry| entry.3.as_slice()).flatten().copied().collect::<Vec<_>>(), elementary);
         assert_eq!(payloads[0].2, 1);
         assert_eq!(payloads[1].2, 2);
+        // Packet 1 contributes four remaining PES-header bytes before its
+        // elementary payload; the third packet starts payload at its TS
+        // payload offset without any PES-header adjustment.
+        assert_eq!(payloads[0].source.payload_offset_in_packet, 8);
+        assert_eq!(payloads[1].source.payload_offset_in_packet, 4);
+        assert_eq!(payloads[0].source.packet_size, 188);
         assert_eq!(ends, vec![(0, elementary.len() as u64)]);
         assert_eq!(report.pes_packets, 1);
         assert_eq!(report.elementary_bytes, elementary.len() as u64);
