@@ -24,6 +24,7 @@ pub mod mkv_timecodes;
 pub mod video_timing;
 pub mod av_timing;
 pub mod native_video;
+pub mod video_stream;
 pub mod truehd_repair;
 pub mod truehd_internal_timing;
 pub mod fragment_extract;
