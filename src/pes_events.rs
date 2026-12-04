@@ -399,7 +399,7 @@ mod tests {
                     starts.push((index, elementary_offset, source.packet_index));
                 }
                 PesEvent::Payload { index, elementary_offset, bytes, source, .. } => {
-                    payloads.push((index, elementary_offset, source.packet_index, bytes.to_vec()));
+                    payloads.push((index, elementary_offset, source.packet_index, source.payload_offset_in_packet, source.packet_size, bytes.to_vec()));
                 }
                 PesEvent::End { index, elementary_end } => ends.push((index, elementary_end)),
                 PesEvent::UnanchoredPayload { .. } => panic!("unexpected unanchored payload"),
@@ -408,15 +408,15 @@ mod tests {
         }).unwrap();
 
         assert_eq!(starts, vec![(0, 0, 0)]);
-        assert_eq!(payloads.iter().map(|entry| entry.3.as_slice()).flatten().copied().collect::<Vec<_>>(), elementary);
+        assert_eq!(payloads.iter().map(|entry| entry.5.as_slice()).flatten().copied().collect::<Vec<_>>(), elementary);
         assert_eq!(payloads[0].2, 1);
         assert_eq!(payloads[1].2, 2);
         // Packet 1 contributes four remaining PES-header bytes before its
         // elementary payload; the third packet starts payload at its TS
         // payload offset without any PES-header adjustment.
-        assert_eq!(payloads[0].source.payload_offset_in_packet, 8);
-        assert_eq!(payloads[1].source.payload_offset_in_packet, 4);
-        assert_eq!(payloads[0].source.packet_size, 188);
+        assert_eq!(payloads[0].3, 8);
+        assert_eq!(payloads[1].3, 4);
+        assert_eq!(payloads[0].4, 188);
         assert_eq!(ends, vec![(0, elementary.len() as u64)]);
         assert_eq!(report.pes_packets, 1);
         assert_eq!(report.elementary_bytes, elementary.len() as u64);
