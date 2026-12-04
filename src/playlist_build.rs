@@ -1718,6 +1718,13 @@ pub fn build_playlist_candidates(
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlayItemTrueHdExtractorErrorDiagnostic {
+    pub play_item_index: usize,
+    pub clip_id: String,
+    pub event: crate::mixed_split::TrueHdExtractorErrorEvent,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlaylistTimingReport {
     pub play_item_count: usize,
     pub truehd_access_unit_count: usize,
@@ -1728,6 +1735,8 @@ pub struct PlaylistTimingReport {
     pub ac3_branch_timing_json: String,
     pub ac3_branch_timing_csv: String,
     pub truehd_extractor_errors: usize,
+    pub truehd_extractor_error_events: Vec<PlayItemTrueHdExtractorErrorDiagnostic>,
+    pub truehd_extractor_error_events_omitted: usize,
     pub truehd_parse_errors: usize,
     pub truehd_decode_errors: usize,
     pub pusi_prefix_play_items: Vec<PusiPrefixPlayItemDiagnostic>,
@@ -1856,6 +1865,8 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
     let mut truehd_access_unit_count = 0usize;
     let mut ac3_frame_count = 0usize;
     let mut truehd_extractor_errors = 0usize;
+    let mut truehd_extractor_error_events = Vec::new();
+    let mut truehd_extractor_error_events_omitted = 0usize;
     let mut truehd_parse_errors = 0usize;
     let mut truehd_decode_errors = 0usize;
 
@@ -2002,6 +2013,14 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
             last_truehd_au_source_offset: prefix_aus.last().map(|au| au.offset),
         });
         truehd_extractor_errors += split.report.extractor_errors;
+        truehd_extractor_error_events_omitted += split.report.extractor_error_events_omitted;
+        truehd_extractor_error_events.extend(split.report.extractor_error_events.iter().cloned().map(|event| {
+            PlayItemTrueHdExtractorErrorDiagnostic {
+                play_item_index: item.index,
+                clip_id: item.clip_id.clone(),
+                event,
+            }
+        }));
         truehd_parse_errors += split.report.truehd_parse_errors;
         truehd_decode_errors += split.report.truehd_decode_errors;
 
