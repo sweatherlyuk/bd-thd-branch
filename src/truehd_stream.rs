@@ -213,6 +213,11 @@ impl TrueHdStreamProcessor {
                 frame_end <= self.summary.input_bytes,
                 "TrueHD extractor returned AU ending beyond supplied input"
             );
+            let initial_timestamp_prefix = frame_start == 16
+                && self.prefix_probe.as_slice().get(0) == Some(&0x01)
+                && self.prefix_probe.as_slice().get(1) == Some(&0x10)
+                && self.prefix_probe.as_slice().get(14) == Some(&0x80)
+                && self.prefix_probe.as_slice().get(15) == Some(&0x00);
             if self.summary.access_units == 0 && frame_start > 0 && !initial_timestamp_prefix {
                 if self.allow_unclassified_gaps {
                     self.summary.extractor_errors = self.summary.extractor_errors.saturating_add(1);
@@ -328,11 +333,6 @@ impl TrueHdStreamProcessor {
                     "TrueHD decoded sample length exceeds PCM buffer capacity"
                 );
             }
-            let initial_timestamp_prefix = frame_start == 16
-                && self.prefix_probe.as_slice().get(0) == Some(&0x01)
-                && self.prefix_probe.as_slice().get(1) == Some(&0x10)
-                && self.prefix_probe.as_slice().get(14) == Some(&0x80)
-                && self.prefix_probe.as_slice().get(15) == Some(&0x00);
             let view = TrueHdAccessUnit {
                 offset: frame_start,
                 bytes: &frame.data,
