@@ -3574,4 +3574,57 @@ mod ac3_pcm_duplicate_tests {
         let mut plan = initial_pcm_selection_plan(&[a.clone(), b.clone()]).unwrap();
         assert_eq!(apply_ac3_pcm_duplicate_selection(&[a, b], &edges, &mut plan).unwrap(), 0);
     }
+    #[test]
+    fn streamed_audio_timing_csv_uses_authoritative_drop_decisions() {
+        let directory = tempfile::tempdir().unwrap();
+        let streamed = directory.path().join("timing-rows.jsonl");
+        let output = directory.path().join("audio-timing.csv");
+        let rows = [
+            serde_json::json!({
+                "codec": "TrueHD", "play_item_index": 1, "clip_id": "00001",
+                "mpls_in_time_45khz": 0, "mpls_out_time_45khz": 45000,
+                "access_unit_index": 0, "source_elementary_offset": 16,
+                "global_source_offset": 116, "byte_length": 100,
+                "pts_90khz_subticks": 0, "duration_90khz_subticks": 100,
+                "containing_pes_pts_90khz": 0, "containing_pes_unwrapped_pts_90khz": 0,
+                "pts_provenance": "initial_timestamp_prefix",
+                "pts_anchor_pes_index": 0, "pts_anchor_elementary_offset": 0,
+                "pts_anchor_unwrapped_90khz": 0, "pts_anchor_frame_delta": 0
+            }),
+            serde_json::json!({
+                "codec": "AC-3", "play_item_index": 1, "clip_id": "00001",
+                "mpls_in_time_45khz": 0, "mpls_out_time_45khz": 45000,
+                "access_unit_index": 0, "source_elementary_offset": 200,
+                "global_source_offset": 200, "byte_length": 128,
+                "pts_90khz_subticks": 100, "duration_90khz_subticks": 100,
+                "containing_pes_pts_90khz": 0, "containing_pes_unwrapped_pts_90khz": 0,
+                "pts_provenance": "pes_payload_start",
+                "pts_anchor_pes_index": 1, "pts_anchor_elementary_offset": 200,
+                "pts_anchor_unwrapped_90khz": 0, "pts_anchor_frame_delta": 0
+            })
+        ];
+        let mut content = String::new();
+        for row in rows {
+            content.push_str(&serde_json::to_string(&row).unwrap());
+            content.push('\n');
+        }
+        fs::write(&streamed, content).unwrap();
+
+        let decisions = [FrameSelectionDecision {
+            codec: StreamCodec::TrueHd,
+            play_item_index: 1,
+            source_offset: 116,
+            disposition: FrameDisposition::Dropped,
+            reason: "drop_outgoing_minor_sync_duplicate",
+        }];
+        write_audio_timing_csv_from_stream(&output, &streamed, &decisions).unwrap();
+        let csv = fs::read_to_string(output).unwrap();
+        let lines = csv.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[1].starts_with("TrueHD,1,00001,"));
+        assert!(lines[1].ends_with(",false"));
+        assert!(lines[2].starts_with("AC-3,1,00001,"));
+        assert!(lines[2].ends_with(",true"));
+    }
+
 }
