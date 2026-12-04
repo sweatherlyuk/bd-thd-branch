@@ -6,7 +6,7 @@
 
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{cell::RefCell, fs, io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write}, path::Path, rc::Rc};
+use std::{cell::RefCell, collections::VecDeque, fs, io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write}, path::Path, rc::Rc};
 
 use crate::{
     ac3_timeline_from_frames, assemble_interleaved_track_to_writer, assemble_selected_track_to_writer, find_ac3_candidates,
@@ -116,6 +116,572 @@ fn ensure_selection_plans_match(
             codec, item_index + 1);
     }
     Ok(())
+}
+
+
+
+#[derive(Default)]
+struct PlaylistDiagnosticItemCapture {
+    truehd_all_frames: usize,
+    ac3_all_frames: usize,
+    truehd_timeline_frames: Vec<crate::audio_split::TrueHdTimelineFrame>,
+    truehd_ranges: Vec<crate::audio_split::TrueHdRange>,
+    truehd_pcm_first: Vec<TrueHdPcmFrameEdge>,
+    truehd_pcm_last: VecDeque<TrueHdPcmFrameEdge>,
+    ac3_candidates: Vec<crate::audio_split::Ac3Candidate>,
+    ac3_pcm_first: Vec<Ac3PcmFrameEdge>,
+    ac3_pcm_last: VecDeque<Ac3PcmFrameEdge>,
+}
+
+struct PlaylistDiagnosticCapture {
+    items: Vec<DiscPlayItemReport>,
+    source_ranges: Vec<(u64, u64)>,
+    playlist_bases: Vec<i128>,
+    elementary_bases: Vec<Option<u64>>,
+    active_pes_anchors: Vec<Option<crate::PesFrameAnchor>>,
+    truehd_anchor_ids: Vec<Option<u64>>,
+    truehd_anchor_frame_indices: Vec<Option<usize>>,
+    ac3_anchor_ids: Vec<Option<u64>>,
+    ac3_anchor_frame_indices: Vec<Option<usize>>,
+    pusi_prefix: Vec<PusiPrefixPlayItemDiagnostic>,
+    pusi_global_ranges: Vec<(Option<u64>, Option<u64>)>,
+    item_captures: Vec<PlaylistDiagnosticItemCapture>,
+    decisions: Vec<FrameSelectionDecision>,
+    provenance_writer: BufWriter<fs::File>,
+}
+
+impl PlaylistDiagnosticCapture {
+    fn new(items: &[DiscPlayItemReport], provenance_path: &Path) -> Result<Self> {
+        let mut source_ranges = Vec::with_capacity(items.len());
+        let mut playlist_bases = Vec::with_capacity(items.len());
+        let mut source_offset = 0u64;
+        let mut playlist_base = 0i128;
+        for item in items {
+            let source_len = fs::metadata(&item.stream_path)
+                .with_context(|| format!("reading source length for {}", item.stream_path))?
+                .len();
+            let source_end = source_offset.checked_add(source_len)
+                .context("playlist source byte range overflow")?;
+            source_ranges.push((source_offset, source_end));
+            source_offset = source_end;
+            playlist_bases.push(playlist_base);
+            playlist_base = playlist_base.checked_add(
+                i128::from(item.out_time_45khz - item.in_time_45khz)
+                    * 2 * i128::from(PTS_SUBTICKS_PER_TICK)
+            ).context("playlist diagnostic PTS base overflow")?;
+        }
+
+        let provenance_file = fs::File::create(provenance_path)
+            .with_context(|| format!("creating {}", provenance_path.display()))?;
+        let provenance_writer = BufWriter::new(provenance_file);
+        let pusi_prefix = items.iter().map(|item| PusiPrefixPlayItemDiagnostic {
+            play_item_index: item.index,
+            clip_id: item.clip_id.clone(),
+            pid: item.matched_truehd_pids.first().copied().unwrap_or_default(),
+            leading_unanchored_bytes: 0,
+            leading_unanchored_packets: 0,
+            elementary_start: None,
+            elementary_end: None,
+            truehd_access_units_overlapping_prefix: 0,
+            prefix_bytes_before_first_truehd_au: None,
+            first_truehd_au_source_offset: None,
+            last_truehd_au_source_offset: None,
+        }).collect();
+        let count = items.len();
+        Ok(Self {
+            items: items.to_vec(),
+            source_ranges,
+            playlist_bases,
+            elementary_bases: vec![None; count],
+            active_pes_anchors: vec![None; count],
+            truehd_anchor_ids: vec![None; count],
+            truehd_anchor_frame_indices: vec![None; count],
+            ac3_anchor_ids: vec![None; count],
+            ac3_anchor_frame_indices: vec![None; count],
+            pusi_prefix,
+            pusi_global_ranges: vec![(None, None); count],
+            item_captures: (0..count).map(|_| PlaylistDiagnosticItemCapture::default()).collect(),
+            decisions: Vec::new(),
+            provenance_writer,
+        })
+    }
+
+    fn item_for_packet(&self, packet_offset: u64) -> Option<usize> {
+        self.source_ranges.iter().position(|(start, end)|
+            packet_offset >= *start && packet_offset < *end
+        )
+    }
+
+    fn observe_payload(&mut self, packet_offset: u64, elementary_offset: u64) {
+        if let Some(index) = self.item_for_packet(packet_offset) {
+            self.elementary_bases[index].get_or_insert(elementary_offset);
+        }
+    }
+
+    fn observe_pes_event(&mut self, event: crate::PesEvent<'_>) -> Result<()> {
+        match event {
+            crate::PesEvent::Start { index, pts_90khz, pts_unwrapped_90khz, elementary_offset, source } => {
+                self.provenance_writer.write_all(
+                    serde_json::to_string(&serde_json::json!({
+                        "event": "pes_start", "pes_index": index, "pts_90khz": pts_90khz,
+                        "pts_unwrapped_90khz": pts_unwrapped_90khz,
+                        "elementary_offset": elementary_offset,
+                        "source": {
+                            "packet_index": source.packet_index,
+                            "packet_byte_offset": source.packet_byte_offset,
+                            "payload_offset_in_packet": source.payload_offset_in_packet,
+                            "packet_size": source.packet_size
+                        }
+                    }))?.as_bytes()
+                )?;
+                self.provenance_writer.write_all(b"\n")?;
+            }
+            crate::PesEvent::Payload {
+                index, pts_90khz, pts_unwrapped_90khz, pes_payload_start,
+                elementary_offset, bytes, source,
+            } => {
+                self.observe_payload(source.packet_byte_offset, elementary_offset);
+                if let Some(item_index) = self.item_for_packet(source.packet_byte_offset) {
+                    self.active_pes_anchors[item_index] = Some(crate::PesFrameAnchor {
+                        index,
+                        elementary_start: pes_payload_start,
+                        pts_90khz,
+                        pts_unwrapped_90khz,
+                    });
+                }
+                self.provenance_writer.write_all(
+                    serde_json::to_string(&serde_json::json!({
+                        "event": "pes_payload", "pes_index": index,
+                        "pts_90khz": pts_90khz, "pts_unwrapped_90khz": pts_unwrapped_90khz,
+                        "pes_payload_start": pes_payload_start, "elementary_offset": elementary_offset,
+                        "payload_length": bytes.len(),
+                        "source": {
+                            "packet_index": source.packet_index,
+                            "packet_byte_offset": source.packet_byte_offset,
+                            "payload_offset_in_packet": source.payload_offset_in_packet,
+                            "packet_size": source.packet_size
+                        }
+                    }))?.as_bytes()
+                )?;
+                self.provenance_writer.write_all(b"\n")?;
+            }
+            crate::PesEvent::End { index, elementary_end } => {
+                self.provenance_writer.write_all(
+                    serde_json::to_string(&serde_json::json!({
+                        "event": "pes_end", "pes_index": index, "elementary_end": elementary_end
+                    }))?.as_bytes()
+                )?;
+                self.provenance_writer.write_all(b"\n")?;
+            }
+            crate::PesEvent::UnanchoredPayload { elementary_offset, bytes, source, leading } => {
+                self.observe_payload(source.packet_byte_offset, elementary_offset);
+                if leading {
+                    if let Some(index) = self.item_for_packet(source.packet_byte_offset) {
+                        let row = &mut self.pusi_prefix[index];
+                        let range = &mut self.pusi_global_ranges[index];
+                        row.leading_unanchored_bytes = row.leading_unanchored_bytes.saturating_add(bytes.len());
+                        row.leading_unanchored_packets = row.leading_unanchored_packets.saturating_add(1);
+                        range.0.get_or_insert(elementary_offset);
+                        range.1 = Some(elementary_offset.saturating_add(bytes.len() as u64));
+                    }
+                }
+                self.provenance_writer.write_all(
+                    serde_json::to_string(&serde_json::json!({
+                        "event": "unanchored_payload", "elementary_offset": elementary_offset,
+                        "payload_length": bytes.len(), "leading_for_play_item": leading,
+                        "source": {
+                            "packet_index": source.packet_index,
+                            "packet_byte_offset": source.packet_byte_offset,
+                            "payload_offset_in_packet": source.payload_offset_in_packet,
+                            "packet_size": source.packet_size
+                        }
+                    }))?.as_bytes()
+                )?;
+                self.provenance_writer.write_all(b"\n")?;
+            }
+        }
+        Ok(())
+    }
+
+    fn local_offset(&mut self, frame: &StreamFrame) -> Result<(usize, usize)> {
+        let index = frame.play_item_index.checked_sub(1)
+            .context("diagnostic frame has a non-one-based PlayItem index")?;
+        let item = self.items.get(index).context("diagnostic frame references unknown PlayItem")?;
+        ensure!(item.index == frame.play_item_index, "diagnostic frame PlayItem identity mismatch");
+        let base = *self.elementary_bases[index].get_or_insert(frame.provenance.elementary_start);
+        let local = frame.provenance.elementary_start.checked_sub(base)
+            .context("frame starts before its PlayItem elementary-stream base")?;
+        Ok((index, usize::try_from(local).context("PlayItem-local elementary offset exceeds usize")?))
+    }
+
+    fn local_pts(&self, item_index: usize, frame: &StreamFrame) -> Result<i64> {
+        let playlist_pts = frame.pts_90khz_subticks
+            .context("observed diagnostic frame has no mapped playlist PTS")?;
+        let in_pts = i128::from(self.items[item_index].in_time_45khz)
+            * 2 * i128::from(PTS_SUBTICKS_PER_TICK);
+        i64::try_from(i128::from(playlist_pts) - self.playlist_bases[item_index] + in_pts)
+            .context("PlayItem-local diagnostic PTS exceeds signed 64-bit range")
+    }
+
+    fn anchor_fields(&mut self, item_index: usize, frame_index: usize, frame: &StreamFrame)
+        -> (Option<String>, Option<usize>, Option<u64>, Option<i64>, Option<i64>)
+    {
+        let active = self.active_pes_anchors[item_index].clone()
+            .filter(|anchor| anchor.elementary_start <= frame.provenance.elementary_start);
+        let is_truehd = frame.codec == StreamCodec::TrueHd;
+        let (last_id, last_frame) = if is_truehd {
+            (&mut self.truehd_anchor_ids[item_index], &mut self.truehd_anchor_frame_indices[item_index])
+        } else {
+            (&mut self.ac3_anchor_ids[item_index], &mut self.ac3_anchor_frame_indices[item_index])
+        };
+        if let Some(anchor) = active.as_ref() {
+            if *last_id != Some(anchor.index) {
+                *last_id = Some(anchor.index);
+                *last_frame = Some(frame_index);
+            }
+        }
+        let anchor = active;
+        let provenance = if frame.provenance.exact_pes_start_anchor().is_some() {
+            Some("pes_payload_start".to_owned())
+        } else if anchor.is_some() {
+            Some("forward_propagated_from_anchor".to_owned())
+        } else {
+            None
+        };
+        let local_anchor = anchor.as_ref().and_then(|value|
+            self.elementary_bases[item_index]
+                .and_then(|base| value.elementary_start.checked_sub(base))
+        );
+        let delta = last_frame.as_ref().and_then(|value| value.map(|anchor_index|
+            frame_index.saturating_sub(anchor_index) as i64
+        ));
+        (
+            provenance,
+            anchor.as_ref().map(|value| value.index as usize),
+            local_anchor,
+            anchor.as_ref().and_then(|value| value.pts_unwrapped_90khz),
+            delta,
+        )
+    }
+
+    fn pcm_truehd(pcm: &crate::PcmFrame) -> Result<Vec<[i32; 16]>> {
+        ensure!(pcm.channel_count > 0 && pcm.channel_count <= 16,
+            "TrueHD diagnostic PCM channel count is outside 1..=16");
+        ensure!(pcm.samples.len() % pcm.channel_count == 0,
+            "TrueHD diagnostic PCM is not sample aligned");
+        let mut samples = Vec::with_capacity(pcm.samples.len() / pcm.channel_count);
+        for values in pcm.samples.chunks_exact(pcm.channel_count) {
+            let mut sample = [0i32; 16];
+            for (channel, value) in values.iter().enumerate() {
+                ensure!(value.is_finite() && value.fract() == 0.0
+                    && *value >= i32::MIN as f64 && *value <= i32::MAX as f64,
+                    "TrueHD observer PCM value cannot be represented losslessly as i32");
+                sample[channel] = *value as i32;
+            }
+            samples.push(sample);
+        }
+        Ok(samples)
+    }
+
+    fn pcm_local_stats(samples: &[[i32; 16]], channels: usize) -> (Option<i64>, Option<u64>, usize) {
+        let mut peak = 0i64;
+        let mut sum_squares = 0u64;
+        let mut count = 0usize;
+        for pair in samples.windows(2) {
+            for channel in 0..channels.min(16) {
+                let delta = i64::from(pair[1][channel]) - i64::from(pair[0][channel]);
+                peak = peak.max(delta.saturating_abs());
+                let square = (delta as i128 * delta as i128).min(i128::from(u64::MAX)) as u64;
+                sum_squares = sum_squares.saturating_add(square);
+                count += 1;
+            }
+        }
+        if count == 0 { (None, None, 0) } else { (Some(peak), Some(sum_squares), count) }
+    }
+
+    fn truehd_edge(frame: &StreamFrame, source_offset: u64) -> Result<TrueHdPcmFrameEdge> {
+        let samples = frame.pcm.as_ref().map(Self::pcm_truehd).transpose()?;
+        let channel_count = frame.pcm.as_ref().map(|pcm| pcm.channel_count);
+        let sample_rate_hz = frame.pcm.as_ref().map(|pcm| pcm.sample_rate_hz);
+        let first_sample = samples.as_ref().and_then(|values| values.first().copied());
+        let last_sample = samples.as_ref().and_then(|values| values.last().copied());
+        let (head_peak, head_sum, head_count) = samples.as_ref().map(|values| {
+            Self::pcm_local_stats(&values[..values.len().min(16)], channel_count.unwrap_or(0))
+        }).unwrap_or((None, None, 0));
+        let (tail_peak, tail_sum, tail_count) = samples.as_ref().map(|values| {
+            let start = values.len().saturating_sub(16);
+            Self::pcm_local_stats(&values[start..], channel_count.unwrap_or(0))
+        }).unwrap_or((None, None, 0));
+        Ok(TrueHdPcmFrameEdge {
+            source_offset,
+            sample_rate_hz,
+            channel_count,
+            first_sample,
+            last_sample,
+            head_local_peak_abs_delta: head_peak,
+            head_local_sum_squares: head_sum,
+            head_local_delta_count: head_count,
+            tail_local_peak_abs_delta: tail_peak,
+            tail_local_sum_squares: tail_sum,
+            tail_local_delta_count: tail_count,
+            pcm_samples: samples,
+        })
+    }
+
+    fn ac3_edge(frame: &StreamFrame, source_offset: u64) -> Ac3PcmFrameEdge {
+        let (sample_rate_hz, channel_count, pcm_channels) = if let Some(pcm) = frame.pcm.as_ref() {
+            let mut channels = vec![Vec::with_capacity(pcm.samples.len() / pcm.channel_count); pcm.channel_count];
+            for sample in pcm.samples.chunks_exact(pcm.channel_count) {
+                for (channel, value) in sample.iter().enumerate() {
+                    channels[channel].push(*value as f32);
+                }
+            }
+            (pcm.sample_rate_hz, pcm.channel_count, channels)
+        } else {
+            (frame.ac3_header.map(|header| header.sample_rate_hz).unwrap_or(0), 0, Vec::new())
+        };
+        Ac3PcmFrameEdge {
+            source_offset,
+            sample_rate_hz,
+            channel_count,
+            frame_complete: frame.ac3_frame_complete.unwrap_or(false),
+            crc1_valid: frame.ac3_crc1_valid,
+            crc2_valid: frame.ac3_crc2_valid,
+            pcm_channels,
+            decode_error: frame.pcm_decode_error.clone(),
+        }
+    }
+
+    fn write_frame_event(&mut self, stage: &str, frame: &StreamFrame, local_offset: usize) -> Result<()> {
+        let codec = match frame.codec { StreamCodec::TrueHd => "TrueHD", StreamCodec::Ac3 => "AC-3" };
+        let value = serde_json::json!({
+            "event": stage,
+            "codec": codec,
+            "play_item_index": frame.play_item_index,
+            "clip_id": frame.clip_id,
+            "source_offset": local_offset,
+            "byte_length": frame.compressed_bytes.len(),
+            "playlist_pts_90khz_subticks": frame.pts_90khz_subticks,
+            "duration_90khz_subticks": frame.duration_90khz_subticks,
+            "truehd_major_sync": frame.major_sync,
+            "truehd_input_timing_16": frame.truehd_input_timing_16,
+            "truehd_restart_output_timings": frame.truehd_restart_output_timings,
+            "parser_branch_advance_samples": frame.parser_branch_advance_samples,
+            "parser_branch_valid": frame.parser_branch_valid,
+            "parser_branch_failed_conditions": frame.parser_branch_failed_conditions,
+            "ac3_frame_complete": frame.ac3_frame_complete,
+            "ac3_crc1_valid": frame.ac3_crc1_valid,
+            "ac3_crc2_valid": frame.ac3_crc2_valid,
+            "pcm_decode_error": frame.pcm_decode_error,
+            "provenance": frame.provenance
+        });
+        serde_json::to_writer(&mut self.provenance_writer, &value)?;
+        self.provenance_writer.write_all(b"\n")?;
+        Ok(())
+    }
+
+    fn observe_frame(&mut self, frame: &StreamFrame) -> Result<()> {
+        let (item_index, local_offset) = self.local_offset(frame)?;
+        let frame_index = match frame.codec {
+            StreamCodec::TrueHd => self.item_captures[item_index].truehd_all_frames,
+            StreamCodec::Ac3 => self.item_captures[item_index].ac3_all_frames,
+        };
+        let (pts_provenance, anchor_pes_index, anchor_offset, anchor_unwrapped, anchor_delta) =
+            self.anchor_fields(item_index, frame_index, frame);
+
+        let prefix_range = self.pusi_global_ranges[item_index];
+        if frame.codec == StreamCodec::TrueHd {
+            let item = &self.items[item_index];
+            let pcm = frame.pcm.as_ref();
+            let edge = Self::truehd_edge(frame, local_offset as u64)?;
+            let containing = frame.provenance.pes_anchors.first();
+            let local_pts = self.local_pts(item_index, frame)?;
+            self.item_captures[item_index].truehd_ranges.push(crate::audio_split::TrueHdRange {
+                offset: local_offset,
+                length: frame.compressed_bytes.len(),
+                major_sync: frame.major_sync.unwrap_or(false),
+                input_timing_16: frame.truehd_input_timing_16,
+                restart_output_timings: frame.truehd_restart_output_timings.clone(),
+                parser_branch_advance_samples: frame.parser_branch_advance_samples,
+                parser_branch_valid: frame.parser_branch_valid,
+                parser_branch_failed_conditions: frame.parser_branch_failed_conditions.clone(),
+                containing_pes_pts_90khz: containing.and_then(|value| value.pts_90khz),
+                containing_pes_unwrapped_pts_90khz: containing.and_then(|value| value.pts_unwrapped_90khz),
+                decoded_samples: pcm.map(|value| value.samples.len() / value.channel_count),
+                sample_rate_hz: pcm.map(|value| value.sample_rate_hz),
+                presentation_sample_start: None,
+                pts_90khz_subticks: Some(local_pts),
+                duration_90khz_subticks: frame.duration_90khz_subticks,
+                pts_provenance,
+                pts_anchor_pes_index,
+                pts_anchor_elementary_offset: anchor_offset,
+                pts_anchor_unwrapped_90khz: anchor_unwrapped,
+                pts_anchor_frame_delta: anchor_delta,
+                pcm_first_sample: edge.first_sample,
+                pcm_last_sample: edge.last_sample,
+                pcm_head_local_peak_abs_delta: edge.head_local_peak_abs_delta,
+                pcm_head_local_sum_squares: edge.head_local_sum_squares,
+                pcm_head_local_delta_count: edge.head_local_delta_count,
+                pcm_tail_local_peak_abs_delta: edge.tail_local_peak_abs_delta,
+                pcm_tail_local_sum_squares: edge.tail_local_sum_squares,
+                pcm_tail_local_delta_count: edge.tail_local_delta_count,
+                pcm_channel_count: edge.channel_count,
+            });
+            self.item_captures[item_index].truehd_all_frames += 1;
+
+            if let (Some(prefix_start), Some(prefix_end)) = prefix_range {
+                let frame_start = frame.provenance.elementary_start;
+                let frame_end = frame.provenance.elementary_end;
+                if frame_start < prefix_end && frame_end > prefix_start {
+                    let row = &mut self.pusi_prefix[item_index];
+                    row.truehd_access_units_overlapping_prefix =
+                        row.truehd_access_units_overlapping_prefix.saturating_add(1);
+                    row.last_truehd_au_source_offset = Some(local_offset);
+                }
+            }
+            if self.pusi_prefix[item_index].first_truehd_au_source_offset.is_none() {
+                self.pusi_prefix[item_index].first_truehd_au_source_offset = Some(local_offset);
+                if let Some((Some(prefix_start), _)) = self.pusi_global_ranges.get(item_index).copied() {
+                    let base = self.elementary_bases[item_index].unwrap_or(prefix_start);
+                    let local_prefix_start = prefix_start.saturating_sub(base);
+                    self.pusi_prefix[item_index].prefix_bytes_before_first_truehd_au =
+                        Some(local_offset.saturating_sub(local_prefix_start as usize));
+                }
+            }
+        } else {
+            self.item_captures[item_index].ac3_all_frames += 1;
+        }
+        self.write_frame_event("candidate_frame", frame, local_offset)
+    }
+
+    fn observe_trimmed_frame(&mut self, frame: &StreamFrame) -> Result<()> {
+        let (item_index, local_offset) = self.local_offset(frame)?;
+        let frame_index = match frame.codec {
+            StreamCodec::TrueHd => self.item_captures[item_index].truehd_timeline_frames.len(),
+            StreamCodec::Ac3 => self.item_captures[item_index].ac3_candidates.len(),
+        };
+        let (pts_provenance, anchor_pes_index, anchor_offset, anchor_unwrapped, anchor_delta) =
+            self.anchor_fields(item_index, frame_index, frame);
+        let local_pts = self.local_pts(item_index, frame)?;
+        let duration = frame.duration_90khz_subticks
+            .context("trimmed diagnostic frame has no decoded/header-derived duration")?;
+        let containing = frame.provenance.pes_anchors.first();
+
+        match frame.codec {
+            StreamCodec::TrueHd => {
+                self.item_captures[item_index].truehd_timeline_frames.push(
+                    crate::audio_split::TrueHdTimelineFrame {
+                        offset: local_offset,
+                        length: frame.compressed_bytes.len(),
+                        major_sync: frame.major_sync.unwrap_or(false),
+                        containing_pes_pts_90khz: containing.and_then(|value| value.pts_90khz),
+                        containing_pes_unwrapped_pts_90khz: containing.and_then(|value| value.pts_unwrapped_90khz),
+                        pts_90khz_subticks: Some(local_pts),
+                        duration_90khz_subticks: Some(duration),
+                        pts_provenance,
+                        pts_anchor_pes_index,
+                        pts_anchor_elementary_offset: anchor_offset,
+                        pts_anchor_unwrapped_90khz: anchor_unwrapped,
+                        pts_anchor_frame_delta: anchor_delta,
+                    }
+                );
+                let edge = Self::truehd_edge(frame, local_offset as u64)?;
+                let capture = &mut self.item_captures[item_index];
+                if frame_index < 2 { capture.truehd_pcm_first.push(edge.clone()); }
+                if capture.truehd_pcm_last.len() == 2 { capture.truehd_pcm_last.pop_front(); }
+                capture.truehd_pcm_last.push_back(edge);
+            }
+            StreamCodec::Ac3 => {
+                let header = frame.ac3_header.context("AC-3 observer frame has no parsed header")?;
+                self.item_captures[item_index].ac3_candidates.push(crate::audio_split::Ac3Candidate {
+                    offset: local_offset,
+                    header,
+                    complete: frame.ac3_frame_complete.unwrap_or(false),
+                    crc1_valid: frame.ac3_crc1_valid,
+                    crc2_valid: frame.ac3_crc2_valid,
+                    containing_pes_pts_90khz: containing.and_then(|value| value.pts_90khz),
+                    containing_pes_unwrapped_pts_90khz: containing.and_then(|value| value.pts_unwrapped_90khz),
+                    pts_90khz_subticks: Some(local_pts),
+                    duration_90khz_subticks: Some(duration),
+                });
+                let edge = Self::ac3_edge(frame, local_offset as u64);
+                let capture = &mut self.item_captures[item_index];
+                if frame_index < 2 { capture.ac3_pcm_first.push(edge.clone()); }
+                if capture.ac3_pcm_last.len() == 2 { capture.ac3_pcm_last.pop_front(); }
+                capture.ac3_pcm_last.push_back(edge);
+            }
+        }
+        self.write_frame_event("trimmed_frame", frame, local_offset)
+    }
+
+    fn observe_decision(&mut self, decision: &FrameSelectionDecision) -> Result<()> {
+        self.decisions.push(decision.clone());
+        let codec = match decision.codec { StreamCodec::TrueHd => "TrueHD", StreamCodec::Ac3 => "AC-3" };
+        let disposition = match decision.disposition {
+            FrameDisposition::Kept => "kept",
+            FrameDisposition::Dropped => "dropped",
+        };
+        let value = serde_json::json!({
+            "event": "selection_decision",
+            "codec": codec,
+            "play_item_index": decision.play_item_index,
+            "source_offset": decision.source_offset,
+            "disposition": disposition,
+            "reason": decision.reason
+        });
+        serde_json::to_writer(&mut self.provenance_writer, &value)?;
+        self.provenance_writer.write_all(b"\n")?;
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        for index in 0..self.items.len() {
+            let base = self.elementary_bases[index].unwrap_or(0);
+            let (prefix_start, prefix_end) = self.pusi_global_ranges[index];
+            if let Some(start) = prefix_start {
+                self.pusi_prefix[index].elementary_start = Some(start.saturating_sub(base));
+            }
+            if let Some(end) = prefix_end {
+                self.pusi_prefix[index].elementary_end = Some(end.saturating_sub(base));
+            }
+            let mut truehd_edges = std::mem::take(&mut self.item_captures[index].truehd_pcm_first);
+            for edge in self.item_captures[index].truehd_pcm_last.drain(..) {
+                if !truehd_edges.iter().any(|existing| existing.source_offset == edge.source_offset) {
+                    truehd_edges.push(edge);
+                }
+            }
+            truehd_edges.sort_by_key(|edge| edge.source_offset);
+            self.item_captures[index].truehd_pcm_first = truehd_edges;
+
+            let mut ac3_edges = std::mem::take(&mut self.item_captures[index].ac3_pcm_first);
+            for edge in self.item_captures[index].ac3_pcm_last.drain(..) {
+                if !ac3_edges.iter().any(|existing| existing.source_offset == edge.source_offset) {
+                    ac3_edges.push(edge);
+                }
+            }
+            ac3_edges.sort_by_key(|edge| edge.source_offset);
+            self.item_captures[index].ac3_pcm_first = ac3_edges;
+        }
+        self.provenance_writer.flush().context("flushing audio source provenance report")?;
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct PlaylistDiagnosticObserver(Rc<RefCell<PlaylistDiagnosticCapture>>);
+
+impl PlaylistFrameObserver for PlaylistDiagnosticObserver {
+    fn on_frame(&mut self, frame: &StreamFrame) -> Result<()> {
+        self.0.borrow_mut().observe_frame(frame)
+    }
+
+    fn on_trimmed_frame(&mut self, frame: &StreamFrame) -> Result<()> {
+        self.0.borrow_mut().observe_trimmed_frame(frame)
+    }
+
+    fn on_selection_decision(&mut self, decision: &FrameSelectionDecision) -> Result<()> {
+        self.0.borrow_mut().observe_decision(decision)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
