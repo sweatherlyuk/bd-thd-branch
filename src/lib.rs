@@ -806,6 +806,10 @@ pub struct LeadingUnanchoredPacket {
 pub struct DemuxReport {
     pub pid: u16,
     pub packet_size: usize,
+    /// Physical source-file transitions in the input stream, expressed as
+    /// logical transport-stream byte offsets. Empty for non-segmented readers.
+    #[serde(default)]
+    pub source_segment_boundaries: Vec<crate::segmented_reader::SegmentBoundary>,
     pub pes_packets: u64,
     pub elementary_bytes: u64,
     pub continuity_errors: u64,
@@ -882,7 +886,7 @@ pub fn demux_pid_to_writer<R: Read, W: Write>(mut reader: R, pid: u16, pes_paylo
     let mut current_pes = Vec::new();
     let mut current_pts = None;
     let mut report = DemuxReport {
-        pid, packet_size, pes_packets: 0, elementary_bytes: 0, continuity_errors: 0, transport_errors: 0, demux_error: None,
+        pid, packet_size, source_segment_boundaries: Vec::new(), pes_packets: 0, elementary_bytes: 0, continuity_errors: 0, transport_errors: 0, demux_error: None,
         leading_unanchored_bytes: 0, leading_unanchored_packets: 0, leading_unanchored_elementary_start: None,
         leading_unanchored_elementary_end: None, leading_unanchored_packet_details: Vec::new(),
         continuation_unanchored_bytes: 0, continuation_unanchored_packets: 0,
@@ -1032,7 +1036,7 @@ impl<'a> MultiPidDemuxState<'a> {
         Self {
             output,
             report: DemuxReport {
-                pid, packet_size: 0, pes_packets: 0, elementary_bytes: 0,
+                pid, packet_size: 0, source_segment_boundaries: Vec::new(), pes_packets: 0, elementary_bytes: 0,
                 continuity_errors: 0, transport_errors: 0, demux_error: None,
                 leading_unanchored_bytes: 0, leading_unanchored_packets: 0,
                 leading_unanchored_elementary_start: None,
