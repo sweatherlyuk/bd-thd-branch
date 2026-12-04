@@ -2669,6 +2669,10 @@ pub struct PlaylistTimingReport {
     pub pusi_prefix_json: String,
     pub pusi_prefix_csv: String,
     pub frame_provenance_json: String,
+    /// Complete MPLS-trimmed video frame count; absent if any PlayItem lacks complete picture timing.
+    pub video_frame_count: Option<usize>,
+    /// Coded-picture access units with exact PES PTS anchors inside MPLS IN/OUT ranges.
+    pub video_timestamp_anchored_picture_count: usize,
     pub video_timing_json: String,
     pub video_timing_boundaries_csv: String,
     pub video_timing_pes_csv: String,
@@ -2983,6 +2987,16 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
     }
 
     let video_timing = video_timing_stream.finish()?;
+    let video_frame_count = if video_timing.play_items.iter().all(|item| item.selected_picture_count.is_some()) {
+        Some(video_timing.play_items.iter()
+            .map(|item| item.selected_picture_count.unwrap_or(0))
+            .sum())
+    } else {
+        None
+    };
+    let video_timestamp_anchored_picture_count = video_timing.play_items.iter()
+        .map(|item| item.selected_timestamp_anchored_access_unit_count.unwrap_or(0))
+        .sum();
     crate::write_json(&video_timing, &video_timing_json_path)?;
     crate::video_timing::write_boundaries_csv(&video_timing, &video_timing_csv_path)?;
 
@@ -3212,6 +3226,8 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
         pusi_prefix_json: pusi_prefix_json_path.display().to_string(),
         pusi_prefix_csv: pusi_prefix_csv_path.display().to_string(),
         frame_provenance_json: frame_provenance_json_path.display().to_string(),
+        video_frame_count,
+        video_timestamp_anchored_picture_count,
         video_timing_json: video_timing_json_path.display().to_string(),
         video_timing_boundaries_csv: video_timing_csv_path.display().to_string(),
         video_timing_pes_csv: video_timing_pes_csv_path.display().to_string(),
