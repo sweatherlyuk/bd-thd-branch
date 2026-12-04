@@ -990,6 +990,7 @@ mod tests {
     #[derive(Clone, Default)]
     struct RecordingObserver {
         frames: Rc<RefCell<Vec<(usize, u64, usize)>>>,
+        trimmed: Rc<RefCell<Vec<(usize, u64)>>>,
         decisions: Rc<RefCell<Vec<(u64, FrameDisposition, String)>>>,
     }
 
@@ -1000,6 +1001,11 @@ mod tests {
                 frame.source_offset,
                 frame.compressed_bytes.len(),
             ));
+            Ok(())
+        }
+
+        fn on_trimmed_frame(&mut self, frame: &StreamFrame) -> Result<()> {
+            self.trimmed.borrow_mut().push((frame.play_item_index, frame.source_offset));
             Ok(())
         }
 
@@ -1040,9 +1046,12 @@ mod tests {
         let sink = writer.into_inner().unwrap();
 
         let frames = observed.frames.borrow();
+        let trimmed = observed.trimmed.borrow();
         let decisions = observed.decisions.borrow();
         assert_eq!(frames.len(), 24, "observer sees all mapped candidates, including OUT-window frames");
         assert!(frames.iter().any(|(item, offset, _)| *item == 1 && *offset == 10_022));
+        assert_eq!(trimmed.len(), 22, "trimmed observer excludes both OUT-window candidates");
+        assert!(trimmed.iter().all(|(_, offset)| *offset != 10_022));
         assert_eq!(decisions.len(), 22, "each of the 22 in-window frames receives one selector decision");
         assert!(decisions.iter().any(|(_, disposition, reason)|
             *disposition == FrameDisposition::Dropped
