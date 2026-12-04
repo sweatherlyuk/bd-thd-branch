@@ -339,6 +339,9 @@ where
                 active_pid = next_pid;
                 last_cc = None;
             }
+            // PTS is clip-local even when the selected PID happens to remain
+            // numerically identical across the PlayItem transition.
+            previous_pts = None;
         }
         while let Some(boundary) = play_item_boundary_offsets.get(next_play_item_boundary) {
             if *boundary > packet_start {
@@ -400,11 +403,16 @@ where
                     if pes.started && reported_pes_index != Some(pes.index) {
                         report.pes_segments.push(PesSegment {
                             elementary_start: pes.elementary_start, elementary_end: report.elementary_bytes,
-                            pts_90khz: pes.pts, unwrapped_pts_90khz: None,
+                            pts_90khz: pes.pts, unwrapped_pts_90khz: pes.pts_unwrapped,
                         });
                         report.pes_packets += 1;
                         reported_pes_index = Some(pes.index);
-                        if let Some(pts) = pes.pts { report.pts_90khz.push(pts); }
+                        if let Some(pts) = pes.pts {
+                            report.pts_90khz.push(pts);
+                            report.unwrapped_pts_90khz.push(
+                                pes.pts_unwrapped.context("PES PTS has no unwrapped value")?,
+                            );
+                        }
                     } else if pes.started {
                         if let Some(segment) = report.pes_segments.last_mut() {
                             segment.elementary_end = report.elementary_bytes;
@@ -463,14 +471,6 @@ where
     finish_pes(&mut current, report.elementary_bytes, &mut callback)?;
     if let Some(segment) = report.pes_segments.last_mut() {
         segment.elementary_end = report.elementary_bytes;
-    }
-    report.unwrapped_pts_90khz = crate::timing::unwrap_pts_33(&report.pts_90khz)?;
-    let mut index = 0usize;
-    for segment in &mut report.pes_segments {
-        if segment.pts_90khz.is_some() {
-            segment.unwrapped_pts_90khz = report.unwrapped_pts_90khz.get(index).copied();
-            index += 1;
-        }
     }
     ensure!(report.pes_packets > 0 || report.leading_unanchored_bytes > 0,
         "no PES packets or leading elementary payload found for PID 0x{pid:04x}");
@@ -561,6 +561,29 @@ mod tests {
         assert_eq!(report.pes_packets, 1);
         assert_eq!(report.continuity_errors, 0);
         assert_eq!(report.elementary_bytes, elementary.len() as u64);
+    }
+
+    #[test]
+    fn playlist_pid_switch_restarts_clip_local_pts_unwrap() {
+        let first_pid = 0x1100;
+        let second_pid = 0x1101;
+        let first = packet(first_pid, 0, true, &pes_with_pts(1_000, b"first"));
+        let second = packet(second_pid, 0, true, &pes_with_pts(100, b"second"));
+        let mut ts = first;
+        ts.extend_from_slice(&second);
+
+        let report = demux_pid_with_events_for_playlist(
+            Cursor::new(ts),
+            &[(0, first_pid), (188, second_pid)],
+            0,
+            &[188],
+            |_| Ok(()),
+        ).unwrap();
+
+        assert_eq!(report.pts_90khz, vec![1_000, 100]);
+        assert_eq!(report.unwrapped_pts_90khz, vec![1_000, 100]);
+        assert_eq!(report.pes_segments[0].unwrapped_pts_90khz, Some(1_000));
+        assert_eq!(report.pes_segments[1].unwrapped_pts_90khz, Some(100));
     }
 
     #[test]
