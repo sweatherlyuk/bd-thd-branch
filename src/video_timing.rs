@@ -258,9 +258,10 @@ fn probe_clip(path: &Path, pid: u16, coding_type: u8) -> Result<ClipVideoProbe> 
     let source_len = std::fs::metadata(path)
         .with_context(|| format!("reading video clip metadata {}", path.display()))?
         .len();
-    let file = std::fs::File::open(path).with_context(|| format!("opening video clip {}", path.display()))?;
+    // Keep source M2TS access behind the shared segmented-reader abstraction.
+    let source = crate::SegmentedReader::new([path]);
     let mut es_file = tempfile::tempfile().context("creating temporary video elementary-stream spool")?;
-    let demux = crate::demux_pid_to_writer(std::io::BufReader::new(file), pid, 0, &mut es_file)
+    let demux = crate::demux_pid_to_writer(std::io::BufReader::new(source), pid, 0, &mut es_file)
         .with_context(|| format!("native streaming TS/PES demux of video PID 0x{pid:04x}"))?;
     es_file.flush().context("flushing temporary video elementary-stream spool")?;
     probe_clip_from_es_file(coding_type, source_len, es_file, demux)
