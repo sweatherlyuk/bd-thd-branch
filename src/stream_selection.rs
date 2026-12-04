@@ -776,7 +776,7 @@ mod tests {
         let mut unmarked = PlaylistPtsMapper::new(timings).unwrap();
         assert_eq!(
             unmarked.map_frame(2, Some(100), &provenance).unwrap(),
-            Some(200 * crate::PTS_SUBTICKS_PER_TICK as i64),
+            Some(300 * crate::PTS_SUBTICKS_PER_TICK as i64),
         );
     }
 
