@@ -455,7 +455,7 @@ where
                         if let Some(pts) = pes.pts {
                             report.record_pts(
                                 pts,
-                                Some(pes.pts_unwrapped.context("PES PTS has no unwrapped value")?),
+                                pes.pts_unwrapped.context("PES PTS has no unwrapped value")?,
                             );
                         }
                     } else if pes.started {
