@@ -2733,6 +2733,7 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
         PlaylistDiagnosticCapture::new(
             &scan.items, &audio_source_provenance_jsonl_path,
             full_audio_timing.then_some(audio_timing_stream_path.as_path()),
+            include_truehd_internal_timing,
         )?
     ));
     let stream_items = scan.items.iter().map(|item| {
