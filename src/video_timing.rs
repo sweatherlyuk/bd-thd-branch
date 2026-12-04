@@ -5,7 +5,7 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{cmp::Reverse, collections::BinaryHeap, io::{BufReader, Read, Seek, SeekFrom, Write}, path::Path};
+use std::{cmp::Reverse, collections::BinaryHeap, io::{BufReader, Read, Write}, path::Path};
 
 const PTS_WRAP_SUBTICKS: i128 = (1i128 << 33) * 1_568;
 
@@ -978,9 +978,9 @@ pub fn collect_with_csv(
 }
 
 
-/// Build the video diagnostics from the selected-PID transport packets captured
-/// during the authoritative playlist-wide demux pass. No elementary-stream spool
-/// or second read of the source M2TS files is required.
+/// Build video diagnostics incrementally from selected-PID packets routed by the
+/// authoritative playlist-wide demux pass. No transport or elementary-stream spool
+/// and no second read of the source M2TS files are required.
 
 enum VideoPacketMessage {
     Packet { bytes: [u8; 192], len: usize },
@@ -1168,73 +1168,6 @@ fn collect_from_packet_channel(
     })
 }
 
-pub fn collect_from_transport_spools(
-    items: &[crate::DiscPlayItemReport],
-    transports: &mut [std::fs::File],
-    pes_csv: Option<&Path>,
-    access_units_csv: Option<&Path>,
-) -> Result<VideoTimingReport> {
-    anyhow::ensure!(items.len() == transports.len(),
-        "video transport spool count does not match PlayItem count");
-    let mut writers = VideoCsvWriters::default();
-    if let Some(path) = pes_csv {
-        let file = std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
-        let mut writer = std::io::BufWriter::new(file);
-        writeln!(writer, "play_item_index,clip_id,video_pid,mpls_in_time_45khz,mpls_out_time_45khz,pes_index,elementary_start,elementary_end,pts_90khz,unwrapped_pts_90khz")?;
-        writers.pes = Some(writer);
-    }
-    if let Some(path) = access_units_csv {
-        let file = std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
-        let mut writer = std::io::BufWriter::new(file);
-        writeln!(writer, "play_item_index,clip_id,video_pid,mpls_in_time_45khz,mpls_out_time_45khz,access_unit_index,elementary_start,elementary_end,containing_pes_index,containing_pes_pts_90khz,containing_pes_unwrapped_pts_90khz,is_pes_timestamp_anchor")?;
-        writers.access_units = Some(writer);
-    }
-
-    let mut diagnostics = Vec::with_capacity(items.len());
-    let mut playlist_start = 0i64;
-    for (item, transport) in items.iter().zip(transports.iter_mut()) {
-        let pids = &item.playlist_primary_video_pids;
-        let coding_types = &item.playlist_primary_video_coding_types;
-        let diagnostic = if pids.len() != 1 {
-            empty_item(item, pids.first().copied(), "primary_video_pid_ambiguous",
-                Some(format!("MPLS STN reports {} primary-video PIDs; expected exactly one", pids.len())), playlist_start)
-        } else if coding_types.len() != 1 {
-            empty_item(item, pids.first().copied(), "primary_video_codec_ambiguous",
-                Some(format!("MPLS STN reports {} primary-video coding types; expected exactly one", coding_types.len())), playlist_start)
-        } else {
-            let pid = pids[0];
-            let coding_type = coding_types[0];
-            let result = (|| -> Result<ClipVideoProbe> {
-                transport.seek(SeekFrom::Start(0)).context("rewinding captured video transport packets")?;
-                let mut reader = BufReader::with_capacity(1024 * 1024, transport);
-                probe_clip_reader(&mut reader, Path::new(&item.stream_path), item, pid, coding_type, &mut writers)
-            })();
-            match result {
-                Ok(probe) => diagnostic_for_item(item, pid, &probe, playlist_start),
-                Err(error) => {
-                    let error = format!("{error:#}");
-                    empty_item(item, Some(pid),
-                        if error.contains("No such file") || error.contains("not found") { "video_source_unavailable" } else { "native_video_parse_failed" },
-                        Some(error), playlist_start)
-                }
-            }
-        };
-        diagnostics.push(diagnostic);
-        let duration = i128::from(item.out_time_45khz.saturating_sub(item.in_time_45khz)) * 2 * 1_568;
-        playlist_start = playlist_start.saturating_add(i64::try_from(duration).unwrap_or(i64::MAX));
-    }
-    if let Some(writer) = writers.pes.as_mut() { writer.flush().context("flushing streamed PES CSV")?; }
-    if let Some(writer) = writers.access_units.as_mut() { writer.flush().context("flushing streamed access-unit CSV")?; }
-
-    let boundaries = build_boundaries(&diagnostics);
-    Ok(VideoTimingReport {
-        note: "Incremental native Rust TS/PES demux and AVC/HEVC/MPEG-2 picture-start scan. Selected video PID transport packets are captured during the shared playlist pass; PES payload chunks are consumed incrementally without an elementary-stream spool. Only the PES header, bounded codec-parameter probe, a bounded 128-picture PTS reorder window, and compact timing summaries are retained. The median adjacent-picture interval is a P² online estimate and is explicitly labelled approximate. A picture PTS is accepted only from the PES timestamp anchoring the first picture AU in that PES. When every progressive picture has its own anchor, each picture's natural duration is derived from the next picture PTS in presentation order. The final source-clip picture's natural duration is inferred from the mean adjacent-picture PTS interval only when all observed intervals span no more than one 90 kHz tick; otherwise it remains unknown. Detailed PES/AU CSV records are written as they become complete when requested. PTS values are in 1/1568 of a 90 kHz tick; MPLS IN/OUT values are in 45 kHz ticks. Diagnostic only; remux and audio selection are unchanged.".to_owned(),
-        probe: "shared-pass selected-video-PID capture + incremental TS/PES demux + streaming AVC/HEVC/MPEG-2 picture-boundary parser; adjacent-picture PTS duration inference".to_owned(),
-        play_items: diagnostics,
-        boundaries,
-    })
-}
-
 pub fn write_boundaries_csv(report: &VideoTimingReport, path: &Path) -> Result<()> {
     use std::io::Write;
     let file = std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
@@ -1373,6 +1306,35 @@ mod tests {
         assert!(!summary.strictly_increasing);
         assert!(summary.first_selected_picture.is_none());
         assert!(summary.last_selected_picture.is_none());
+    }
+
+    #[test]
+    fn packet_channel_reader_keeps_logical_playitems_separate() {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(4);
+        let first = [0x11u8; 188];
+        let second = [0x22u8; 192];
+        let mut first_packet = [0u8; 192];
+        first_packet[..188].copy_from_slice(&first);
+        let mut second_packet = [0u8; 192];
+        second_packet.copy_from_slice(&second);
+        sender.send(VideoPacketMessage::Packet { bytes: first_packet, len: 188 }).unwrap();
+        sender.send(VideoPacketMessage::EndItem).unwrap();
+        sender.send(VideoPacketMessage::Packet { bytes: second_packet, len: 192 }).unwrap();
+        sender.send(VideoPacketMessage::EndItem).unwrap();
+
+        let mut reader = VideoPacketChannelReader::new(receiver);
+        let mut first_read = vec![0u8; 188];
+        reader.begin_item();
+        reader.read_exact(&mut first_read).unwrap();
+        assert_eq!(first_read, first);
+        let mut byte = [0u8; 1];
+        assert_eq!(reader.read(&mut byte).unwrap(), 0);
+
+        reader.begin_item();
+        let mut second_read = vec![0u8; 192];
+        reader.read_exact(&mut second_read).unwrap();
+        assert_eq!(second_read, second);
+        assert_eq!(reader.read(&mut byte).unwrap(), 0);
     }
 
     #[test]
