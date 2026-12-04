@@ -1,12 +1,9 @@
 name: CI
 
 on:
-  # Run CI for every implementation branch commit as well as the default branch.
-  # PR validation remains enabled to test the proposed merge result.
+  # Run CI once for every branch commit; PRs use the same push result.
   push:
-    branches: [main, 'implementation/**']
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    branches: ['**']
   workflow_dispatch:
 
 permissions:
