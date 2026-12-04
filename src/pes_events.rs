@@ -365,9 +365,11 @@ mod tests {
         let elementary = (0..80).map(|value| value as u8).collect::<Vec<_>>();
         let mut pes = vec![0, 0, 1, 0xbd, 0, (3 + elementary.len()) as u8, 0x80, 0, 0];
         pes.extend_from_slice(&elementary);
-        let first = 17;
+        let first = 5;
+        let second = 15;
         let mut ts = packet(pid, 0, true, &pes[..first]);
-        ts.extend_from_slice(&packet(pid, 1, false, &pes[first..]));
+        ts.extend_from_slice(&packet(pid, 1, false, &pes[first..second]));
+        ts.extend_from_slice(&packet(pid, 2, false, &pes[second..]));
 
         let mut starts = Vec::new();
         let mut payloads = Vec::new();
@@ -388,8 +390,8 @@ mod tests {
 
         assert_eq!(starts, vec![(0, 0, 0)]);
         assert_eq!(payloads.iter().map(|entry| entry.3.as_slice()).flatten().copied().collect::<Vec<_>>(), elementary);
-        assert_eq!(payloads[0].2, 0);
-        assert_eq!(payloads[1].2, 1);
+        assert_eq!(payloads[0].2, 1);
+        assert_eq!(payloads[1].2, 2);
         assert_eq!(ends, vec![(0, elementary.len() as u64)]);
         assert_eq!(report.pes_packets, 1);
         assert_eq!(report.elementary_bytes, elementary.len() as u64);
