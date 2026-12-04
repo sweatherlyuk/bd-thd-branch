@@ -909,6 +909,7 @@ mod tests {
                     pts_90khz: Some(raw_pts as u64),
                     pts_unwrapped_90khz: Some(raw_pts),
                 }],
+                initial_timestamp_prefix_anchor: None,
                 physical_sources: vec![PhysicalSourceSpan {
                     elementary_start: offset,
                     elementary_end: end,
