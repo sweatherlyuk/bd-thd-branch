@@ -1720,7 +1720,7 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
     let working_dir = temporary_working_directory.path();
 
     let mut video_timing_collector = crate::video_timing::VideoTimingCollector::new(scan.items.len());
-    let mut audio_demux_cache: std::collections::HashMap<(String, u16, Option<(u16, u8)>), (std::path::PathBuf, crate::DemuxReport, Vec<crate::audio_split::Ac3Candidate>)> = std::collections::HashMap::new();
+    let mut audio_demux_cache: std::collections::HashMap<(String, u16, Option<(u16, u8)>), (std::path::PathBuf, crate::DemuxReport, crate::mixed_split::MixedClipStreamIndex)> = std::collections::HashMap::new();
     // Cache identity includes the look-ahead segment because its bytes can
     // complete a PES or codec frame that began in the current PlayItem.
     let mut audio_demux_remaining_uses: std::collections::HashMap<(String, u16, Option<(u16, u8)>), usize> = std::collections::HashMap::new();
@@ -1796,8 +1796,8 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
         let source_key = source_segments.join("\\0");
         let cache_key = (source_key, pid, video_selection);
         let mut video_es: Option<(std::path::PathBuf, crate::DemuxReport)> = None;
-        let (es_path, demux_report, ac3_candidates) = if let Some((cached_path, cached_report, cached_candidates)) = audio_demux_cache.get(&cache_key) {
-            (cached_path.clone(), cached_report.clone(), cached_candidates.clone())
+        let (es_path, demux_report, stream_index) = if let Some((cached_path, cached_report, cached_index)) = audio_demux_cache.get(&cache_key) {
+            (cached_path.clone(), cached_report.clone(), cached_index.clone())
         } else {
             // Demux the current and immediately following M2TS files as one
             // lazy byte stream so packet/PES data split by the file boundary
@@ -1834,16 +1834,15 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
                 crate::demux_pid_to_writer(BufReader::new(m2ts), pid, 0, &mut es_writer)
                     .with_context(|| format!("demuxing PlayItem {} PID 0x{pid:04x}", item.index))?
             };
-            let (es_writer, ac3_candidates, _streamed_source_len) = es_writer
-                .finish().context("finishing incremental mixed-audio classification")?;
+            let (es_writer, stream_index) = es_writer
+                .finish().context("finishing incremental mixed-audio filtering")?;
             drop(es_writer);
-            audio_demux_cache.insert(cache_key.clone(), (es_path.clone(), demux_report.clone(), ac3_candidates.clone()));
-            (es_path, demux_report, ac3_candidates)
+            audio_demux_cache.insert(cache_key.clone(), (es_path.clone(), demux_report.clone(), stream_index.clone()));
+            (es_path, demux_report, stream_index)
         };
-        let es_file = fs::File::open(&es_path).with_context(|| format!("opening temporary diagnostic payload {}", es_path.display()))?;
-        // SAFETY: the elementary file is immutable while this mapping is alive.
-        let es = unsafe { MmapOptions::new().map(&es_file) }
-            .with_context(|| format!("memory-mapping temporary diagnostic payload {}", es_path.display()))?;
+        let es_file = fs::File::open(&es_path).with_context(|| format!("opening temporary filtered TrueHD payload {}", es_path.display()))?;
+        let filtered_payload_len = stream_index.filtered_len();
+        let source_payload_len = stream_index.source_len();
         ensure!(demux_report.pes_packets > 0,
             "PlayItem {} contains no PES packets for PID 0x{pid:04x}", item.index);
         ensure!(demux_report.continuity_errors == 0,
@@ -1855,7 +1854,7 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
 
         let split = if include_truehd_internal_timing {
             split_mixed_clip_for_playitem_diagnostics_stream(
-                &es, &demux_report.pes_segments, item.in_time_45khz, item.out_time_45khz, ac3_candidates,
+                es_file, &demux_report.pes_segments, item.in_time_45khz, item.out_time_45khz, stream_index,
             )
         } else {
             split_mixed_clip_for_playitem_bounded_stream(
@@ -1866,7 +1865,7 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
             item.index,
             source_segments.join(" -> "),
             demux_report.elementary_bytes,
-            es.len(),
+            filtered_payload_len,
             demux_report.pes_packets,
             demux_report.continuation_unanchored_bytes,
             demux_report.continuation_unanchored_packets,
