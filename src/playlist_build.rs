@@ -89,6 +89,8 @@ fn apply_stream_selection_decisions(
 
 
 #[derive(Default)]
+const MAX_DIAGNOSTIC_FRAME_METADATA: usize = 500_000;
+
 struct PlaylistDiagnosticItemCapture {
     truehd_all_frames: usize,
     ac3_all_frames: usize,
@@ -118,12 +120,15 @@ struct PlaylistDiagnosticCapture {
     truehd_decision_count: usize,
     ac3_decision_count: usize,
     truehd_filtered_items: Vec<(usize, usize, u64, usize)>,
+    truehd_total_frames: usize,
+    ac3_total_frames: usize,
+    include_truehd_internal_timing: bool,
     provenance_writer: BufWriter<fs::File>,
     audio_timing_writer: Option<BufWriter<fs::File>>,
 }
 
 impl PlaylistDiagnosticCapture {
-    fn new(items: &[DiscPlayItemReport], provenance_path: &Path, timing_path: Option<&Path>) -> Result<Self> {
+    fn new(items: &[DiscPlayItemReport], provenance_path: &Path, timing_path: Option<&Path>, include_truehd_internal_timing: bool) -> Result<Self> {
         let mut source_ranges = Vec::with_capacity(items.len());
         let mut playlist_bases = Vec::with_capacity(items.len());
         let mut source_offset = 0u64;
@@ -181,6 +186,9 @@ impl PlaylistDiagnosticCapture {
             truehd_decision_count: 0,
             ac3_decision_count: 0,
             truehd_filtered_items: Vec::new(),
+            truehd_total_frames: 0,
+            ac3_total_frames: 0,
+            include_truehd_internal_timing,
             provenance_writer,
             audio_timing_writer,
         })
@@ -381,6 +389,62 @@ impl PlaylistDiagnosticCapture {
         if count == 0 { (None, None, 0) } else { (Some(peak), Some(sum_squares), count) }
     }
 
+    fn truehd_pcm_summary(
+        frame: &StreamFrame,
+    ) -> Result<(
+        Option<[i32; 16]>, Option<[i32; 16]>,
+        Option<i64>, Option<u64>, usize, Option<i64>, Option<u64>, usize, Option<usize>
+    )> {
+        let Some(pcm) = frame.pcm.as_ref() else {
+            return Ok((None, None, None, None, 0, None, None, 0, None));
+        };
+        ensure!(pcm.channel_count > 0 && pcm.channel_count <= 16
+            && pcm.samples.len() % pcm.channel_count == 0,
+            "TrueHD observer PCM shape is invalid");
+        let sample_count = pcm.samples.len() / pcm.channel_count;
+        let convert = |values: &[f64]| -> Result<[i32; 16]> {
+            let mut sample = [0i32; 16];
+            for (channel, value) in values.iter().enumerate() {
+                ensure!(value.is_finite() && value.fract() == 0.0
+                    && *value >= i32::MIN as f64 && *value <= i32::MAX as f64,
+                    "TrueHD observer PCM value cannot be represented losslessly as i32");
+                sample[channel] = *value as i32;
+            }
+            Ok(sample)
+        };
+        let first = if sample_count > 0 {
+            Some(convert(&pcm.samples[..pcm.channel_count])?)
+        } else { None };
+        let last = if sample_count > 0 {
+            let start = (sample_count - 1) * pcm.channel_count;
+            Some(convert(&pcm.samples[start..start + pcm.channel_count])?)
+        } else { None };
+        let stats = |start_sample: usize, end_sample: usize| -> Result<(Option<i64>, Option<u64>, usize)> {
+            if end_sample.saturating_sub(start_sample) < 2 { return Ok((None, None, 0)); }
+            let mut peak = 0i64;
+            let mut sum_squares = 0u64;
+            let mut count = 0usize;
+            let mut previous = convert(&pcm.samples[start_sample * pcm.channel_count
+                ..(start_sample + 1) * pcm.channel_count])?;
+            for sample_index in start_sample + 1..end_sample {
+                let next = convert(&pcm.samples[sample_index * pcm.channel_count
+                    ..(sample_index + 1) * pcm.channel_count])?;
+                for channel in 0..pcm.channel_count {
+                    let delta = i64::from(next[channel]) - i64::from(previous[channel]);
+                    peak = peak.max(delta.saturating_abs());
+                    let square = (delta as i128 * delta as i128).min(i128::from(u64::MAX)) as u64;
+                    sum_squares = sum_squares.saturating_add(square);
+                    count += 1;
+                }
+                previous = next;
+            }
+            Ok((Some(peak), Some(sum_squares), count))
+        };
+        let head = stats(0, sample_count.min(16))?;
+        let tail = stats(sample_count.saturating_sub(16), sample_count)?;
+        Ok((first, last, head.0, head.1, head.2, tail.0, tail.1, tail.2, Some(pcm.channel_count)))
+    }
+
     fn truehd_edge(frame: &StreamFrame, source_offset: u64) -> Result<TrueHdPcmFrameEdge> {
         let samples = frame.pcm.as_ref().map(Self::pcm_truehd).transpose()?;
         let channel_count = frame.pcm.as_ref().map(|pcm| pcm.channel_count);
@@ -474,8 +538,9 @@ impl PlaylistDiagnosticCapture {
 
         let prefix_range = self.pusi_global_ranges[item_index];
         if frame.codec == StreamCodec::TrueHd {
+            ensure!(self.truehd_total_frames < MAX_DIAGNOSTIC_FRAME_METADATA,
+                "diagnostic TrueHD frame metadata exceeded the bounded limit of {MAX_DIAGNOSTIC_FRAME_METADATA}");
             let pcm = frame.pcm.as_ref();
-            let edge = Self::truehd_edge(frame, local_offset as u64)?;
             let containing = frame.provenance.pes_anchors.first();
             let local_pts = self.local_pts(item_index, frame)?;
             if let Some(filtered_offset) = frame.truehd_filtered_offset {
@@ -483,38 +548,44 @@ impl PlaylistDiagnosticCapture {
                     filtered_offset, item_index, local_offset as u64, frame.compressed_bytes.len(),
                 ));
             }
-            self.item_captures[item_index].truehd_ranges.push(crate::audio_split::TrueHdRange {
-                offset: local_offset,
-                length: frame.compressed_bytes.len(),
-                major_sync: frame.major_sync.unwrap_or(false),
-                input_timing_16: frame.truehd_input_timing_16,
-                restart_output_timings: frame.truehd_restart_output_timings.clone(),
-                parser_branch_advance_samples: frame.parser_branch_advance_samples,
-                parser_branch_valid: frame.parser_branch_valid,
-                parser_branch_failed_conditions: frame.parser_branch_failed_conditions.clone(),
-                containing_pes_pts_90khz: containing.and_then(|value| value.pts_90khz),
-                containing_pes_unwrapped_pts_90khz: containing.and_then(|value| value.pts_unwrapped_90khz),
-                decoded_samples: pcm.map(|value| value.samples.len() / value.channel_count),
-                sample_rate_hz: pcm.map(|value| value.sample_rate_hz),
-                presentation_sample_start: None,
-                pts_90khz_subticks: Some(local_pts),
-                duration_90khz_subticks: frame.duration_90khz_subticks,
-                pts_provenance,
-                pts_anchor_pes_index: anchor_pes_index,
-                pts_anchor_elementary_offset: anchor_offset,
-                pts_anchor_unwrapped_90khz: anchor_unwrapped,
-                pts_anchor_frame_delta: anchor_delta,
-                pcm_first_sample: edge.first_sample,
-                pcm_last_sample: edge.last_sample,
-                pcm_head_local_peak_abs_delta: edge.head_local_peak_abs_delta,
-                pcm_head_local_sum_squares: edge.head_local_sum_squares,
-                pcm_head_local_delta_count: edge.head_local_delta_count,
-                pcm_tail_local_peak_abs_delta: edge.tail_local_peak_abs_delta,
-                pcm_tail_local_sum_squares: edge.tail_local_sum_squares,
-                pcm_tail_local_delta_count: edge.tail_local_delta_count,
-                pcm_channel_count: edge.channel_count,
-            });
+            if self.include_truehd_internal_timing {
+                let (first_sample, last_sample, head_peak, head_sum, head_count,
+                    tail_peak, tail_sum, tail_count, channel_count) =
+                    Self::truehd_pcm_summary(frame)?;
+                self.item_captures[item_index].truehd_ranges.push(crate::audio_split::TrueHdRange {
+                    offset: local_offset,
+                    length: frame.compressed_bytes.len(),
+                    major_sync: frame.major_sync.unwrap_or(false),
+                    input_timing_16: frame.truehd_input_timing_16,
+                    restart_output_timings: frame.truehd_restart_output_timings.clone(),
+                    parser_branch_advance_samples: frame.parser_branch_advance_samples,
+                    parser_branch_valid: frame.parser_branch_valid,
+                    parser_branch_failed_conditions: frame.parser_branch_failed_conditions.clone(),
+                    containing_pes_pts_90khz: containing.and_then(|value| value.pts_90khz),
+                    containing_pes_unwrapped_pts_90khz: containing.and_then(|value| value.pts_unwrapped_90khz),
+                    decoded_samples: pcm.map(|value| value.samples.len() / value.channel_count),
+                    sample_rate_hz: pcm.map(|value| value.sample_rate_hz),
+                    presentation_sample_start: None,
+                    pts_90khz_subticks: Some(local_pts),
+                    duration_90khz_subticks: frame.duration_90khz_subticks,
+                    pts_provenance,
+                    pts_anchor_pes_index: anchor_pes_index,
+                    pts_anchor_elementary_offset: anchor_offset,
+                    pts_anchor_unwrapped_90khz: anchor_unwrapped,
+                    pts_anchor_frame_delta: anchor_delta,
+                    pcm_first_sample: first_sample,
+                    pcm_last_sample: last_sample,
+                    pcm_head_local_peak_abs_delta: head_peak,
+                    pcm_head_local_sum_squares: head_sum,
+                    pcm_head_local_delta_count: head_count,
+                    pcm_tail_local_peak_abs_delta: tail_peak,
+                    pcm_tail_local_sum_squares: tail_sum,
+                    pcm_tail_local_delta_count: tail_count,
+                    pcm_channel_count: channel_count,
+                });
+            }
             self.item_captures[item_index].truehd_all_frames += 1;
+            self.truehd_total_frames += 1;
 
             if let (Some(prefix_start), Some(prefix_end)) = prefix_range {
                 let frame_start = frame.provenance.elementary_start;
@@ -536,7 +607,10 @@ impl PlaylistDiagnosticCapture {
                 }
             }
         } else {
+            ensure!(self.ac3_total_frames < MAX_DIAGNOSTIC_FRAME_METADATA,
+                "diagnostic AC-3 frame metadata exceeded the bounded limit of {MAX_DIAGNOSTIC_FRAME_METADATA}");
             self.item_captures[item_index].ac3_all_frames += 1;
+            self.ac3_total_frames += 1;
         }
         self.write_frame_event("candidate_frame", frame, local_offset)
     }
