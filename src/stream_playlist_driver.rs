@@ -587,6 +587,8 @@ mod tests {
                 clip_id: "00001".into(),
                 connection_condition: Some(0),
                 audio_pid: 0x1100,
+                video_pid: None,
+                video_coding_type: None,
             },
             PlaylistStreamSourceItem {
                 stream_path: second_source,
@@ -598,6 +600,8 @@ mod tests {
                 clip_id: "00002".into(),
                 connection_condition: Some(5),
                 audio_pid: 0x1100,
+                video_pid: None,
+                video_coding_type: None,
             },
         ]).unwrap();
 
