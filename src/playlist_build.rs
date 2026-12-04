@@ -2596,6 +2596,7 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
                     source_path: Some(item.stream_path.clone().into()),
                     in_time_45khz: item.in_time_45khz,
                     out_time_45khz: item.out_time_45khz,
+                    frame_count: 0,
                     frames: Vec::new(),
                 });
             }
@@ -2831,6 +2832,7 @@ mod output_validation_tests {
         crate::PlayItemAudioTimeline {
             clip_id: "clip".into(), play_item_index: Some(1), connection_condition: Some(5),
             source_path: None, in_time_45khz: 0, out_time_45khz: 100,
+            frame_count: 2,
             frames: vec![
                 PlaylistAudioFrame { source_offset: 0, byte_len: 2, pts_90khz_subticks: 100, duration_90khz_subticks: 10 ,
                     containing_pes_pts_90khz: None,
@@ -2867,6 +2869,7 @@ mod output_validation_tests {
             crate::PlayItemAudioTimeline {
                 clip_id: clip.into(), play_item_index: Some(index), connection_condition: Some(5),
                 source_path: None, in_time_45khz: in_time, out_time_45khz: out_time,
+                frame_count: pts.len(),
                 frames: pts.into_iter().enumerate().map(|(i, p)| PlaylistAudioFrame {
                     source_offset: (i * 100) as u64, byte_len: 100,
                     pts_90khz_subticks: p * scale, duration_90khz_subticks: 75 * scale,

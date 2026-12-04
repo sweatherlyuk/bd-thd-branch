@@ -647,6 +647,7 @@ mod tests {
             source_path: None,
             in_time_45khz: 0,
             out_time_45khz: 100,
+            frame_count: 5,
             frames: (0..5).map(|index| crate::PlaylistAudioFrame {
                 source_offset: index,
                 byte_len: 10,
