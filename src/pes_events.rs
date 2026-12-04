@@ -300,6 +300,8 @@ where
     let packet_size = if first[4] == 0x47 { 192 } else if first[0] == 0x47 { 188 }
         else { bail!("input is not aligned to 188-byte TS or 192-byte M2TS packets") };
     let sync_offset = if packet_size == 192 { 4 } else { 0 };
+    ensure!(pid_schedule.iter().all(|(offset, _)| *offset % packet_size as u64 == 0),
+        "playlist PID schedule offsets must align to transport packet boundaries");
     let mut packet = vec![0u8; packet_size];
     packet[..5].copy_from_slice(&first);
     reader.read_exact(&mut packet[5..]).context("reading first transport packet")?;
@@ -524,6 +526,38 @@ mod tests {
         ).unwrap();
 
         assert_eq!(elementary, [first_payload.as_slice(), second_payload.as_slice()].concat());
+        assert_eq!(report.pes_packets, 1);
+        assert_eq!(report.continuity_errors, 0);
+        assert_eq!(report.elementary_bytes, elementary.len() as u64);
+    }
+
+    #[test]
+    fn playlist_pid_switch_keeps_inflight_pes_and_resets_continuity_counter() {
+        let first_pid = 0x1100;
+        let second_pid = 0x1101;
+        let first_payload = [0x11, 0x22, 0x33];
+        let second_payload = [0x44, 0x55, 0x66, 0x77];
+        let mut pes = vec![0, 0, 1, 0xbd, 0, 0, 0x80, 0, 0];
+        pes.extend_from_slice(&first_payload);
+        let mut ts = packet(first_pid, 7, true, &pes);
+        ts.extend_from_slice(&packet(second_pid, 0, false, &second_payload));
+
+        let mut elementary = Vec::new();
+        let report = demux_pid_with_events_for_playlist(
+            Cursor::new(ts),
+            &[(0, first_pid), (188, second_pid)],
+            0,
+            &[188],
+            |event| {
+                if let PesEvent::Payload { bytes, .. } = event {
+                    elementary.extend_from_slice(bytes);
+                }
+                Ok(())
+            },
+        ).unwrap();
+
+        assert_eq!(elementary, [first_payload.as_slice(), second_payload.as_slice()].concat());
+        assert_eq!(report.pid, first_pid);
         assert_eq!(report.pes_packets, 1);
         assert_eq!(report.continuity_errors, 0);
         assert_eq!(report.elementary_bytes, elementary.len() as u64);
