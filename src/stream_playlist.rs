@@ -39,6 +39,29 @@ pub trait PlaylistFrameSink {
     fn write_frame(&mut self, frame: StreamFrame) -> Result<()>;
 }
 
+/// Discards selected compressed frames while preserving the normal streaming
+/// analysis, timing and boundary-selection path. Intended for diagnostics.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DiscardPlaylistFrameSink;
+
+impl PlaylistFrameSink for DiscardPlaylistFrameSink {
+    fn write_frame(&mut self, _frame: StreamFrame) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Synchronous observation hooks for the authoritative playlist frame pipeline.
+/// `on_frame` runs after playlist PTS mapping and before IN/OUT trimming, so it
+/// sees every complete candidate. `on_selection_decision` reports decisions
+/// made by the shared boundary selector. Implementations should write large
+/// evidence incrementally and must not retain frame payloads or PCM beyond the
+/// callback except for a deliberately bounded boundary window.
+pub trait PlaylistFrameObserver {
+    fn on_frame(&mut self, _frame: &StreamFrame) -> Result<()> { Ok(()) }
+
+    fn on_selection_decision(&mut self, _decision: &FrameSelectionDecision) -> Result<()> { Ok(()) }
+}
+
 impl<W: Write> PlaylistFrameSink for W {
     fn write_frame(&mut self, frame: StreamFrame) -> Result<()> {
         self.write_all(&frame.compressed_bytes)
@@ -336,6 +359,7 @@ pub struct PlaylistStreamWriter<W: PlaylistFrameSink> {
     queue: crate::BoundaryFrameQueue,
     report: PlaylistStreamWriterReport,
     continuity_intervals: Vec<(i64, i64)>,
+    observer: Option<Box<dyn PlaylistFrameObserver>>,
     finished: bool,
 }
 
@@ -363,8 +387,14 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
             queue: crate::BoundaryFrameQueue::new(codec),
             report,
             continuity_intervals: Vec::new(),
+            observer: None,
             finished: false,
         })
+    }
+
+    /// Attach a synchronous observer without changing frame selection or sink behaviour.
+    pub fn set_observer<O: PlaylistFrameObserver + 'static>(&mut self, observer: O) {
+        self.observer = Some(Box::new(observer));
     }
 
     /// Callback suitable for demux_segmented_pid_to_mixed_processors_with_provenance.
@@ -438,6 +468,9 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
         if frame.pcm_decode_error.is_some() {
             self.report.pcm_decode_failure_count =
                 self.report.pcm_decode_failure_count.saturating_add(1);
+        }
+        if let Some(observer) = self.observer.as_mut() {
+            observer.on_frame(&frame)?;
         }
 
         let item = self.items.iter().find(|item|
@@ -573,6 +606,11 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
             }
             Ok(())
         })?;
+        if let Some(observer) = self.observer.as_mut() {
+            for decision in &decisions {
+                observer.on_selection_decision(decision)?;
+            }
+        }
         self.report.dropped_frame_count = self.report.dropped_frame_count
             .saturating_add(decisions.iter().filter(|decision|
                 decision.disposition == FrameDisposition::Dropped
@@ -646,10 +684,13 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
             }
             Ok(())
         })?;
-        if final_decision.is_some_and(|decision|
-            decision.disposition == FrameDisposition::Dropped
-        ) {
-            self.report.dropped_frame_count = self.report.dropped_frame_count.saturating_add(1);
+        if let Some(decision) = final_decision.as_ref() {
+            if let Some(observer) = self.observer.as_mut() {
+                observer.on_selection_decision(decision)?;
+            }
+            if decision.disposition == FrameDisposition::Dropped {
+                self.report.dropped_frame_count = self.report.dropped_frame_count.saturating_add(1);
+            }
         }
         self.update_pending_high_water();
         self.continuity_intervals.sort_by_key(|interval| interval.0);
