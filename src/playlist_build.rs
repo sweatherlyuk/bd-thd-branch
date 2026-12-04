@@ -46,7 +46,7 @@ fn apply_stream_selection_decisions(
     ensure!(timelines.len() == plan.play_items.len()
         && timelines.len() == elementary_bases.len(),
         "streamed decision/timeline PlayItem counts differ");
-    let expected_frames = timelines.iter().map(|timeline| timeline.frames.len()).sum::<usize>();
+    let expected_frames = timelines.iter().map(|timeline| timeline.frame_count).sum::<usize>();
     ensure!(expected_decision_count == expected_frames,
         "shared {:?} selector emitted {} decisions for {} trimmed frames",
         codec, expected_decision_count, expected_frames);
@@ -65,9 +65,8 @@ fn apply_stream_selection_decisions(
             .context("missing elementary-stream base for a dropped frame's PlayItem")?;
         let local_offset = decision.source_offset.checked_sub(base)
             .context("dropped frame precedes its PlayItem elementary-stream base")?;
-        let frame_index = timeline.frames.iter().position(|frame|
-            u64::try_from(frame.source_offset).ok() == Some(local_offset)
-        ).context("shared selector dropped a frame absent from the trimmed diagnostic timeline")?;
+        let frame_index = timeline.frame_index_for_source_offset(local_offset)
+            .context("shared selector dropped a frame absent from retained boundary context")?;
 
         let selection = &mut plan.play_items[item_index];
         let selected = selection.selected_frame_indices.iter()
@@ -88,7 +87,10 @@ fn apply_stream_selection_decisions(
 
 
 
-const MAX_DIAGNOSTIC_FRAME_METADATA: usize = 500_000;
+fn retain_first_last_two<T>(frames: &mut Vec<T>, frame_index: usize, frame: T) {
+    if frame_index < 2 { frames.push(frame); }
+    else { if frames.len() == 4 { frames.remove(2); } frames.push(frame); }
+}
 
 #[derive(Default)]
 struct PlaylistDiagnosticItemCapture {
@@ -96,7 +98,7 @@ struct PlaylistDiagnosticItemCapture {
     ac3_all_frames: usize,
     truehd_trimmed_frames: usize,
     ac3_trimmed_frames: usize,
-    truehd_timeline_frames: Vec<crate::audio_split::TrueHdTimelineFrame>,
+    truehd_timeline_edges: Vec<crate::audio_split::TrueHdTimelineFrame>,
     truehd_ranges: Vec<crate::audio_split::TrueHdRange>,
     truehd_pcm_first: Vec<TrueHdPcmFrameEdge>,
     truehd_pcm_last: VecDeque<TrueHdPcmFrameEdge>,
@@ -136,9 +138,7 @@ struct PlaylistDiagnosticCapture {
     decisions: Vec<FrameSelectionDecision>,
     truehd_decision_count: usize,
     ac3_decision_count: usize,
-    truehd_filtered_items: Vec<(usize, usize, u64, usize)>,
-    truehd_total_frames: usize,
-    ac3_total_frames: usize,
+    truehd_recent_filtered_items: Vec<VecDeque<(usize, u64, usize)>>,
     include_truehd_internal_timing: bool,
     audio_timing_writer: Option<BufWriter<fs::File>>,
 }
@@ -198,9 +198,7 @@ impl PlaylistDiagnosticCapture {
             decisions: Vec::new(),
             truehd_decision_count: 0,
             ac3_decision_count: 0,
-            truehd_filtered_items: Vec::new(),
-            truehd_total_frames: 0,
-            ac3_total_frames: 0,
+            truehd_recent_filtered_items: (0..count).map(|_| VecDeque::new()).collect(),
             include_truehd_internal_timing,
             audio_timing_writer,
         })
@@ -478,15 +476,13 @@ impl PlaylistDiagnosticCapture {
 
         let prefix_range = self.pusi_global_ranges[item_index];
         if frame.codec == StreamCodec::TrueHd {
-            ensure!(self.truehd_total_frames < MAX_DIAGNOSTIC_FRAME_METADATA,
-                "diagnostic TrueHD frame metadata exceeded the bounded limit of {MAX_DIAGNOSTIC_FRAME_METADATA}");
             let pcm = frame.pcm.as_ref();
             let containing = frame.provenance.pes_anchors.first();
             let local_pts = self.local_pts(item_index, frame)?;
             if let Some(filtered_offset) = frame.truehd_filtered_offset {
-                self.truehd_filtered_items.push((
-                    filtered_offset, item_index, local_offset as u64, frame.compressed_bytes.len(),
-                ));
+                let recent = &mut self.truehd_recent_filtered_items[item_index];
+                if recent.len() == 2 { recent.pop_front(); }
+                recent.push_back((filtered_offset, local_offset as u64, frame.compressed_bytes.len()));
             }
             if self.include_truehd_internal_timing {
                 let (first_sample, last_sample, head_peak, head_sum, head_count,
@@ -525,7 +521,6 @@ impl PlaylistDiagnosticCapture {
                 });
             }
             self.item_captures[item_index].truehd_all_frames += 1;
-            self.truehd_total_frames += 1;
 
             if let (Some(prefix_start), Some(prefix_end)) = prefix_range {
                 let frame_start = frame.provenance.elementary_start;
@@ -547,10 +542,7 @@ impl PlaylistDiagnosticCapture {
                 }
             }
         } else {
-            ensure!(self.ac3_total_frames < MAX_DIAGNOSTIC_FRAME_METADATA,
-                "diagnostic AC-3 frame metadata exceeded the bounded limit of {MAX_DIAGNOSTIC_FRAME_METADATA}");
             self.item_captures[item_index].ac3_all_frames += 1;
-            self.ac3_total_frames += 1;
         }
         Ok(())
     }
@@ -572,8 +564,8 @@ impl PlaylistDiagnosticCapture {
 
         match frame.codec {
             StreamCodec::TrueHd => {
-                self.item_captures[item_index].truehd_timeline_frames.push(
-                    crate::audio_split::TrueHdTimelineFrame {
+                let timeline_frame = crate::audio_split::TrueHdTimelineFrame {
+
                         offset: local_offset,
                         length: frame.compressed_bytes.len(),
                         major_sync: frame.major_sync.unwrap_or(false),
@@ -586,8 +578,8 @@ impl PlaylistDiagnosticCapture {
                         pts_anchor_elementary_offset: anchor_offset,
                         pts_anchor_unwrapped_90khz: anchor_unwrapped,
                         pts_anchor_frame_delta: anchor_delta,
-                    }
-                );
+                    };
+                retain_first_last_two(&mut self.item_captures[item_index].truehd_timeline_edges, frame_index, timeline_frame);
                 let edge = Self::truehd_edge(frame, local_offset as u64)?;
                 let capture = &mut self.item_captures[item_index];
                 if frame_index < 2 { capture.truehd_pcm_first.push(edge.clone()); }
@@ -596,7 +588,8 @@ impl PlaylistDiagnosticCapture {
             }
             StreamCodec::Ac3 => {
                 let header = frame.ac3_header.context("AC-3 observer frame has no parsed header")?;
-                self.item_captures[item_index].ac3_candidates.push(crate::audio_split::Ac3Candidate {
+                let timeline_frame = crate::audio_split::Ac3Candidate {
+
                     offset: local_offset,
                     header,
                     complete: frame.ac3_frame_complete.unwrap_or(false),
@@ -606,7 +599,8 @@ impl PlaylistDiagnosticCapture {
                     containing_pes_unwrapped_pts_90khz: containing.and_then(|value| value.pts_unwrapped_90khz),
                     pts_90khz_subticks: Some(local_pts),
                     duration_90khz_subticks: Some(duration),
-                });
+                };
+                retain_first_last_two(&mut self.item_captures[item_index].ac3_candidates, frame_index, timeline_frame);
                 let edge = Self::ac3_edge(frame, local_offset as u64);
                 let capture = &mut self.item_captures[item_index];
                 if frame_index < 2 { capture.ac3_pcm_first.push(edge.clone()); }
@@ -637,7 +631,7 @@ impl PlaylistDiagnosticCapture {
         anchor_unwrapped: Option<i64>,
         anchor_delta: Option<i64>,
     ) -> Result<()> {
-        let Some(writer) = self.audio_timing_writer.as_mut() else { return Ok(()); };
+        let writer = self.audio_timing_writer.as_mut().context("audio timing scratch writer is unavailable")?;
         let codec = match frame.codec { StreamCodec::TrueHd => "TrueHD", StreamCodec::Ac3 => "AC-3" };
         let item = &self.items[item_index];
         let value = serde_json::json!({
@@ -681,13 +675,11 @@ impl PlaylistDiagnosticCapture {
     fn finish(&mut self) -> Result<()> {
         for index in 0..self.items.len() {
             ensure!(
-                self.item_captures[index].truehd_trimmed_frames
-                    == self.item_captures[index].truehd_timeline_frames.len(),
+                self.item_captures[index].truehd_trimmed_frames.min(4) == self.item_captures[index].truehd_timeline_edges.len(),
                 "TrueHD trimmed-frame observer count does not match its diagnostic timeline"
             );
             ensure!(
-                self.item_captures[index].ac3_trimmed_frames
-                    == self.item_captures[index].ac3_candidates.len(),
+                self.item_captures[index].ac3_trimmed_frames.min(4) == self.item_captures[index].ac3_candidates.len(),
                 "AC-3 trimmed-frame observer count does not match its diagnostic timeline"
             );
             let base = self.elementary_bases[index].unwrap_or(0);
@@ -1139,7 +1131,7 @@ fn ac3_pcm_edge_for_frame<'a>(
     item_index: usize,
     frame_index: usize,
 ) -> Option<&'a Ac3PcmFrameEdge> {
-    let offset = timelines.get(item_index)?.frames.get(frame_index)?.source_offset;
+    let offset = timelines.get(item_index)?.frame_at(frame_index)?.source_offset;
     edges.get(item_index)?.iter().find(|edge| edge.source_offset == offset)
 }
 
@@ -1206,7 +1198,7 @@ fn ac3_pcm_frame_diagnostics(
     indices: impl IntoIterator<Item = usize>,
 ) -> Vec<Ac3PcmFrameDiagnostic> {
     indices.into_iter().filter_map(|frame_index| {
-        let frame = timeline.frames.get(frame_index)?;
+        let frame = timeline.frame_at(frame_index)?;
         let edge = edges.iter().find(|edge| edge.source_offset == frame.source_offset);
         Some(Ac3PcmFrameDiagnostic {
             frame_index,
@@ -1237,7 +1229,7 @@ fn build_ac3_pcm_boundary_diagnostics(
         let in_idx = connection.incoming_play_item.saturating_sub(1);
         let out_timeline = timelines.get(out_idx);
         let in_timeline = timelines.get(in_idx);
-        let out_frame_index = out_timeline.map(|timeline| timeline.frames.len().saturating_sub(1)).unwrap_or(0);
+        let out_frame_index = out_timeline.map(|timeline| timeline.frame_count.saturating_sub(1)).unwrap_or(0);
         let incoming_frame_index = 0usize;
         let presentation_pts = boundary_presentation_pts(timelines, out_idx, out_frame_index, in_idx, incoming_frame_index);
         let distinct_pts = presentation_pts.is_some_and(|(out_pts, in_pts)| out_pts != in_pts);
@@ -1297,11 +1289,11 @@ fn build_ac3_pcm_boundary_diagnostics(
             decision,
             outgoing_last_two_frames: out_timeline.map(|timeline| ac3_pcm_frame_diagnostics(
                 timeline, plan.play_items.get(out_idx), edges.get(out_idx).map(Vec::as_slice).unwrap_or(&[]),
-                timeline.frames.len().saturating_sub(2)..timeline.frames.len(),
+                timeline.frame_count.saturating_sub(2)..timeline.frame_count,
             )).unwrap_or_default(),
             incoming_first_two_frames: in_timeline.map(|timeline| ac3_pcm_frame_diagnostics(
                 timeline, plan.play_items.get(in_idx), edges.get(in_idx).map(Vec::as_slice).unwrap_or(&[]),
-                0..timeline.frames.len().min(2),
+                0..timeline.frame_count.min(2),
             )).unwrap_or_default(),
             status: status.to_string(),
         }
@@ -1467,10 +1459,10 @@ fn boundary_is_same_presentation_unit(
         timelines, outgoing_item, outgoing_frame, incoming_item, incoming_frame,
     ) else { return false };
     if outgoing_pts != incoming_pts { return false; }
-    let Some(outgoing) = timelines.get(outgoing_item).and_then(|item| item.frames.get(outgoing_frame)) else {
+    let Some(outgoing) = timelines.get(outgoing_item).and_then(|item| item.frame_at(outgoing_frame)) else {
         return false;
     };
-    let Some(incoming) = timelines.get(incoming_item).and_then(|item| item.frames.get(incoming_frame)) else {
+    let Some(incoming) = timelines.get(incoming_item).and_then(|item| item.frame_at(incoming_frame)) else {
         return false;
     };
     outgoing.duration_90khz_subticks == incoming.duration_90khz_subticks
@@ -1482,7 +1474,7 @@ fn pcm_edge_for_frame<'a>(
     item_index: usize,
     frame_index: usize,
 ) -> Option<&'a TrueHdPcmFrameEdge> {
-    let source_offset = timelines.get(item_index)?.frames.get(frame_index)?.source_offset;
+    let source_offset = timelines.get(item_index)?.frame_at(frame_index)?.source_offset;
     edges.get(item_index)?.iter().find(|edge| edge.source_offset == source_offset)
 }
 
@@ -1540,7 +1532,7 @@ fn initial_pcm_selection_plan(
         play_items: timelines.iter().map(|timeline| PlayItemFrameSelection {
             clip_id: timeline.clip_id.clone(),
             play_item_index: timeline.play_item_index,
-            selected_frame_indices: (0..timeline.frames.len()).collect(),
+            selected_frame_indices: pcm_edge_frame_indices(timeline.frame_count),
             dropped_frame_indices: Vec::new(),
         }).collect(),
         connections: timelines.windows(2).enumerate().map(|(index, pair)| {
@@ -1574,7 +1566,7 @@ fn pcm_au_diagnostics_for_indices(
     indices: impl IntoIterator<Item = usize>,
 ) -> Vec<TrueHdPcmAuDiagnostic> {
     indices.into_iter().filter_map(|frame_index| {
-        let frame = timeline.frames.get(frame_index)?;
+        let frame = timeline.frame_at(frame_index)?;
         let edge = edges.iter().find(|edge| edge.source_offset == frame.source_offset);
         Some(TrueHdPcmAuDiagnostic {
             frame_index,
@@ -1617,7 +1609,7 @@ fn build_truehd_pcm_boundary_diagnostics(
                 timeline,
                 out_selection,
                 edges.get(out_idx).map(Vec::as_slice).unwrap_or(&[]),
-                timeline.frames.len().saturating_sub(2)..timeline.frames.len(),
+                timeline.frame_count.saturating_sub(2)..timeline.frame_count,
             )
         }).unwrap_or_default();
         let incoming_first_two_aus = timelines.get(in_idx).map(|timeline| {
@@ -1625,7 +1617,7 @@ fn build_truehd_pcm_boundary_diagnostics(
                 timeline,
                 in_selection,
                 edges.get(in_idx).map(Vec::as_slice).unwrap_or(&[]),
-                0..timeline.frames.len().min(2),
+                0..timeline.frame_count.min(2),
             )
         }).unwrap_or_default();
 
@@ -1683,7 +1675,7 @@ fn build_truehd_pcm_boundary_diagnostics(
             );
             if same_unit {
                 let original_out = timelines.get(out_idx)
-                    .and_then(|item| item.frames.len().checked_sub(1))
+                    .and_then(|item| item.frame_count.checked_sub(1))
                     .and_then(|frame_index| pcm_edge_for_frame(timelines, edges, out_idx, frame_index));
                 let original_in = pcm_edge_for_frame(timelines, edges, in_idx, 0);
                 status = if original_out.zip(original_in)
@@ -1738,7 +1730,7 @@ fn build_truehd_branch_timing_diagnostics(
     let frame = |item_index: usize, frame_index: usize| -> Result<BranchBoundaryFrameDiagnostic> {
         let timeline = timelines.get(item_index).context("branch diagnostic PlayItem out of range")?;
         let selection = plan.play_items.get(item_index).context("branch diagnostic selection out of range")?;
-        let source = timeline.frames.get(frame_index).context("branch diagnostic frame out of range")?;
+        let source = timeline.frame_at(frame_index).context("branch diagnostic frame out of range")?;
         Ok(BranchBoundaryFrameDiagnostic {
             frame_index,
             source_offset: source.source_offset,
@@ -1763,10 +1755,10 @@ fn build_truehd_branch_timing_diagnostics(
             .context("invalid incoming PlayItem index in branch plan")?;
         let outgoing = timelines.get(outgoing_index).context("outgoing PlayItem missing")?;
         let incoming = timelines.get(incoming_index).context("incoming PlayItem missing")?;
-        ensure!(outgoing.frames.len() >= 2 && incoming.frames.len() >= 2,
+        ensure!(outgoing.frame_count >= 2 && incoming.frame_count >= 2,
             "branch diagnostic needs two boundary AUs on each side");
-        let previous_index = outgoing.frames.len() - 2;
-        let last_index = outgoing.frames.len() - 1;
+        let previous_index = outgoing.frame_count - 2;
+        let last_index = outgoing.frame_count - 1;
         let outgoing_selected = plan.play_items[outgoing_index]
             .selected_frame_indices.contains(&last_index);
         let incoming_selected = plan.play_items[incoming_index]
@@ -1786,11 +1778,11 @@ fn build_truehd_branch_timing_diagnostics(
             * i128::from(PTS_SUBTICKS_PER_TICK);
         // Keep the raw patent boundary offset A_m distinct from the
         // complementary duration contribution (duration[m] - A_m).
-        let a_m = i64::try_from(out_boundary - i128::from(outgoing.frames[last_index].pts_90khz_subticks))
+        let a_m = i64::try_from(out_boundary - i128::from(outgoing.frame_at(last_index).context("missing outgoing final boundary frame")?.pts_90khz_subticks))
             .context("outgoing boundary offset exceeds signed 64-bit range")?;
-        let b_n = i64::try_from(i128::from(incoming.frames[0].pts_90khz_subticks) - in_boundary)
+        let b_n = i64::try_from(i128::from(incoming.frame_at(0).context("missing incoming first boundary frame")?.pts_90khz_subticks) - in_boundary)
             .context("incoming boundary offset exceeds signed 64-bit range")?;
-        let outgoing_excess = outgoing.frames[last_index].duration_90khz_subticks
+        let outgoing_excess = outgoing.frame_at(last_index).context("missing outgoing final boundary frame")?.duration_90khz_subticks
             .checked_sub(a_m).context("outgoing excess duration overflow")?;
         diagnostics.push(TrueHdBranchTimingDiagnostic {
             outgoing_play_item: connection.outgoing_play_item,
@@ -1875,7 +1867,7 @@ fn build_ac3_branch_timing_diagnostics(
     let frame = |item_index: usize, frame_index: usize| -> Result<BranchBoundaryFrameDiagnostic> {
         let timeline = timelines.get(item_index).context("AC-3 branch diagnostic PlayItem out of range")?;
         let selection = plan.play_items.get(item_index).context("AC-3 branch diagnostic selection out of range")?;
-        let source = timeline.frames.get(frame_index).context("AC-3 branch diagnostic frame out of range")?;
+        let source = timeline.frame_at(frame_index).context("AC-3 branch diagnostic frame out of range")?;
         Ok(BranchBoundaryFrameDiagnostic {
             frame_index,
             source_offset: source.source_offset,
@@ -1900,10 +1892,10 @@ fn build_ac3_branch_timing_diagnostics(
             .context("invalid incoming PlayItem index in AC-3 branch plan")?;
         let outgoing = timelines.get(outgoing_index).context("AC-3 outgoing PlayItem missing")?;
         let incoming = timelines.get(incoming_index).context("AC-3 incoming PlayItem missing")?;
-        ensure!(outgoing.frames.len() >= 2 && incoming.frames.len() >= 2,
+        ensure!(outgoing.frame_count >= 2 && incoming.frame_count >= 2,
             "AC-3 branch diagnostic needs two boundary frames on each side");
-        let previous_index = outgoing.frames.len() - 2;
-        let last_index = outgoing.frames.len() - 1;
+        let previous_index = outgoing.frame_count - 2;
+        let last_index = outgoing.frame_count - 1;
         let outgoing_selected = plan.play_items[outgoing_index].selected_frame_indices.contains(&last_index);
         let incoming_selected = plan.play_items[incoming_index].selected_frame_indices.contains(&0);
         let decision = match (outgoing_selected, incoming_selected, connection.connection_condition) {
@@ -1915,11 +1907,11 @@ fn build_ac3_branch_timing_diagnostics(
         }.to_string();
         let out_boundary = i128::from(outgoing.out_time_45khz) * 2 * i128::from(PTS_SUBTICKS_PER_TICK);
         let in_boundary = i128::from(incoming.in_time_45khz) * 2 * i128::from(PTS_SUBTICKS_PER_TICK);
-        let a_m = i64::try_from(out_boundary - i128::from(outgoing.frames[last_index].pts_90khz_subticks))
+        let a_m = i64::try_from(out_boundary - i128::from(outgoing.frame_at(last_index).context("missing outgoing final boundary frame")?.pts_90khz_subticks))
             .context("AC-3 outgoing boundary offset exceeds signed 64-bit range")?;
-        let b_n = i64::try_from(i128::from(incoming.frames[0].pts_90khz_subticks) - in_boundary)
+        let b_n = i64::try_from(i128::from(incoming.frame_at(0).context("missing incoming first boundary frame")?.pts_90khz_subticks) - in_boundary)
             .context("AC-3 incoming boundary offset exceeds signed 64-bit range")?;
-        let outgoing_excess = outgoing.frames[last_index].duration_90khz_subticks
+        let outgoing_excess = outgoing.frame_at(last_index).context("missing outgoing final boundary frame")?.duration_90khz_subticks
             .checked_sub(a_m).context("AC-3 outgoing excess duration overflow")?;
         diagnostics.push(Ac3BranchTimingDiagnostic {
             outgoing_play_item: connection.outgoing_play_item,
@@ -2344,6 +2336,7 @@ pub struct PlaylistTimingReport {
     pub video_timing_access_units_csv: String,
     pub audio_timing_json: String,
     pub audio_timing_csv: String,
+    pub audio_selection_json: String,
     pub truehd_branch_timing_json: String,
     pub truehd_branch_timing_csv: String,
     pub truehd_pcm_boundary_json: String,
@@ -2430,7 +2423,7 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
     // edge windows; source/PES provenance is written incrementally as JSONL.
     let capture = Rc::new(RefCell::new(
         PlaylistDiagnosticCapture::new(
-            &scan.items, full_audio_timing.then_some(audio_timing_stream_path.as_path()),
+            &scan.items, Some(audio_timing_stream_path.as_path()),
             include_truehd_internal_timing,
         )?
     ));
@@ -2531,7 +2524,7 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
     let mut ac3_frame_count = 0usize;
     let mut pusi_prefix_play_items;
     let mut selection_decisions;
-    let mut truehd_filtered_items = Vec::new();
+    let mut truehd_recent_filtered_items = Vec::new();
     let mut elementary_bases = Vec::new();
     let mut truehd_decision_count = 0usize;
     let mut ac3_decision_count = 0usize;
@@ -2540,7 +2533,7 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
         let mut captured = capture.borrow_mut();
         pusi_prefix_play_items = captured.pusi_prefix.clone();
         selection_decisions = captured.decisions.clone();
-        truehd_filtered_items = captured.truehd_filtered_items.clone();
+        truehd_recent_filtered_items = captured.truehd_recent_filtered_items.clone();
         elementary_bases = captured.elementary_bases.clone();
         truehd_decision_count = captured.truehd_decision_count;
         ac3_decision_count = captured.ac3_decision_count;
@@ -2560,7 +2553,7 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
 
             let mut truehd_timeline = truehd_timeline_from_compact_frames(
                 &item.clip_id, item.in_time_45khz, item.out_time_45khz,
-                &item_capture.truehd_timeline_frames,
+                &item_capture.truehd_timeline_edges,
             ).context("building streamed TrueHD timing timeline")?;
             truehd_timeline.play_item_index = Some(item.index);
             truehd_timeline.connection_condition = Some(item.connection_condition);
@@ -2572,6 +2565,7 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
                     &item_capture.ac3_candidates,
                 ).context("building streamed AC-3 timing timeline")?;
                 timeline.play_item_index = Some(item.index);
+                timeline.frame_count = item_capture.ac3_trimmed_frames;
                 timeline.connection_condition = Some(item.connection_condition);
                 timeline.source_path = Some(item.stream_path.clone().into());
                 Some(timeline)
@@ -2579,8 +2573,9 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
                 None
             };
 
-            let truehd_timeline_frames = truehd_timeline.frames.len();
-            let ac3_timeline_frames = ac3_timeline.as_ref().map_or(0, |timeline| timeline.frames.len());
+            truehd_timeline.frame_count = item_capture.truehd_trimmed_frames;
+            let truehd_timeline_frames = truehd_timeline.frame_count;
+            let ac3_timeline_frames = ac3_timeline.as_ref().map_or(0, |timeline| timeline.frame_count);
             truehd_pcm_edges.push(std::mem::take(&mut item_capture.truehd_pcm_first));
             ac3_pcm_edges.push(std::mem::take(&mut item_capture.ac3_pcm_first));
             truehd_ranges.push(std::mem::take(&mut item_capture.truehd_ranges));
@@ -2596,6 +2591,7 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
                     source_path: Some(item.stream_path.clone().into()),
                     in_time_45khz: item.in_time_45khz,
                     out_time_45khz: item.out_time_45khz,
+                    frame_count: 0,
                     frame_count: 0,
                     frames: Vec::new(),
                 });
@@ -2631,18 +2627,20 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
     let mut truehd_extractor_error_events = Vec::<PlayItemTrueHdExtractorErrorDiagnostic>::new();
     let mut truehd_extractor_error_events_omitted = stream_report.truehd.extractor_error_events_omitted;
     for event in &stream_report.truehd.extractor_error_events {
-        let source_au = truehd_filtered_items.iter().find(|(filtered_offset, _, _, byte_len)|
-            filtered_offset.saturating_add(*byte_len) == event.last_complete_au_end_offset
-        );
-        if let Some((_, item_index, source_offset, byte_len)) = source_au {
+        let source_au = truehd_recent_filtered_items.iter().enumerate().find_map(|(item_index, recent)| {
+            recent.iter().find(|(filtered_offset, _, byte_len)|
+                filtered_offset.saturating_add(*byte_len) == event.last_complete_au_end_offset
+            ).map(|(_, source_offset, byte_len)| (item_index, *source_offset, *byte_len))
+        });
+        if let Some((item_index, source_offset, byte_len)) = source_au {
             let mut mapped_event = event.clone();
             mapped_event.last_complete_source_end_offset = Some(
-                usize::try_from(source_offset.saturating_add(*byte_len as u64))
+                usize::try_from(source_offset.saturating_add(byte_len as u64))
                     .context("mapped TrueHD extractor source offset exceeds usize")?
             );
             truehd_extractor_error_events.push(PlayItemTrueHdExtractorErrorDiagnostic {
-                play_item_index: scan.items[*item_index].index,
-                clip_id: scan.items[*item_index].clip_id.clone(),
+                play_item_index: scan.items[item_index].index,
+                clip_id: scan.items[item_index].clip_id.clone(),
                 event: mapped_event,
             });
         } else {
@@ -2774,9 +2772,14 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
         write_audio_timing_csv_from_stream(
             &audio_timing_csv_path, &audio_timing_stream_path, &selection_decisions,
         )?;
-        fs::remove_file(&audio_timing_stream_path)
-            .with_context(|| format!("removing streamed timing scratch file {}", audio_timing_stream_path.display()))?;
     }
+    fs::remove_file(&audio_timing_stream_path)
+        .with_context(|| format!("removing streamed timing scratch file {}", audio_timing_stream_path.display()))?;
+    let audio_selection_json_path = output_dir.join("audio-selection.json");
+    crate::write_json(&serde_json::json!({
+        "note": "Dropped-frame details are the exact decisions emitted by the shared playlist selector; no diagnostic selector is run independently.",
+        "dropped_frames": &selection_decisions
+    }), &audio_selection_json_path)?;
     let truehd_extractor_error_json_path = output_dir.join("truehd-extractor-errors.json");
     crate::write_json(&serde_json::json!({
         "note": "Unexpected extractor errors and incomplete EOF tails are attached to their PlayItem and clip. A terminal InsufficientData result is treated as normal termination and omitted when the last complete AU ends exactly at the filtered input frontier. filtered_input_end_offset is the end of bytes supplied to the extractor; last_complete_au_end_offset is the end of the last complete AU accepted by the caller. unconsumed_filtered_bytes is the remaining filtered input between those offsets. Source offsets are supplied only where the filtered-to-source run map covers the relevant byte; these values identify the input frontier/tail, not an asserted exact failing byte.",
@@ -2812,6 +2815,7 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
         video_timing_access_units_csv: video_timing_access_units_csv_path.display().to_string(),
         audio_timing_json: audio_timing_json_path.display().to_string(),
         audio_timing_csv: if full_audio_timing { audio_timing_csv_path.display().to_string() } else { String::new() },
+        audio_selection_json: audio_selection_json_path.display().to_string(),
         truehd_branch_timing_json: truehd_branch_timing_json_path.display().to_string(),
         truehd_branch_timing_csv: truehd_branch_timing_csv_path.display().to_string(),
         truehd_pcm_boundary_json: truehd_pcm_boundary_json_path.display().to_string(),
@@ -2942,7 +2946,7 @@ mod output_validation_tests {
         incoming.play_item_index = Some(2);
         incoming.in_time_45khz = 0;
         incoming.out_time_45khz = 10;
-        incoming.frames[0].pts_90khz_subticks = 0;
+        incoming.frame_at(0).context("missing incoming first boundary frame")?.pts_90khz_subticks = 0;
         incoming.frames[1].pts_90khz_subticks = 10 * PTS_SUBTICKS_PER_TICK;
         for frame in &mut incoming.frames {
             frame.duration_90khz_subticks = 10 * PTS_SUBTICKS_PER_TICK;
