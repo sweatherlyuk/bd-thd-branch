@@ -1,11 +1,12 @@
 //! Direct demux-to-codec streaming adapter.
 //!
-//! This adapter keeps the AC-3 scanner in front of the TrueHD extractor: only
-//! bytes not classified as complete CRC-valid AC-3 frames are forwarded to the
-//! stateful TrueHD processor. Both processors are driven synchronously from PES
-//! payload events and neither requires an elementary-stream spool.
+//! PES payload is sent through the incremental AC-3 scanner, then only the
+//! non-AC-3 byte runs are fed to the stateful TrueHD processor. A compact
+//! filtered-to-source run map is retained only while an AU is incomplete. If
+//! AC-3 removal would split a TrueHD AU, source-range validation fails closed.
 
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
+use std::collections::VecDeque;
 
 use crate::audio_split::Ac3StreamScanner;
 use crate::{
@@ -20,10 +21,61 @@ pub struct MixedAudioStreamSummary {
     pub ac3_frames: usize,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct KeptRun {
+    filtered_start: usize,
+    filtered_end: usize,
+    source_start: u64,
+}
+
+fn source_offset_for_filtered(runs: &VecDeque<KeptRun>, offset: usize) -> Result<u64> {
+    let run = runs.iter().find(|run| run.filtered_start <= offset && offset < run.filtered_end)
+        .context("TrueHD AU byte has no source provenance mapping")?;
+    run.source_start.checked_add((offset - run.filtered_start) as u64)
+        .context("TrueHD source offset overflow")
+}
+
+fn validate_and_retire_au_mapping(
+    runs: &mut VecDeque<KeptRun>,
+    filtered_start: usize,
+    byte_len: usize,
+) -> Result<(u64, u64)> {
+    ensure!(byte_len > 0, "TrueHD AU has no compressed bytes");
+    let filtered_end = filtered_start.checked_add(byte_len)
+        .context("filtered TrueHD AU end overflow")?;
+    let source_start = source_offset_for_filtered(runs, filtered_start)?;
+    let source_last = source_offset_for_filtered(runs, filtered_end - 1)?;
+    let source_end = source_last.checked_add(1).context("TrueHD source end overflow")?;
+    ensure!(
+        source_end.saturating_sub(source_start) == byte_len as u64,
+        "a CRC-valid AC-3 candidate was removed from inside a TrueHD AU; refusing to split the AU"
+    );
+
+    while runs.front().is_some_and(|run| run.filtered_end <= filtered_end) {
+        runs.pop_front();
+    }
+    if let Some(first) = runs.front_mut() {
+        if first.filtered_start < filtered_end {
+            let consumed = filtered_end - first.filtered_start;
+            first.filtered_start = filtered_end;
+            first.source_start = first.source_start.checked_add(consumed as u64)
+                .context("retained source mapping offset overflow")?;
+        }
+    }
+    Ok((source_start, source_end))
+}
+
+enum OrderedScanItem {
+    Ac3(Ac3Candidate, Vec<u8>),
+    TrueHdPayload(u64, Vec<u8>),
+}
+
 pub struct MixedAudioStreamProcessor {
     ac3: Ac3StreamScanner,
     truehd: TrueHdStreamProcessor,
     summary: MixedAudioStreamSummary,
+    filtered_bytes: usize,
+    kept_runs: VecDeque<KeptRun>,
     finished: bool,
 }
 
@@ -37,15 +89,17 @@ impl MixedAudioStreamProcessor {
             ac3: Ac3StreamScanner::new(),
             truehd: TrueHdStreamProcessor::new(),
             summary: MixedAudioStreamSummary::default(),
+            filtered_bytes: 0,
+            kept_runs: VecDeque::new(),
             finished: false,
         }
     }
 
-    /// Feed a demuxed elementary payload slice. Complete CRC-valid AC-3 frames
-    /// are delivered separately; all remaining bytes are forwarded in order to
-    /// the TrueHD extractor/parser/decoder.
-    pub fn push_payload<FA, FT>(
+    /// Feed a demuxed elementary payload slice. The explicit source offset
+    /// should be the PES event's elementary offset; calls must be contiguous.
+    pub fn push_payload_at<FA, FT>(
         &mut self,
+        source_offset: u64,
         bytes: &[u8],
         mut on_truehd_au: FT,
         mut on_ac3_frame: FA,
@@ -55,18 +109,78 @@ impl MixedAudioStreamProcessor {
         FT: FnMut(TrueHdAccessUnit<'_>) -> Result<()>,
     {
         ensure!(!self.finished, "cannot feed mixed audio after logical EOF");
+        ensure!(
+            source_offset == self.summary.demuxed_bytes,
+            "non-contiguous PES payload input: expected source offset {}, got {source_offset}",
+            self.summary.demuxed_bytes
+        );
         self.summary.demuxed_bytes = self.summary.demuxed_bytes
-            .checked_add(bytes.len() as u64).ok_or_else(|| anyhow::anyhow!("demuxed byte count overflow"))?;
+            .checked_add(bytes.len() as u64).context("demuxed byte count overflow")?;
 
         let scanned = self.ac3.push_bytes_with_frame_payloads(bytes);
-        for (candidate, payload) in scanned.ac3_frame_payloads {
-            on_ac3_frame(candidate, &payload)?;
-            self.summary.ac3_frames = self.summary.ac3_frames.saturating_add(1);
-        }
-        for (_source_offset, payload) in scanned.payload_runs {
-            self.truehd.push_bytes(&payload, |au| on_truehd_au(au))?;
-        }
+        self.process_scan_output(scanned, &mut on_truehd_au, &mut on_ac3_frame)?;
         self.summary.truehd_input_bytes = self.truehd.summary().input_bytes;
+        Ok(())
+    }
+
+    /// Convenience entry point for a contiguous elementary stream.
+    pub fn push_payload<FA, FT>(
+        &mut self,
+        bytes: &[u8],
+        on_truehd_au: FT,
+        on_ac3_frame: FA,
+    ) -> Result<()>
+    where
+        FA: FnMut(Ac3Candidate, &[u8]) -> Result<()>,
+        FT: FnMut(TrueHdAccessUnit<'_>) -> Result<()>,
+    {
+        self.push_payload_at(self.summary.demuxed_bytes, bytes, on_truehd_au, on_ac3_frame)
+    }
+
+    fn process_scan_output<FA, FT>(
+        &mut self,
+        scanned: crate::audio_split::Ac3StreamScanOutput,
+        on_truehd_au: &mut FT,
+        on_ac3_frame: &mut FA,
+    ) -> Result<()>
+    where
+        FA: FnMut(Ac3Candidate, &[u8]) -> Result<()>,
+        FT: FnMut(TrueHdAccessUnit<'_>) -> Result<()>,
+    {
+        let mut items = Vec::with_capacity(scanned.payload_runs.len() + scanned.ac3_frame_payloads.len());
+        for (offset, bytes) in scanned.payload_runs {
+            items.push((offset, OrderedScanItem::TrueHdPayload(offset, bytes)));
+        }
+        for (candidate, bytes) in scanned.ac3_frame_payloads {
+            items.push((candidate.offset as u64, OrderedScanItem::Ac3(candidate, bytes)));
+        }
+        items.sort_by_key(|(offset, _)| *offset);
+
+        for (_, item) in items {
+            match item {
+                OrderedScanItem::Ac3(candidate, bytes) => {
+                    on_ac3_frame(candidate, &bytes)?;
+                    self.summary.ac3_frames = self.summary.ac3_frames.saturating_add(1);
+                }
+                OrderedScanItem::TrueHdPayload(source_start, bytes) => {
+                    let filtered_start = self.filtered_bytes;
+                    let filtered_end = filtered_start.checked_add(bytes.len())
+                        .context("filtered TrueHD byte count overflow")?;
+                    self.kept_runs.push_back(KeptRun {
+                        filtered_start,
+                        filtered_end,
+                        source_start,
+                    });
+                    self.filtered_bytes = filtered_end;
+
+                    let mappings = &mut self.kept_runs;
+                    self.truehd.push_bytes(&bytes, |au| {
+                        validate_and_retire_au_mapping(mappings, au.offset, au.bytes.len())?;
+                        on_truehd_au(au)
+                    })?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -83,14 +197,13 @@ impl MixedAudioStreamProcessor {
     {
         ensure!(!self.finished, "mixed audio processor was already finalised");
         let scanned = self.ac3.finish_with_frame_payloads();
-        for (candidate, payload) in scanned.ac3_frame_payloads {
-            on_ac3_frame(candidate, &payload)?;
-            self.summary.ac3_frames = self.summary.ac3_frames.saturating_add(1);
-        }
-        for (_source_offset, payload) in scanned.payload_runs {
-            self.truehd.push_bytes(&payload, |au| on_truehd_au(au))?;
-        }
-        let truehd_summary = self.truehd.finish(|au| on_truehd_au(au))?;
+        self.process_scan_output(scanned, &mut on_truehd_au, &mut on_ac3_frame)?;
+        let mappings = &mut self.kept_runs;
+        let truehd_summary = self.truehd.finish(|au| {
+            validate_and_retire_au_mapping(mappings, au.offset, au.bytes.len())?;
+            on_truehd_au(au)
+        })?;
+        ensure!(self.kept_runs.is_empty(), "unconsumed TrueHD source-provenance mappings remain at logical EOF");
         self.summary.truehd_input_bytes = truehd_summary.input_bytes;
         self.finished = true;
         Ok((self.summary, truehd_summary))
@@ -119,8 +232,11 @@ where
 {
     let report = crate::demux_pid_with_events(reader, pid, pes_payload_prefix, |event| {
         match event {
-            PesEvent::Payload { bytes, .. } | PesEvent::UnanchoredPayload { bytes, .. } => {
-                processor.push_payload(bytes, &mut on_truehd_au, &mut on_ac3_frame)?;
+            PesEvent::Payload { elementary_offset, bytes, .. }
+            | PesEvent::UnanchoredPayload { elementary_offset, bytes, .. } => {
+                processor.push_payload_at(
+                    elementary_offset, bytes, &mut on_truehd_au, &mut on_ac3_frame,
+                )?;
             }
             _ => {}
         }
@@ -129,7 +245,6 @@ where
     let (summary, truehd_summary) = processor.finish(&mut on_truehd_au, &mut on_ac3_frame)?;
     Ok((report, summary, truehd_summary))
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -160,6 +275,27 @@ mod tests {
         assert_eq!(summary.demuxed_bytes, source.len() as u64);
         assert_eq!(summary.truehd_input_bytes, source.len());
         assert_eq!(truehd_summary.access_units, au_count);
+    }
+
+    #[test]
+    fn source_mapping_rejects_ac3_removal_inside_truehd_access_unit() {
+        let mut mappings = VecDeque::from([
+            KeptRun { filtered_start: 0, filtered_end: 10, source_start: 0 },
+            KeptRun { filtered_start: 10, filtered_end: 20, source_start: 14 },
+        ]);
+        let result = validate_and_retire_au_mapping(&mut mappings, 0, 20);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn source_mapping_accepts_ac3_between_complete_access_units() {
+        let mut mappings = VecDeque::from([
+            KeptRun { filtered_start: 0, filtered_end: 10, source_start: 0 },
+            KeptRun { filtered_start: 10, filtered_end: 20, source_start: 14 },
+        ]);
+        assert_eq!(validate_and_retire_au_mapping(&mut mappings, 0, 10).unwrap(), (0, 10));
+        assert_eq!(validate_and_retire_au_mapping(&mut mappings, 10, 10).unwrap(), (14, 24));
+        assert!(mappings.is_empty());
     }
 
     #[test]
