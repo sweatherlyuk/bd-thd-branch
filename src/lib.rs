@@ -32,7 +32,9 @@ pub mod pes_events;
 pub mod stream_processor;
 pub mod stream_selection;
 pub mod stream_playlist;
+pub mod stream_playlist_driver;
 pub use stream_playlist::{PlaylistStreamWriter, PlaylistStreamWriterReport, StreamPlaylistItem};
+pub use stream_playlist_driver::{PlaylistStreamPlan, PlaylistStreamRunOutput, PlaylistStreamRunReport, PlaylistStreamSourceItem};
 pub use stream_selection::{
     BoundaryFrameQueue, FrameDisposition, FrameSelectionDecision, PcmFrame,
     PlayItemTiming, PlaylistPtsMapper, StreamCodec, StreamFrame,
