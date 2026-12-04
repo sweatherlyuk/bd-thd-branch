@@ -7,7 +7,7 @@
 use anyhow::{ensure, Context, Result};
 use memmap2::MmapOptions;
 use serde::{Deserialize, Serialize};
-use std::{fs, io::{BufReader, BufWriter, Read, Write}, path::Path};
+use std::{fs, io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write}, path::Path};
 
 use crate::{
     ac3_timeline_from_frames, assemble_interleaved_track_to_writer, assemble_selected_track_to_writer, find_ac3_candidates,
@@ -408,6 +408,47 @@ fn ac3_pcm_edges_for_timeline(
             },
         })
     }).collect()
+}
+
+fn ac3_pcm_edges_for_timeline_from_reader<R: Read + Seek>(
+    elementary_stream: &mut R,
+    candidates: &[crate::audio_split::Ac3Candidate],
+    timeline: &crate::PlayItemAudioTimeline,
+) -> Result<Vec<Ac3PcmFrameEdge>> {
+    let mut edges = Vec::new();
+    for frame_index in pcm_edge_frame_indices(timeline.frames.len()) {
+        let Some(frame) = timeline.frames.get(frame_index) else { continue };
+        let Some(candidate) = candidates.iter().find(|candidate| candidate.offset as u64 == frame.source_offset) else { continue };
+        let mut bytes = vec![0u8; candidate.header.frame_size_bytes];
+        elementary_stream.seek(SeekFrom::Start(candidate.offset as u64))
+            .context("seeking original ES spool to AC-3 frame")?;
+        elementary_stream.read_exact(&mut bytes)
+            .context("reading AC-3 frame from original ES spool")?;
+        let decoded = filmcraft_ac3::Decoder::new().decode(&bytes);
+        edges.push(match decoded {
+            Ok(decoded) => Ac3PcmFrameEdge {
+                source_offset: frame.source_offset,
+                sample_rate_hz: candidate.header.sample_rate_hz,
+                channel_count: decoded.channels.len(),
+                frame_complete: candidate.complete,
+                crc1_valid: candidate.crc1_valid,
+                crc2_valid: candidate.crc2_valid,
+                pcm_channels: decoded.channels,
+                decode_error: None,
+            },
+            Err(error) => Ac3PcmFrameEdge {
+                source_offset: frame.source_offset,
+                sample_rate_hz: candidate.header.sample_rate_hz,
+                channel_count: 0,
+                frame_complete: candidate.complete,
+                crc1_valid: candidate.crc1_valid,
+                crc2_valid: candidate.crc2_valid,
+                pcm_channels: Vec::new(),
+                decode_error: Some(error.to_string()),
+            },
+        });
+    }
+    Ok(edges)
 }
 
 fn ac3_pcm_edge_for_frame<'a>(
@@ -1848,6 +1889,7 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
             (es_path, filtered_path, demux_report, stream_index)
         };
         let es_file = fs::File::open(&filtered_path).with_context(|| format!("opening temporary filtered TrueHD payload {}", filtered_path.display()))?;
+        let mut source_es_file = fs::File::open(&es_path).with_context(|| format!("opening original elementary payload {}", es_path.display()))?;
         let filtered_payload_len = stream_index.filtered_len();
         let source_payload_len = stream_index.source_len();
         ensure!(demux_report.pes_packets > 0,
@@ -1946,7 +1988,7 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
             timeline.play_item_index = Some(item.index);
             timeline.connection_condition = Some(item.connection_condition);
             let count = timeline.frames.len();
-            ac3_pcm_edges.push(ac3_pcm_edges_for_timeline(&es, &split.report.ac3_frames, &timeline));
+            ac3_pcm_edges.push(ac3_pcm_edges_for_timeline_from_reader(&mut source_es_file, &split.report.ac3_frames, &timeline)?);
             ac3_timelines.push(timeline);
             count
         } else {
@@ -1987,10 +2029,11 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
             remove_optional_report_if_present(&video_es_path)?;
         }
 
-        // The mmap and file handle must be closed before deleting the spool
-        // (notably on Windows). Preserve it only while a later PlayItem reuses
+        // Close both source and filtered spools before deleting them (notably on
+        // Windows). Preserve them only while a later PlayItem reuses
         // this exact demux selection.
         drop(es_file);
+        drop(source_es_file);
         if let Some(remaining) = audio_demux_remaining_uses.get_mut(&cache_key) {
             *remaining = remaining.saturating_sub(1);
             if *remaining == 0 {
