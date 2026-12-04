@@ -281,6 +281,13 @@ pub struct PlaylistStreamWriterReport {
     pub max_pending_frames: usize,
     pub max_pending_payload_bytes: usize,
     pub pcm_decode_failure_count: usize,
+    pub per_play_item_frame_counts: Vec<usize>,
+    pub initial_offset_90khz_subticks: Option<i64>,
+    pub timeline_frame_count: usize,
+    pub timeline_gap_count: usize,
+    pub timeline_overlap_count: usize,
+    pub largest_gap_90khz_subticks: i64,
+    pub largest_overlap_90khz_subticks: i64,
 }
 
 /// A single-codec streaming playlist writer.
@@ -302,17 +309,25 @@ pub struct PlaylistStreamWriter<W: PlaylistFrameSink> {
     window: Option<WindowState>,
     queue: crate::BoundaryFrameQueue,
     report: PlaylistStreamWriterReport,
+    continuity_intervals: Vec<(i64, i64)>,
     finished: bool,
 }
 
 impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
     pub fn new(codec: StreamCodec, items: Vec<StreamPlaylistItem>, writer: W) -> Result<Self> {
         ensure!(!items.is_empty(), "streaming playlist writer needs at least one PlayItem");
-        for pair in items.windows(2) {
-            ensure!(pair[0].timing.play_item_index < pair[1].timing.play_item_index,
-                "streaming PlayItems must be in strictly increasing playlist order");
+        for (index, item) in items.iter().enumerate() {
+            if index > 0 {
+                ensure!(items[index - 1].timing.play_item_index < item.timing.play_item_index,
+                    "streaming PlayItems must be in strictly increasing playlist order");
+                ensure!(matches!(item.connection_condition, Some(5 | 6)),
+                    "PlayItem {} has unsupported or missing connection condition {:?}; refusing to flatten it",
+                    item.timing.play_item_index, item.connection_condition);
+            }
         }
         let timings = items.iter().map(|item| item.timing).collect();
+        let mut report = PlaylistStreamWriterReport::default();
+        report.per_play_item_frame_counts = vec![0; items.len()];
         Ok(Self {
             codec,
             mapper: PlaylistPtsMapper::new(timings)?,
@@ -320,7 +335,8 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
             writer,
             window: None,
             queue: crate::BoundaryFrameQueue::new(codec),
-            report: PlaylistStreamWriterReport::default(),
+            report,
+            continuity_intervals: Vec::new(),
             finished: false,
         })
     }
@@ -503,13 +519,27 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
     fn queue_frame(&mut self, frame: StreamFrame) -> Result<Vec<FrameSelectionDecision>> {
         let writer = &mut self.writer;
         let report = &mut self.report;
+        let continuity_intervals = &mut self.continuity_intervals;
         let decisions = self.queue.push(frame, |selected| {
             let selected_bytes = selected.compressed_bytes.len() as u64;
-            writer.write_frame(selected)?;
+            let selected_pts = selected.pts_90khz_subticks
+                .context("selected streamed frame has no playlist PTS")?;
+            writer.write_frame(selected.clone())?;
             report.selected_frame_count = report.selected_frame_count.saturating_add(1);
             report.output_bytes = report.output_bytes
                 .checked_add(selected_bytes)
                 .context("streamed playlist output byte count overflow")?;
+            if report.initial_offset_90khz_subticks.is_none() {
+                report.initial_offset_90khz_subticks = Some(selected_pts);
+            }
+            let item_index = selected.play_item_index.checked_sub(1)
+                .context("streamed PlayItem index is not one-based")?;
+            let item_count = report.per_play_item_frame_counts.get_mut(item_index)
+                .context("selected frame PlayItem is outside the playlist report")?;
+            *item_count = item_count.saturating_add(1);
+            if let Some(duration) = selected.duration_90khz_subticks {
+                continuity_intervals.push((selected_pts, duration));
+            }
             Ok(())
         })?;
         self.report.dropped_frame_count = self.report.dropped_frame_count
@@ -560,13 +590,27 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
         self.finish_window()?;
         let writer = &mut self.writer;
         let report = &mut self.report;
+        let continuity_intervals = &mut self.continuity_intervals;
         let final_decision = self.queue.finish(|selected| {
             let selected_bytes = selected.compressed_bytes.len() as u64;
-            writer.write_frame(selected)?;
+            let selected_pts = selected.pts_90khz_subticks
+                .context("final selected streamed frame has no playlist PTS")?;
+            writer.write_frame(selected.clone())?;
             report.selected_frame_count = report.selected_frame_count.saturating_add(1);
             report.output_bytes = report.output_bytes
                 .checked_add(selected_bytes)
                 .context("final streamed playlist output byte count overflow")?;
+            if report.initial_offset_90khz_subticks.is_none() {
+                report.initial_offset_90khz_subticks = Some(selected_pts);
+            }
+            let item_index = selected.play_item_index.checked_sub(1)
+                .context("final streamed PlayItem index is not one-based")?;
+            let item_count = report.per_play_item_frame_counts.get_mut(item_index)
+                .context("final selected frame PlayItem is outside the playlist report")?;
+            *item_count = item_count.saturating_add(1);
+            if let Some(duration) = selected.duration_90khz_subticks {
+                continuity_intervals.push((selected_pts, duration));
+            }
             Ok(())
         })?;
         if final_decision.is_some_and(|decision|
@@ -575,6 +619,21 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
             self.report.dropped_frame_count = self.report.dropped_frame_count.saturating_add(1);
         }
         self.update_pending_high_water();
+        self.continuity_intervals.sort_by_key(|interval| interval.0);
+        self.report.timeline_frame_count = self.continuity_intervals.len();
+        for pair in self.continuity_intervals.windows(2) {
+            let end = pair[0].0.saturating_add(pair[0].1);
+            let delta = pair[1].0.saturating_sub(end);
+            if delta > 0 {
+                self.report.timeline_gap_count += 1;
+                self.report.largest_gap_90khz_subticks =
+                    self.report.largest_gap_90khz_subticks.max(delta);
+            } else if delta < 0 {
+                self.report.timeline_overlap_count += 1;
+                self.report.largest_overlap_90khz_subticks =
+                    self.report.largest_overlap_90khz_subticks.max(delta.saturating_abs());
+            }
+        }
         Ok(self.report.clone())
     }
 
