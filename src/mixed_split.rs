@@ -372,8 +372,10 @@ fn split_mixed_clip_internal(
     // frames become the retained AC-3 index; only invalid candidates remain for
     // the final unclassified-byte check. The scanner emits source order.
     let candidates = find_ac3_candidates(data, &[]);
+    let scanned_ac3_candidate_count = candidates.len();
     let (valid_ac3, unresolved_candidates): (Vec<Ac3Candidate>, Vec<Ac3Candidate>) =
         candidates.into_iter().partition(Ac3Candidate::crc_valid);
+    let valid_ac3_candidate_count = valid_ac3.len();
 
     let mut filtered_file = tempfile::tempfile().context("creating filtered TrueHD payload spool")?;
     let mut filtered_len = 0usize;
@@ -665,11 +667,31 @@ fn split_mixed_clip_internal(
     }
 
     ensure!(!truehd_timeline_frames.is_empty(), "no TrueHD access units were extracted");
-    ensure!(
-        expected_filtered_offset == filtered_len,
-        "{} trailing/unclassified bytes remain after the final TrueHD AU",
-        filtered_len.saturating_sub(expected_filtered_offset)
-    );
+    if expected_filtered_offset != filtered_len {
+        let trailing_bytes = filtered_len.saturating_sub(expected_filtered_offset);
+        let preview_len = trailing_bytes.min(32);
+        let mut tail_preview = [0u8; 32];
+        filtered_reader.seek(SeekFrom::Start(expected_filtered_offset as u64))
+            .context("seeking to unclassified TrueHD tail for diagnostics")?;
+        filtered_reader.read_exact(&mut tail_preview[..preview_len])
+            .context("reading unclassified TrueHD tail preview")?;
+        let tail_preview_hex = tail_preview[..preview_len].iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let trailing_source_start = original_offset(&runs, expected_filtered_offset);
+        let last_au = truehd_timeline_frames.last()
+            .map(|frame| format!("offset {} length {}", frame.offset, frame.length))
+            .unwrap_or_else(|| "none".to_string());
+        anyhow::bail!(
+            "{trailing_bytes} trailing/unclassified bytes remain after the final TrueHD AU; \
+             source payload {} bytes, filtered payload {} bytes, accounted through filtered offset {}; \
+             last TrueHD AU {last_au}; trailing source offset {:?}; \
+             CRC-valid AC-3 frames removed {}, AC-3 candidates scanned {}; \
+             first {} trailing bytes (hex): {}",
+            data.len(), filtered_len, expected_filtered_offset, trailing_source_start,
+            valid_ac3_candidate_count, scanned_ac3_candidate_count, preview_len, tail_preview_hex
+        );
+    }
 
     let truehd_offsets: Vec<usize> = truehd_timeline_frames.iter().map(|frame| frame.offset).collect();
     let truehd_durations: Vec<Option<i64>> = truehd_timeline_frames.iter().map(|frame| frame.duration_90khz_subticks).collect();
