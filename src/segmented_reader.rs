@@ -104,6 +104,16 @@ impl SegmentedReader {
         self.paths.len()
     }
 
+    /// Snapshot the ordered physical sources, including their logical playlist
+    /// identities. Paths are metadata only; file contents remain lazily read.
+    pub fn sources(&self) -> Vec<SegmentedSource> {
+        self.paths.iter().enumerate().map(|(index, path)| SegmentedSource {
+            path: path.clone(),
+            play_item_index: self.play_item_indices[index],
+            clip_id: self.clip_ids[index].clone(),
+        }).collect()
+    }
+
     /// Physical source transitions encountered so far. These remain available
     /// after EOF and are not hidden by the logical Read interface.
     pub fn segment_boundaries(&self) -> &[SegmentBoundary] {
