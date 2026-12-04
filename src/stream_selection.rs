@@ -319,8 +319,8 @@ impl PlaylistPtsMapper {
         let exact_anchor = provenance.exact_pes_start_anchor()
             .and_then(|anchor| anchor.pts_unwrapped_90khz)
             .or_else(|| initial_timestamp_prefix.then(|| {
-                provenance.pes_anchors.iter()
-                    .find(|anchor| anchor.elementary_start.checked_add(16) == Some(provenance.elementary_start))
+                provenance.initial_timestamp_prefix_anchor.as_ref()
+                    .or_else(|| provenance.pes_anchors.first())
                     .and_then(|anchor| anchor.pts_unwrapped_90khz)
             }).flatten());
         let mapped = if let Some(clip_pts_90khz) = exact_anchor {
