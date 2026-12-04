@@ -41,7 +41,7 @@ pub trait PlaylistFrameSink {
 
 /// Discards selected compressed frames while preserving the normal streaming
 /// analysis, timing and boundary-selection path. Intended for diagnostics.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct DiscardPlaylistFrameSink;
 
 impl PlaylistFrameSink for DiscardPlaylistFrameSink {
