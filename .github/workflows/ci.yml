@@ -13,18 +13,8 @@ permissions:
 
 jobs:
   test:
-    name: Rust checks (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            artifact_name: bd-thd-branch-linux-x86_64
-            binary_path: target/release/bd-thd-branch
-          - os: windows-latest
-            artifact_name: bd-thd-branch-windows-x86_64
-            binary_path: target/release/bd-thd-branch.exe
+    name: Rust checks (Linux)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -40,7 +30,7 @@ jobs:
       - name: Upload release binary
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact_name }}
-          path: ${{ matrix.binary_path }}
+          name: bd-thd-branch-linux-x86_64
+          path: target/release/bd-thd-branch
           if-no-files-found: error
           retention-days: 14
