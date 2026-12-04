@@ -147,6 +147,7 @@ struct PlaylistDiagnosticCapture {
     pusi_global_ranges: Vec<(Option<u64>, Option<u64>)>,
     item_captures: Vec<PlaylistDiagnosticItemCapture>,
     decisions: Vec<FrameSelectionDecision>,
+    truehd_filtered_items: Vec<(usize, usize, u64, usize)>,
     provenance_writer: BufWriter<fs::File>,
 }
 
@@ -202,6 +203,7 @@ impl PlaylistDiagnosticCapture {
             pusi_global_ranges: vec![(None, None); count],
             item_captures: (0..count).map(|_| PlaylistDiagnosticItemCapture::default()).collect(),
             decisions: Vec::new(),
+            truehd_filtered_items: Vec::new(),
             provenance_writer,
         })
     }
@@ -496,6 +498,11 @@ impl PlaylistDiagnosticCapture {
             let edge = Self::truehd_edge(frame, local_offset as u64)?;
             let containing = frame.provenance.pes_anchors.first();
             let local_pts = self.local_pts(item_index, frame)?;
+            if let Some(filtered_offset) = frame.truehd_filtered_offset {
+                self.truehd_filtered_items.push((
+                    filtered_offset, item_index, local_offset as u64, frame.compressed_bytes.len(),
+                ));
+            }
             self.item_captures[item_index].truehd_ranges.push(crate::audio_split::TrueHdRange {
                 offset: local_offset,
                 length: frame.compressed_bytes.len(),
@@ -2593,6 +2600,7 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
         let mut captured = capture.borrow_mut();
         pusi_prefix_play_items = captured.pusi_prefix.clone();
         selection_decisions = captured.decisions.clone();
+        let truehd_filtered_items = captured.truehd_filtered_items.clone();
         for (index, item) in scan.items.iter().enumerate() {
             let item_capture = &mut captured.item_captures[index];
             truehd_access_unit_count = truehd_access_unit_count
@@ -2674,8 +2682,28 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
     let truehd_extractor_errors = stream_report.truehd.extractor_errors;
     let truehd_parse_errors = stream_report.truehd.parse_errors;
     let truehd_decode_errors = stream_report.truehd.decode_errors;
-    let truehd_extractor_error_events = Vec::<PlayItemTrueHdExtractorErrorDiagnostic>::new();
-    let truehd_extractor_error_events_omitted = 0usize;
+    let mut truehd_extractor_error_events = Vec::<PlayItemTrueHdExtractorErrorDiagnostic>::new();
+    let mut truehd_extractor_error_events_omitted = stream_report.truehd.extractor_error_events_omitted;
+    for event in &stream_report.truehd.extractor_error_events {
+        let source_au = truehd_filtered_items.iter().find(|(filtered_offset, _, _, byte_len)|
+            filtered_offset.saturating_add(*byte_len) == event.last_complete_au_end_offset
+        );
+        if let Some((_, item_index, source_offset, byte_len)) = source_au {
+            let mut mapped_event = event.clone();
+            mapped_event.last_complete_source_end_offset = Some(
+                usize::try_from(source_offset.saturating_add(*byte_len as u64))
+                    .context("mapped TrueHD extractor source offset exceeds usize")?
+            );
+            truehd_extractor_error_events.push(PlayItemTrueHdExtractorErrorDiagnostic {
+                play_item_index: scan.items[*item_index].index,
+                clip_id: scan.items[*item_index].clip_id.clone(),
+                event: mapped_event,
+            });
+        } else {
+            truehd_extractor_error_events_omitted =
+                truehd_extractor_error_events_omitted.saturating_add(1);
+        }
+    }
 
     // Selection decisions come only from the shared selector. There is no
     // second PCM comparison or legacy per-PlayItem selection pass here.
