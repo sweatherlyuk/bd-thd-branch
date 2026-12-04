@@ -1314,6 +1314,15 @@ mod tests {
         let segments: [PesSegment; 0] = [];
         let expected = split_mixed_clip_for_playitem(source, &segments, 0, 100).unwrap();
         let actual = split_mixed_clip_for_playitem_bounded(source, &segments, 0, 100).unwrap();
+        let mut stream_writer = MixedClipStreamWriter::new(Vec::new());
+        for chunk in source.chunks(13) { stream_writer.write_all(chunk).unwrap(); }
+        let (filtered, stream_index) = stream_writer.finish().unwrap();
+        let streamed = split_mixed_clip_for_playitem_bounded_stream(
+            std::io::Cursor::new(filtered), &segments, 0, 100, stream_index,
+        ).unwrap();
+        assert_eq!(streamed.report.truehd_timeline_frames, actual.report.truehd_timeline_frames);
+        assert_eq!(streamed.report.truehd_pcm_edge_evidence, actual.report.truehd_pcm_edge_evidence);
+        assert_eq!(streamed.report.ac3_frames, actual.report.ac3_frames);
         assert_eq!(actual.report.truehd_timeline_frames, expected.report.truehd_timeline_frames);
         assert_eq!(actual.report.truehd_pcm_edge_evidence, expected.report.truehd_pcm_edge_evidence);
         assert_eq!(actual.report.ac3_frames, expected.report.ac3_frames);
@@ -1527,6 +1536,15 @@ mod tests {
             unwrapped_pts_90khz: Some(90_000),
         }];
         let split = split_mixed_clip(&mixed, &segments).unwrap();
+        let mut stream_writer = MixedClipStreamWriter::new(Vec::new());
+        for chunk in mixed.chunks(17) { stream_writer.write_all(chunk).unwrap(); }
+        let (filtered, stream_index) = stream_writer.finish().unwrap();
+        let streamed = split_mixed_clip_for_playitem_bounded_stream(
+            std::io::Cursor::new(filtered), &segments, 45_000, 45_001, stream_index,
+        ).unwrap();
+        assert_eq!(streamed.report.truehd_timeline_frames, split.report.truehd_timeline_frames);
+        assert_eq!(streamed.report.ac3_frames, split.report.ac3_frames);
+        assert_eq!(streamed.report.ac3_frames[0].containing_pes_pts_90khz, Some(90_000));
         assert_eq!(split.truehd_bytes, &source[16..]);
         assert_eq!(split.ac3_bytes, valid_ac3_frame());
         assert_eq!(split.report.truehd_access_units.len(), 1);
