@@ -548,7 +548,9 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
             let selected_bytes = selected.compressed_bytes.len() as u64;
             let selected_pts = selected.pts_90khz_subticks
                 .context("selected streamed frame has no playlist PTS")?;
-            writer.write_frame(selected.clone())?;
+            let selected_item = selected.play_item_index;
+            let selected_duration = selected.duration_90khz_subticks;
+            writer.write_frame(selected)?;
             report.selected_frame_count = report.selected_frame_count.saturating_add(1);
             report.output_bytes = report.output_bytes
                 .checked_add(selected_bytes)
@@ -556,12 +558,12 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
             if report.initial_offset_90khz_subticks.is_none() {
                 report.initial_offset_90khz_subticks = Some(selected_pts);
             }
-            let item_index = selected.play_item_index.checked_sub(1)
+            let item_index = selected_item.checked_sub(1)
                 .context("streamed PlayItem index is not one-based")?;
             let item_count = report.per_play_item_frame_counts.get_mut(item_index)
                 .context("selected frame PlayItem is outside the playlist report")?;
             *item_count = item_count.saturating_add(1);
-            if let Some(duration) = selected.duration_90khz_subticks {
+            if let Some(duration) = selected_duration {
                 continuity_intervals.push((selected_pts, duration));
             }
             Ok(())
@@ -619,7 +621,9 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
             let selected_bytes = selected.compressed_bytes.len() as u64;
             let selected_pts = selected.pts_90khz_subticks
                 .context("final selected streamed frame has no playlist PTS")?;
-            writer.write_frame(selected.clone())?;
+            let selected_item = selected.play_item_index;
+            let selected_duration = selected.duration_90khz_subticks;
+            writer.write_frame(selected)?;
             report.selected_frame_count = report.selected_frame_count.saturating_add(1);
             report.output_bytes = report.output_bytes
                 .checked_add(selected_bytes)
@@ -627,12 +631,12 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
             if report.initial_offset_90khz_subticks.is_none() {
                 report.initial_offset_90khz_subticks = Some(selected_pts);
             }
-            let item_index = selected.play_item_index.checked_sub(1)
+            let item_index = selected_item.checked_sub(1)
                 .context("final streamed PlayItem index is not one-based")?;
             let item_count = report.per_play_item_frame_counts.get_mut(item_index)
                 .context("final selected frame PlayItem is outside the playlist report")?;
             *item_count = item_count.saturating_add(1);
-            if let Some(duration) = selected.duration_90khz_subticks {
+            if let Some(duration) = selected_duration {
                 continuity_intervals.push((selected_pts, duration));
             }
             Ok(())
