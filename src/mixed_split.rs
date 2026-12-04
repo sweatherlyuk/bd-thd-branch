@@ -105,14 +105,25 @@ pub struct MixedClipStreamWriter<W: Write> {
     runs: Vec<KeptRun>,
     source_len: usize,
     filtered_len: usize,
+    ac3_frame_callback: Option<Box<dyn FnMut(&Ac3Candidate, &[u8]) -> std::io::Result<()>>>,
 }
 
 impl<W: Write> MixedClipStreamWriter<W> {
     pub fn new(output: W) -> Self {
         Self {
             output, source_output: None, scanner: Ac3StreamScanner::new(), candidates: Vec::new(),
-            runs: Vec::new(), source_len: 0, filtered_len: 0,
+            runs: Vec::new(), source_len: 0, filtered_len: 0, ac3_frame_callback: None,
         }
+    }
+
+    /// Attach a synchronous consumer for complete CRC-valid AC-3 frames. Frame
+    /// bytes are borrowed only during the callback and are released immediately.
+    pub fn with_ac3_frame_callback(
+        mut self,
+        callback: impl FnMut(&Ac3Candidate, &[u8]) -> std::io::Result<()> + 'static,
+    ) -> Self {
+        self.ac3_frame_callback = Some(Box::new(callback));
+        self
     }
 
     pub fn with_source_spool(output: W, source_output: impl Write + 'static) -> Self {
@@ -122,6 +133,11 @@ impl<W: Write> MixedClipStreamWriter<W> {
     }
 
     fn accept_scan(&mut self, scan: crate::audio_split::Ac3StreamScanOutput) -> std::io::Result<()> {
+        if let Some(callback) = self.ac3_frame_callback.as_mut() {
+            for (candidate, bytes) in &scan.ac3_frame_payloads {
+                callback(candidate, bytes)?;
+            }
+        }
         self.candidates.extend(scan.candidates);
         for (source_offset, bytes) in scan.payload_runs {
             if bytes.is_empty() { continue; }

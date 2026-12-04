@@ -174,6 +174,10 @@ pub fn find_ac3_candidates(data: &[u8], truehd_ranges: &[(usize, usize)]) -> Vec
 pub struct Ac3StreamScanOutput {
     pub payload_runs: Vec<(u64, Vec<u8>)>,
     pub ac3_frames: Vec<Ac3Candidate>,
+    /// Complete CRC-valid AC-3 frame bytes, released with their metadata so a
+    /// streaming consumer can decode/emit them without rereading a source spool.
+    /// This collection is bounded by the current scanner push, not the stream.
+    pub ac3_frame_payloads: Vec<(Ac3Candidate, Vec<u8>)>,
     pub candidates: Vec<Ac3Candidate>,
 }
 
@@ -279,6 +283,7 @@ impl Ac3StreamScanner {
             };
             output.candidates.push(candidate.clone());
             if candidate.crc_valid() {
+                output.ac3_frame_payloads.push((candidate.clone(), self.pending[pos..end].to_vec()));
                 if emit_payload && cursor < pos {
                     output.payload_runs.push((
                         self.pending_offset.saturating_add(cursor as u64),
@@ -690,6 +695,19 @@ mod ac3_stream_scanner_tests {
             coalesced.push((offset, bytes));
         }
         (coalesced, frames, candidates)
+    }
+
+    #[test]
+    fn scanner_releases_crc_valid_frame_bytes_incrementally() {
+        let mut input = vec![0x55; 19];
+        let frame = valid_frame();
+        input.extend_from_slice(&frame);
+        let mut scanner = Ac3StreamScanner::new();
+        let output = scanner.push_bytes(&input);
+        assert_eq!(output.ac3_frame_payloads.len(), 1);
+        assert_eq!(output.ac3_frame_payloads[0].0.offset, 19);
+        assert_eq!(output.ac3_frame_payloads[0].1, frame);
+        assert_eq!(output.ac3_frame_payloads[0].0.crc_valid(), true);
     }
 
     #[test]
