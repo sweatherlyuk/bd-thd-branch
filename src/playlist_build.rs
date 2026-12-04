@@ -2664,8 +2664,6 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
     )?;
     crate::write_json(&video_timing, &video_timing_json_path)?;
     crate::video_timing::write_boundaries_csv(&video_timing, &video_timing_csv_path)?;
-    crate::video_timing::write_pes_csv(&video_timing, &video_timing_pes_csv_path)?;
-    crate::video_timing::write_access_units_csv(&video_timing, &video_timing_access_units_csv_path)?;
 
     let truehd_extractor_errors = stream_report.truehd.extractor_errors;
     let truehd_parse_errors = stream_report.truehd.parse_errors;
