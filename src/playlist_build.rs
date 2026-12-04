@@ -647,7 +647,10 @@ impl PlaylistDiagnosticCapture {
         anchor_unwrapped: Option<i64>,
         anchor_delta: Option<i64>,
     ) -> Result<()> {
-        let writer = self.audio_timing_writer.as_mut().context("audio timing scratch writer is unavailable")?;
+        let Some(writer) = self.audio_timing_writer.as_mut() else {
+            // Per-AU timing rows are only needed for the opt-in full audio CSV.
+            return Ok(());
+        };
         let codec = match frame.codec { StreamCodec::TrueHd => "TrueHD", StreamCodec::Ac3 => "AC-3" };
         let item = &self.items[item_index];
         let value = serde_json::json!({
@@ -2426,8 +2429,12 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
     let video_timing_pes_csv_path = output_dir.join("video-timing-pes.csv");
     let video_timing_access_units_csv_path = output_dir.join("video-timing-access-units.csv");
     let audio_timing_csv_path = output_dir.join("audio-timing.csv");
-    let audio_timing_stream_file = tempfile::NamedTempFile::new_in(output_dir)
-        .context("creating streamed audio timing metadata scratch file")?;
+    let audio_timing_stream_file = if full_audio_timing {
+        Some(tempfile::NamedTempFile::new_in(output_dir)
+            .context("creating streamed audio timing metadata scratch file")?)
+    } else {
+        None
+    };
     let truehd_internal_timing_json_path = output_dir.join("truehd-internal-timing.json");
     let truehd_internal_timing_csv_path = output_dir.join("truehd-internal-timing.csv");
     let truehd_internal_boundaries_csv_path = output_dir.join("truehd-internal-boundaries.csv");
@@ -2457,8 +2464,11 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
     // Both diagnostic observers and the PES event callback feed one compact
     // collector. Frame payloads/PCM are copied only into bounded boundary
     // windows; per-AU timing metadata is streamed to temporary files.
-    let audio_timing_writer = Some(BufWriter::new(audio_timing_stream_file.reopen()
-        .context("opening audio timing metadata scratch file")?));
+    let audio_timing_writer = audio_timing_stream_file.as_ref()
+        .map(|file| file.reopen()
+            .context("opening audio timing metadata scratch file")
+            .map(BufWriter::new))
+        .transpose()?;
     let truehd_internal_timing_spool = if include_truehd_internal_timing {
         Some(tempfile::NamedTempFile::new_in(output_dir)
             .context("creating TrueHD internal-timing metadata scratch file")?)
@@ -2821,8 +2831,10 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
         "ac3": av_timing.audio_play_items.iter().filter(|row| row.codec == "AC-3").collect::<Vec<_>>()
     }), &audio_timing_json_path)?;
     if full_audio_timing {
+        let streamed_rows = audio_timing_stream_file.as_ref()
+            .context("full audio timing was requested but its scratch file was not created")?;
         write_audio_timing_csv_from_stream(
-            &audio_timing_csv_path, audio_timing_stream_file.path(), &selection_decisions,
+            &audio_timing_csv_path, streamed_rows.path(), &selection_decisions,
         )?;
     }
     drop(audio_timing_stream_file);
