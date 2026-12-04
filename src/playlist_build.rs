@@ -1392,6 +1392,9 @@ pub fn build_playlist_candidates(
         let (filtered_writer, stream_index) = es_writer
             .finish().context("finishing incremental mixed-audio filtering")?;
         drop(filtered_writer);
+        ensure!(stream_index.source_len() as u64 == demux_report.elementary_bytes,
+            "incremental filter received {} source bytes but demux reported {}",
+            stream_index.source_len(), demux_report.elementary_bytes);
         let mut source_es_file = fs::File::open(&es_path)
             .with_context(|| format!("opening temporary original elementary payload {}", es_path.display()))?;
         let filtered_es_file = fs::File::open(&filtered_path)
@@ -1856,6 +1859,9 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
             audio_demux_cache.insert(cache_key.clone(), (es_path.clone(), filtered_path.clone(), demux_report.clone(), stream_index.clone()));
             (es_path, filtered_path, demux_report, stream_index)
         };
+        ensure!(stream_index.source_len() as u64 == demux_report.elementary_bytes,
+            "incremental diagnostic filter received {} source bytes but demux reported {}",
+            stream_index.source_len(), demux_report.elementary_bytes);
         let mut es_file = fs::File::open(&filtered_path).with_context(|| format!("opening temporary filtered TrueHD payload {}", filtered_path.display()))?;
         let mut source_es_file = fs::File::open(&es_path).with_context(|| format!("opening original elementary payload {}", es_path.display()))?;
         let filtered_payload_len = stream_index.filtered_len();
