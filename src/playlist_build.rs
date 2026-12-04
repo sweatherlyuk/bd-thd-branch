@@ -2555,6 +2555,55 @@ mod pcm_duplicate_selection_tests {
         assert_eq!(plan.play_items[0].dropped_frame_indices, vec![1]);
     }
 
+    fn configure_cc6(
+        timelines: &mut [PlayItemAudioTimeline],
+        plan: &mut PlaylistFrameSelectionPlan,
+    ) {
+        timelines[1].connection_condition = Some(6);
+        plan.connections[0].connection_condition = 6;
+    }
+
+    #[test]
+    fn cc6_drops_outgoing_minor_copy_when_incoming_is_major_sync() {
+        let (mut timelines, edges, ranges, mut plan) = fixture(false, true);
+        configure_cc6(&mut timelines, &mut plan);
+        let removed = apply_pcm_duplicate_selection(&timelines, &edges, &ranges, &mut plan).unwrap();
+        assert_eq!(removed, 1);
+        assert_eq!(plan.play_items[0].dropped_frame_indices, vec![1]);
+        assert!(plan.play_items[1].selected_frame_indices.contains(&0));
+    }
+
+    #[test]
+    fn cc6_drops_incoming_minor_copy_when_outgoing_is_major_sync() {
+        let (mut timelines, edges, ranges, mut plan) = fixture(true, false);
+        configure_cc6(&mut timelines, &mut plan);
+        let removed = apply_pcm_duplicate_selection(&timelines, &edges, &ranges, &mut plan).unwrap();
+        assert_eq!(removed, 1);
+        assert!(plan.play_items[0].selected_frame_indices.contains(&1));
+        assert_eq!(plan.play_items[1].dropped_frame_indices, vec![0]);
+    }
+
+    #[test]
+    fn cc6_retains_both_matching_copies_when_both_are_major_syncs() {
+        let (mut timelines, edges, ranges, mut plan) = fixture(true, true);
+        configure_cc6(&mut timelines, &mut plan);
+        let removed = apply_pcm_duplicate_selection(&timelines, &edges, &ranges, &mut plan).unwrap();
+        assert_eq!(removed, 0);
+        assert!(plan.play_items[0].selected_frame_indices.contains(&1));
+        assert!(plan.play_items[1].selected_frame_indices.contains(&0));
+    }
+
+    #[test]
+    fn cc6_retains_both_matching_copies_when_major_sync_status_is_unknown() {
+        let (mut timelines, edges, mut ranges, mut plan) = fixture(true, false);
+        configure_cc6(&mut timelines, &mut plan);
+        ranges[1].clear();
+        let removed = apply_pcm_duplicate_selection(&timelines, &edges, &ranges, &mut plan).unwrap();
+        assert_eq!(removed, 0);
+        assert!(plan.play_items[0].selected_frame_indices.contains(&1));
+        assert!(plan.play_items[1].selected_frame_indices.contains(&0));
+    }
+
     #[test]
     fn does_not_compare_two_views_of_the_same_presentation_unit() {
         let (mut timelines, edges, ranges, mut plan) = fixture(false, false);
