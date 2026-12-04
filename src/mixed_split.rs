@@ -62,6 +62,9 @@ pub struct MixedClipStreamIndex {
 impl MixedClipStreamIndex {
     pub fn source_len(&self) -> usize { self.source_len }
     pub fn filtered_len(&self) -> usize { self.filtered_len }
+    pub fn deferred_ac3_candidate(&self) -> Option<&Ac3Candidate> {
+        self.deferred_candidate.as_ref()
+    }
 }
 
 /// A demux sink that removes only complete, CRC-valid AC-3 frames as bytes arrive.
@@ -948,7 +951,7 @@ mod tests {
         assert!(filtered.is_empty());
         assert_eq!(index.source_len(), partial.len());
         assert_eq!(index.filtered_len(), 0);
-        let deferred = index.deferred_candidate.as_ref().unwrap();
+        let deferred = index.deferred_ac3_candidate().unwrap();
         assert_eq!(deferred.offset, 0);
         assert!(!deferred.complete);
         assert!(!deferred.crc_valid());
@@ -967,7 +970,7 @@ mod tests {
         assert!(next_filtered.is_empty());
         assert_eq!(next_index.candidates.len(), 1);
         assert!(next_index.candidates[0].crc_valid());
-        assert!(next_index.deferred_candidate.is_none());
+        assert!(next_index.deferred_ac3_candidate().is_none());
     }
 
     #[test]
@@ -1188,7 +1191,7 @@ mod tests {
 
     fn valid_448kbps_ac3_frame() -> Vec<u8> {
         let mut frame = vec![0u8; 1792];
-        frame[..8].copy_from_slice(&[0x0b, 0x77, 0, 0, 28, 8 << 3, 0, 0]);
+        frame[..8].copy_from_slice(&[0x0b, 0x77, 0, 0, 30, 8 << 3, 0, 0]);
         for value in 0..=u16::MAX {
             frame[2..4].copy_from_slice(&value.to_be_bytes());
             if crc16(&frame[2..1120]) == 0 {
