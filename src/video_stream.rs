@@ -36,6 +36,7 @@ struct PesState {
     index: u64,
     header: Vec<u8>,
     header_end: Option<usize>,
+    header_parsed: bool,
     payload_left: Option<usize>,
     pts: Option<u64>,
     unwrapped_pts: Option<i64>,
@@ -48,6 +49,7 @@ impl PesState {
             index,
             header: Vec::with_capacity(264),
             header_end: None,
+            header_parsed: false,
             payload_left: None,
             pts: None,
             unwrapped_pts: None,
@@ -242,7 +244,9 @@ where
         if state.header.len() < header_end {
             return Ok(());
         }
+    }
 
+    if !state.header_parsed {
         let declared = u16::from_be_bytes([state.header[4], state.header[5]]) as usize;
         let declared_end = if declared == 0 { None } else { Some(6usize.checked_add(declared).context("PES packet length overflow")?) };
         if let Some(end) = declared_end {
@@ -262,6 +266,7 @@ where
             report.timestamped_pes_packets += 1;
         }
         report.pes_packets += 1;
+        state.header_parsed = true;
     }
 
     if state.header_end.is_some() && !bytes.is_empty() {
