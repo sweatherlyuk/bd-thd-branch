@@ -982,6 +982,7 @@ pub fn collect_with_csv(
 /// authoritative playlist-wide demux pass. No transport or elementary-stream spool
 /// and no second read of the source M2TS files are required.
 
+#[derive(Debug)]
 enum VideoPacketMessage {
     Packet { bytes: [u8; 192], len: usize },
     EndItem,
