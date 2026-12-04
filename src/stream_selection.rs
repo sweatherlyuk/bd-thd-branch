@@ -704,6 +704,7 @@ mod tests {
                 pts_90khz: Some(pts as u64),
                 pts_unwrapped_90khz: Some(pts),
             }],
+            initial_timestamp_prefix_anchor: None,
             physical_sources: Vec::new(),
         }
     }
@@ -754,11 +755,17 @@ mod tests {
             elementary_start: 1_016,
             elementary_end: 1_020,
             pes_anchors: vec![crate::PesFrameAnchor {
-                index: 2,
+                index: 3,
                 elementary_start: 1_000,
+                pts_90khz: Some(200),
+                pts_unwrapped_90khz: Some(200),
+            }],
+            initial_timestamp_prefix_anchor: Some(crate::PesFrameAnchor {
+                index: 2,
+                elementary_start: 900,
                 pts_90khz: Some(100),
                 pts_unwrapped_90khz: Some(100),
-            }],
+            }),
             physical_sources: Vec::new(),
         };
         let mut mapper = PlaylistPtsMapper::new(timings.clone()).unwrap();
