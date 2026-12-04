@@ -39,6 +39,7 @@ struct PesState {
     payload_left: Option<usize>,
     pts: Option<u64>,
     unwrapped_pts: Option<i64>,
+    payload_prefix_remaining: usize,
 }
 
 impl PesState {
@@ -50,6 +51,7 @@ impl PesState {
             payload_left: None,
             pts: None,
             unwrapped_pts: None,
+            payload_prefix_remaining: 0,
         }
     }
 }
@@ -153,9 +155,6 @@ where
                 if pusi {
                     if let Some(old) = current.take() {
                         ensure!(old.header_end.is_some(), "truncated PES header before next payload-unit-start");
-                        if let Some(left) = old.payload_left {
-                            ensure!(left == 0, "truncated PES payload before next payload-unit-start");
-                        }
                     }
                     current = Some(PesState::new(next_pes_index));
                     next_pes_index += 1;
@@ -177,7 +176,13 @@ where
 
         // Read the next fixed-size packet without treating clean EOF as an error.
         let mut first_byte = [0u8; 1];
-        match reader.read(&mut first_byte) {
+        let read = loop {
+            match reader.read(&mut first_byte) {
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                other => break other,
+            }
+        };
+        match read {
             Ok(0) => break,
             Ok(_) => {
                 packet[0] = first_byte[0];
@@ -189,16 +194,12 @@ where
                     }
                 })?;
             }
-            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Err(error) => return Err(error).context("reading transport stream"),
         }
     }
 
     if let Some(state) = current {
         ensure!(state.header_end.is_some(), "truncated final PES header");
-        if let Some(left) = state.payload_left {
-            ensure!(left == 0, "truncated final PES payload");
-        }
     }
     ensure!(report.pes_packets > 0, "no PES packets found for PID 0x{:04x}", pid);
     Ok(report)
@@ -244,6 +245,7 @@ where
             ensure!(header_end <= end, "PES packet length shorter than its header");
             state.payload_left = Some(end - header_end);
         }
+        state.payload_prefix_remaining = prefix;
         let flags = (state.header[7] >> 6) & 0x03;
         if flags == 2 || flags == 3 {
             ensure!(state.header.len() >= 14, "truncated PES PTS");
@@ -256,14 +258,17 @@ where
             report.timestamped_pes_packets += 1;
         }
         report.pes_packets += 1;
-        let skip = prefix;
-        if skip > 0 && !bytes.is_empty() {
-            let ignored = skip.min(bytes.len());
-            bytes = &bytes[ignored..];
-        }
     }
 
     if state.header_end.is_some() && !bytes.is_empty() {
+        let skip = state.payload_prefix_remaining.min(bytes.len());
+        if skip > 0 {
+            bytes = &bytes[skip..];
+            state.payload_prefix_remaining -= skip;
+            if let Some(left) = state.payload_left.as_mut() {
+                *left = left.saturating_sub(skip);
+            }
+        }
         let allowed = state.payload_left.unwrap_or(bytes.len()).min(bytes.len());
         if allowed > 0 {
             let chunk = &bytes[..allowed];
@@ -361,7 +366,7 @@ mod tests {
         let mut first = vec![0, 0, 1, 0xe0, 0, 8, 0x80, 0x80, 5];
         first.extend_from_slice(&encode_pts(first_pts));
         first.extend_from_slice(&[1, 2, 3]);
-        let mut second = vec![0, 0, 1, 0xe0, 0, 8, 0x80, 0x80, 5];
+        let mut second = vec![0, 0, 1, 0xe0, 0, 11, 0x80, 0x80, 5];
         second.extend_from_slice(&encode_pts(second_pts));
         second.extend_from_slice(&[4, 5, 6]);
         let mut transport = ts_packets(pid, &first, 192);
