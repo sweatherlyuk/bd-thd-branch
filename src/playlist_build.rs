@@ -2405,6 +2405,8 @@ pub fn build_playlist_candidates(
             clip_id: item.clip_id.clone(),
             connection_condition: Some(item.connection_condition),
             audio_pid: item.matched_truehd_pids[0],
+            video_pid: None,
+            video_coding_type: None,
         })
     }).collect::<Result<Vec<_>>>()?;
     let stream_plan = PlaylistStreamPlan::new(stream_items)
@@ -2759,16 +2761,68 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
             clip_id: item.clip_id.clone(),
             connection_condition: Some(item.connection_condition),
             audio_pid: item.matched_truehd_pids[0],
+            video_pid: (item.playlist_primary_video_pids.len() == 1)
+                .then_some(item.playlist_primary_video_pids[0]),
+            video_coding_type: (item.playlist_primary_video_coding_types.len() == 1)
+                .then_some(item.playlist_primary_video_coding_types[0]),
         })
     }).collect::<Result<Vec<_>>>()?;
     let stream_plan = PlaylistStreamPlan::new(stream_items)
         .context("constructing authoritative diagnostic streaming plan")?;
+
+    // Capture only the selected primary-video TS packets while the shared
+    // playlist reader is already traversing each M2TS for audio. One temporary
+    // packet spool per logical PlayItem keeps PID changes and repeated clips
+    // distinct; the video codec parser still runs independently afterwards.
+    let mut video_transport_spools = scan.items.iter()
+        .map(|_| tempfile::tempfile().context("creating temporary per-PlayItem video transport spool"))
+        .collect::<Result<Vec<_>>>()?;
+    let mut video_item_start_offsets = Vec::with_capacity(scan.items.len());
+    let mut video_logical_offset = 0u64;
+    for item in &scan.items {
+        video_item_start_offsets.push(video_logical_offset);
+        video_logical_offset = video_logical_offset.checked_add(
+            fs::metadata(&item.stream_path)
+                .with_context(|| format!("reading video source length for {}", item.stream_path))?
+                .len()
+        ).context("playlist video source offset overflow")?;
+    }
+    let mut active_video_item = 0usize;
+    let mut capture_video_transport_packet = |packet_offset: u64, packet: &[u8]| -> Result<()> {
+        while video_item_start_offsets.get(active_video_item + 1)
+            .is_some_and(|start| *start <= packet_offset)
+        {
+            active_video_item += 1;
+        }
+        let item = &scan.items[active_video_item];
+        let Some(video_pid) = item.playlist_primary_video_pids
+            .first().copied().filter(|_| item.playlist_primary_video_pids.len() == 1
+                && item.playlist_primary_video_coding_types.len() == 1)
+        else {
+            return Ok(());
+        };
+        let sync_offset = match packet.len() {
+            188 => 0,
+            192 => 4,
+            other => anyhow::bail!("unexpected transport packet size {other}"),
+        };
+        let ts = &packet[sync_offset..];
+        ensure!(ts.first() == Some(&0x47), "TS sync byte missing during shared video capture");
+        let packet_pid = (((ts[1] & 0x1f) as u16) << 8) | ts[2] as u16;
+        if packet_pid == video_pid {
+            video_transport_spools[active_video_item].write_all(packet)
+                .context("writing selected video transport packet spool")?;
+        }
+        Ok(())
+    };
     let event_capture = Rc::clone(&capture);
-    let stream_report = stream_plan.run_observed(
+    let stream_report = stream_plan.run_observed_with_transport_packets(
         PlaylistDiagnosticObserver(Rc::clone(&capture)),
         PlaylistDiagnosticObserver(Rc::clone(&capture)),
         move |event| event_capture.borrow_mut().observe_pes_event(event),
-    ).context("running authoritative playlist audio diagnostics")?;
+        &mut capture_video_transport_packet,
+    ).context("running authoritative playlist audio/video transport diagnostics")?;
+    drop(capture_video_transport_packet);
     ensure!(stream_report.demux.continuity_errors == 0,
         "playlist audio PID schedule has {} transport continuity errors",
         stream_report.demux.continuity_errors);
@@ -2874,7 +2928,12 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
         }
     }
 
-    let video_timing = crate::video_timing::collect(&scan.items);
+    let mut video_collector = crate::video_timing::VideoTimingCollector::new(scan.items.len());
+    for (item, transport_spool) in scan.items.iter().zip(video_transport_spools.iter_mut()) {
+        transport_spool.flush().context("flushing shared-pass video transport spool")?;
+        video_collector.push_item_from_transport_spool(item, transport_spool);
+    }
+    let video_timing = video_collector.finish();
     crate::write_json(&video_timing, &video_timing_json_path)?;
     crate::video_timing::write_boundaries_csv(&video_timing, &video_timing_csv_path)?;
     crate::video_timing::write_pes_csv(&video_timing, &video_timing_pes_csv_path)?;
