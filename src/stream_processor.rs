@@ -7,8 +7,9 @@
 
 use anyhow::{ensure, Result};
 
+use crate::audio_split::Ac3StreamScanner;
 use crate::{
-    Ac3Candidate, Ac3StreamScanner, DemuxReport, PesEvent, TrueHdAccessUnit,
+    Ac3Candidate, DemuxReport, PesEvent, TrueHdAccessUnit,
     TrueHdStreamProcessor, TrueHdStreamSummary,
 };
 
