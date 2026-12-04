@@ -744,6 +744,7 @@ mod tests {
             source_offset: offset,
             pts_90khz_subticks: Some(pts),
             duration_90khz_subticks: Some(1),
+            truehd_filtered_offset: None,
             truehd_input_timing_16: None,
             truehd_restart_output_timings: Vec::new(),
             parser_branch_advance_samples: None,
