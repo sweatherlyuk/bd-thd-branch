@@ -957,7 +957,7 @@ where
                 source, payload_len, elementary_start, &sources, &boundaries.borrow(),
             )
         },
-        &mut on_transport_packet,
+        on_transport_packet,
     )?;
     result.0.source_segment_boundaries = reader.segment_boundaries().to_vec();
     Ok(result)
