@@ -14,10 +14,10 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use crate::{
-    DemuxReport, MixedAudioStreamProcessor, MixedAudioStreamSummary,
-    PesEvent, PlayItemTiming, PlaylistStreamWriter, PlaylistStreamWriterReport,
-    SegmentedReader, SegmentedSource, StreamCodec, StreamPlaylistItem,
-    TrueHdStreamSummary,
+    DemuxReport, InterleavedFrameSink, InterleavedStreamMergeReport,
+    MixedAudioStreamProcessor, MixedAudioStreamSummary, PesEvent, PlayItemTiming,
+    PlaylistStreamWriter, PlaylistStreamWriterReport, SegmentedReader,
+    SegmentedSource, StreamCodec, StreamPlaylistItem, TrueHdStreamSummary,
 };
 
 /// One selected MPLS PlayItem and its corresponding physical M2TS source.
@@ -120,7 +120,71 @@ pub struct PlaylistStreamRunOutput<TrueHdOutput, Ac3Output> {
     pub ac3_output: Ac3Output,
 }
 
+/// Combined output from the PTS-ordered TrueHD/AC-3 playlist runner.
+pub struct PlaylistInterleavedStreamRunOutput<Output> {
+    pub report: PlaylistStreamRunReport,
+    pub interleaved_merge: InterleavedStreamMergeReport,
+    pub output: Output,
+}
+
 impl PlaylistStreamPlan {
+    /// Run the playlist with the same reconstructed-PTS ordering as the
+    /// established interleaved assembler. The online merger holds only frames
+    /// beyond the two-codec PTS watermark and fails closed at its hard memory cap.
+    pub fn run_interleaved<Output, EventCallback>(
+        self,
+        output: Output,
+        mut on_event: EventCallback,
+    ) -> Result<PlaylistInterleavedStreamRunOutput<Output>>
+    where
+        Output: Write,
+        EventCallback: for<'a> FnMut(PesEvent<'a>) -> Result<()>,
+    {
+        let pid_schedule = self.pid_schedule()?;
+        let items = self.stream_items();
+        let mut reader = SegmentedReader::with_sources(self.sources());
+        let (truehd_sink, ac3_sink, merge_handle) = InterleavedFrameSink::pair(output);
+        let mut truehd_writer =
+            PlaylistStreamWriter::new(StreamCodec::TrueHd, items.clone(), truehd_sink)?;
+        let mut ac3_writer =
+            PlaylistStreamWriter::new(StreamCodec::Ac3, items, ac3_sink)?;
+
+        let (demux, mixed_audio, truehd) =
+            crate::demux_segmented_pid_schedule_to_mixed_processors_with_provenance(
+                &mut reader,
+                &pid_schedule,
+                0,
+                MixedAudioStreamProcessor::new(),
+                &mut on_event,
+                |au, provenance| {
+                    truehd_writer.push_truehd_au(au, provenance)?;
+                    Ok(())
+                },
+                |candidate, bytes, provenance| {
+                    ac3_writer.push_ac3_frame(&candidate, bytes, provenance)?;
+                    Ok(())
+                },
+            ).context("processing playlist-wide interleaved audio stream")?;
+
+        let truehd_writer_report = truehd_writer.finish()?;
+        let ac3_writer_report = ac3_writer.finish()?;
+        drop(truehd_writer.into_inner()?);
+        drop(ac3_writer.into_inner()?);
+        let (interleaved_merge, output) = merge_handle.finish()?;
+
+        Ok(PlaylistInterleavedStreamRunOutput {
+            report: PlaylistStreamRunReport {
+                demux,
+                mixed_audio,
+                truehd,
+                truehd_writer: truehd_writer_report,
+                ac3_writer: ac3_writer_report,
+            },
+            interleaved_merge,
+            output,
+        })
+    }
+
     /// Run one stateful demux/processor across every PlayItem source.
     ///
     /// The TrueHD output is required. Supply an AC-3 sink only when the selected
