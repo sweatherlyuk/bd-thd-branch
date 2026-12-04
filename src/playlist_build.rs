@@ -2506,13 +2506,14 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
     let stream_plan = PlaylistStreamPlan::new(stream_items)
         .context("constructing authoritative diagnostic streaming plan")?;
 
-    // Capture only the selected primary-video TS packets while the shared
-    // playlist reader is already traversing each M2TS for audio. One temporary
-    // packet spool per logical PlayItem keeps PID changes and repeated clips
-    // distinct; the video codec parser still runs independently afterwards.
-    let mut video_transport_spools = scan.items.iter()
-        .map(|_| tempfile::tempfile().context("creating temporary per-PlayItem video transport spool"))
-        .collect::<Result<Vec<_>>>()?;
+    // Route selected primary-video packets from the same shared source pass
+    // into a bounded incremental TS/PES and codec-scanning pipeline. Each
+    // logical PlayItem gets a separate scanner, including repeated clip paths.
+    let video_timing_stream = crate::video_timing::VideoTimingPacketStream::new(
+        &scan.items,
+        Some(&video_timing_pes_csv_path),
+        Some(&video_timing_access_units_csv_path),
+    )?;
     let mut video_item_start_offsets = Vec::with_capacity(scan.items.len());
     let mut video_logical_offset = 0u64;
     for item in &scan.items {
@@ -2528,6 +2529,7 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
         while video_item_start_offsets.get(active_video_item + 1)
             .is_some_and(|start| *start <= packet_offset)
         {
+            video_timing_stream.finish_item()?;
             active_video_item += 1;
         }
         let item = &scan.items[active_video_item];
@@ -2543,11 +2545,10 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
             other => anyhow::bail!("unexpected transport packet size {other}"),
         };
         let ts = &packet[sync_offset..];
-        ensure!(ts.first() == Some(&0x47), "TS sync byte missing during shared video capture");
+        ensure!(ts.first() == Some(&0x47), "TS sync byte missing during shared video routing");
         let packet_pid = (((ts[1] & 0x1f) as u16) << 8) | ts[2] as u16;
         if packet_pid == video_pid {
-            video_transport_spools[active_video_item].write_all(packet)
-                .context("writing selected video transport packet spool")?;
+            video_timing_stream.push_packet(packet)?;
         }
         Ok(())
     };
@@ -2559,6 +2560,11 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
         &mut capture_video_transport_packet,
     ).context("running authoritative playlist audio/video transport diagnostics")?;
     drop(capture_video_transport_packet);
+    // Close the final item and any trailing empty logical items. This also
+    // ensures the worker finalises each codec scanner at the correct boundary.
+    for _ in active_video_item..scan.items.len() {
+        video_timing_stream.finish_item()?;
+    }
     ensure!(stream_report.demux.continuity_errors == 0,
         "playlist audio PID schedule has {} transport continuity errors",
         stream_report.demux.continuity_errors);
@@ -2663,15 +2669,7 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
         }
     }
 
-    for transport_spool in video_transport_spools.iter_mut() {
-        transport_spool.flush().context("flushing shared-pass video transport spool")?;
-    }
-    let video_timing = crate::video_timing::collect_from_transport_spools(
-        &scan.items,
-        &mut video_transport_spools,
-        Some(&video_timing_pes_csv_path),
-        Some(&video_timing_access_units_csv_path),
-    )?;
+    let video_timing = video_timing_stream.finish()?;
     crate::write_json(&video_timing, &video_timing_json_path)?;
     crate::video_timing::write_boundaries_csv(&video_timing, &video_timing_csv_path)?;
 
