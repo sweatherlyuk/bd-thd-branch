@@ -3621,9 +3621,9 @@ mod ac3_pcm_duplicate_tests {
         let csv = fs::read_to_string(output).unwrap();
         let lines = csv.lines().collect::<Vec<_>>();
         assert_eq!(lines.len(), 3);
-        assert!(lines[1].starts_with("TrueHD,1,00001,"));
+        assert!(lines[1].starts_with("\"TrueHD\",1,\"00001\","));
         assert!(lines[1].ends_with(",false"));
-        assert!(lines[2].starts_with("AC-3,1,00001,"));
+        assert!(lines[2].starts_with("\"AC-3\",1,\"00001\","));
         assert!(lines[2].ends_with(",true"));
     }
 
