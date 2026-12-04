@@ -615,6 +615,25 @@ mod tests {
     }
 
     #[test]
+    fn online_merge_handles_small_pts_regression_at_playitem_boundary() {
+        let mut merge = InterleavedFrameMergeWriter::new(Vec::new());
+        merge.push(frame(StreamCodec::TrueHd, 1, 0, 100, b'a')).unwrap();
+        merge.push(frame(StreamCodec::TrueHd, 1, 1, 180, b'b')).unwrap();
+        merge.push(frame(StreamCodec::Ac3, 1, 2, 120, b'c')).unwrap();
+        merge.push(frame(StreamCodec::Ac3, 1, 3, 190, b'd')).unwrap();
+
+        // The first retained frame of PlayItem 2 may be before its IN point,
+        // and therefore slightly earlier than the outgoing PlayItem's tail.
+        merge.push(frame(StreamCodec::TrueHd, 2, 4, 170, b'e')).unwrap();
+        merge.push(frame(StreamCodec::Ac3, 2, 5, 175, b'f')).unwrap();
+        merge.push(frame(StreamCodec::TrueHd, 2, 6, 220, b'g')).unwrap();
+        merge.push(frame(StreamCodec::Ac3, 2, 7, 230, b'h')).unwrap();
+
+        merge.finish().unwrap();
+        assert_eq!(merge.writer, b"acefb dgh".replace(' ', "").as_bytes());
+    }
+
+    #[test]
     fn equal_pts_uses_playitem_offset_then_truehd_before_ac3_tie_breaks() {
         let mut merge = InterleavedFrameMergeWriter::new(Vec::new());
         merge.push(frame(StreamCodec::Ac3, 2, 20, 100, b'd')).unwrap();
