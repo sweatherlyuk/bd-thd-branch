@@ -198,6 +198,9 @@ impl MixedAudioStreamProcessor {
         ensure!(!self.finished, "mixed audio processor was already finalised");
         let scanned = self.ac3.finish_with_frame_payloads();
         self.process_scan_output(scanned, &mut on_truehd_au, &mut on_ac3_frame)?;
+        // Logical EOF is terminal even when final validation fails; the inner
+        // scanner/extractor has already been finalised and must not be reused.
+        self.finished = true;
         let mappings = &mut self.kept_runs;
         let truehd_summary = self.truehd.finish(|au| {
             validate_and_retire_au_mapping(mappings, au.offset, au.bytes.len())?;
@@ -205,7 +208,6 @@ impl MixedAudioStreamProcessor {
         })?;
         ensure!(self.kept_runs.is_empty(), "unconsumed TrueHD source-provenance mappings remain at logical EOF");
         self.summary.truehd_input_bytes = truehd_summary.input_bytes;
-        self.finished = true;
         Ok((self.summary, truehd_summary))
     }
 
