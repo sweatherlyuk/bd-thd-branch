@@ -1735,6 +1735,7 @@ pub struct PlaylistTimingReport {
     pub ac3_branch_timing_json: String,
     pub ac3_branch_timing_csv: String,
     pub truehd_extractor_errors: usize,
+    pub truehd_extractor_error_json: String,
     pub truehd_extractor_error_events: Vec<PlayItemTrueHdExtractorErrorDiagnostic>,
     pub truehd_extractor_error_events_omitted: usize,
     pub truehd_parse_errors: usize,
@@ -2228,6 +2229,14 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
             ac3_plan.as_ref().map(|_| ac3_timelines.as_slice()), ac3_plan.as_ref(),
         )?;
     }
+    let truehd_extractor_error_json_path = output_dir.join("truehd-extractor-errors.json");
+    crate::write_json(&serde_json::json!({
+        "note": "Extractor error events are attached to their PlayItem and clip. filtered_input_end_offset is the end of bytes supplied to the extractor; last_complete_au_end_offset is the end of the last complete AU accepted by the caller. unconsumed_filtered_bytes is the remaining filtered input between those offsets. Source offsets are supplied only where the filtered-to-source run map covers the relevant byte; these values identify the input frontier/tail, not an asserted exact failing byte. Terminal InsufficientData results are recorded when extraction reaches logical EOF.",
+        "extractor_error_count": truehd_extractor_errors,
+        "events_omitted_after_per_play_item_cap": truehd_extractor_error_events_omitted,
+        "events": &truehd_extractor_error_events
+    }), &truehd_extractor_error_json_path)?;
+
     let av_timing_json_path = output_dir.join("av-boundaries.json");
     crate::write_json(&av_timing, &av_timing_json_path)?;
 
@@ -2241,6 +2250,7 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
         ac3_branch_timing_json: ac3_plan.as_ref().map(|_| ac3_branch_timing_json_path.display().to_string()).unwrap_or_default(),
         ac3_branch_timing_csv: ac3_plan.as_ref().map(|_| ac3_branch_timing_csv_path.display().to_string()).unwrap_or_default(),
         truehd_extractor_errors,
+        truehd_extractor_error_json: truehd_extractor_error_json_path.display().to_string(),
         truehd_extractor_error_events,
         truehd_extractor_error_events_omitted,
         truehd_parse_errors,
