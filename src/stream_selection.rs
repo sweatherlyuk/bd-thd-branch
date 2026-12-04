@@ -756,7 +756,7 @@ mod tests {
             elementary_end: 1_020,
             pes_anchors: vec![crate::PesFrameAnchor {
                 index: 3,
-                elementary_start: 1_000,
+                elementary_start: 1_016,
                 pts_90khz: Some(200),
                 pts_unwrapped_90khz: Some(200),
             }],
