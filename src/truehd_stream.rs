@@ -23,6 +23,7 @@ pub struct TrueHdAccessUnit<'a> {
     pub bytes: &'a [u8],
     pub major_sync: bool,
     pub input_timing_16: Option<u16>,
+    pub initial_timestamp_prefix: bool,
     pub restart_output_timings: Vec<crate::audio_split::TrueHdRestartTiming>,
     pub parser_branch_advance_samples: Option<usize>,
     pub parser_branch_valid: Option<bool>,
@@ -58,7 +59,7 @@ pub struct TrueHdStreamProcessor {
     decoder: Decoder,
     summary: TrueHdStreamSummary,
     finished: bool,
-}
+    prefix_probe: Vec<u8>,
 
 impl Default for TrueHdStreamProcessor {
     fn default() -> Self {
@@ -74,6 +75,7 @@ impl TrueHdStreamProcessor {
             decoder: Decoder::default(),
             summary: TrueHdStreamSummary::default(),
             finished: false,
+            prefix_probe: Vec::with_capacity(16),
         }
     }
 
@@ -88,6 +90,10 @@ impl TrueHdStreamProcessor {
         self.summary.input_bytes = self.summary.input_bytes
             .checked_add(bytes.len())
             .context("TrueHD input byte count overflow")?;
+        if self.prefix_probe.len() < 16 {
+            let take = (16 - self.prefix_probe.len()).min(bytes.len());
+            self.prefix_probe.extend_from_slice(&bytes[..take]);
+        }
         self.extractor.push_bytes(bytes);
         self.drain_available(&mut on_access_unit)
     }
@@ -220,11 +226,17 @@ impl TrueHdStreamProcessor {
                     "TrueHD decoded sample length exceeds PCM buffer capacity"
                 );
             }
+            let initial_timestamp_prefix = frame_start == 16
+                && self.prefix_probe.as_slice().get(0) == Some(&0x01)
+                && self.prefix_probe.as_slice().get(1) == Some(&0x10)
+                && self.prefix_probe.as_slice().get(14) == Some(&0x80)
+                && self.prefix_probe.as_slice().get(15) == Some(&0x00);
             let view = TrueHdAccessUnit {
                 offset: frame_start,
                 bytes: &frame.data,
                 major_sync: frame.is_major_sync(),
                 input_timing_16,
+                initial_timestamp_prefix,
                 restart_output_timings,
                 parser_branch_advance_samples,
                 parser_branch_valid,
