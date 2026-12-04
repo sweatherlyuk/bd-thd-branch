@@ -90,6 +90,7 @@ impl<W: Write> PlaylistStreamWriter<W> {
         au: TrueHdAccessUnit<'_>,
         provenance: FrameProvenance,
     ) -> Result<Vec<FrameSelectionDecision>> {
+        ensure!(!self.finished, "cannot feed frames after playlist writer EOF");
         ensure!(self.codec == StreamCodec::TrueHd, "TrueHD AU sent to a non-TrueHD playlist writer");
         let (item, play_item_index) = self.item_for_provenance(&provenance)?;
         let mut frame = StreamFrame::from_truehd(
@@ -107,6 +108,7 @@ impl<W: Write> PlaylistStreamWriter<W> {
         bytes: &[u8],
         provenance: FrameProvenance,
     ) -> Result<Vec<FrameSelectionDecision>> {
+        ensure!(!self.finished, "cannot feed frames after playlist writer EOF");
         ensure!(self.codec == StreamCodec::Ac3, "AC-3 frame sent to a non-AC-3 playlist writer");
         let (item, play_item_index) = self.item_for_provenance(&provenance)?;
         let mut frame = StreamFrame::from_ac3_with_native_pcm(
@@ -120,6 +122,7 @@ impl<W: Write> PlaylistStreamWriter<W> {
     /// Lower-level entry point for tests and callers that have already built a
     /// StreamFrame. Playlist PTS is still recalculated from its provenance.
     pub fn push_frame(&mut self, mut frame: StreamFrame) -> Result<Vec<FrameSelectionDecision>> {
+        ensure!(!self.finished, "cannot feed frames after playlist writer EOF");
         ensure!(frame.codec == self.codec, "frame codec does not match playlist writer");
         let (item, play_item_index) = self.item_for_provenance(&frame.provenance)?;
         ensure!(frame.play_item_index == play_item_index && frame.clip_id == item.clip_id,
