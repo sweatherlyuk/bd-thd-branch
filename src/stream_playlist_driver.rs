@@ -18,6 +18,7 @@ use crate::{
     MixedAudioStreamProcessor, MixedAudioStreamSummary, PesEvent, PlayItemTiming,
     PlaylistStreamWriter, PlaylistStreamWriterReport, SegmentedReader,
     SegmentedSource, StreamCodec, StreamPlaylistItem, TrueHdStreamSummary,
+    stream_playlist::TeePlaylistFrameSink,
 };
 
 /// One selected MPLS PlayItem and its corresponding physical M2TS source.
@@ -127,6 +128,15 @@ pub struct PlaylistInterleavedStreamRunOutput<Output> {
     pub output: Output,
 }
 
+/// Interleaved output plus separate codec outputs, all from one source pass.
+pub struct PlaylistInterleavedAndSeparateStreamRunOutput<TrueHdOutput, Ac3Output, InterleavedOutput> {
+    pub report: PlaylistStreamRunReport,
+    pub interleaved_merge: InterleavedStreamMergeReport,
+    pub truehd_output: TrueHdOutput,
+    pub ac3_output: Ac3Output,
+    pub interleaved_output: InterleavedOutput,
+}
+
 impl PlaylistStreamPlan {
     /// Run the playlist with the same reconstructed-PTS ordering as the
     /// established interleaved assembler. The online merger holds only frames
@@ -182,6 +192,75 @@ impl PlaylistStreamPlan {
             },
             interleaved_merge,
             output,
+        })
+    }
+
+    /// Produce separate TrueHD/AC-3 outputs and their PTS-ordered interleaving
+    /// from one stateful demux/codec pass.
+    pub fn run_interleaved_with_separate_outputs<TrueHdOutput, Ac3Output, InterleavedOutput, EventCallback>(
+        self,
+        truehd_output: TrueHdOutput,
+        ac3_output: Ac3Output,
+        interleaved_output: InterleavedOutput,
+        mut on_event: EventCallback,
+    ) -> Result<PlaylistInterleavedAndSeparateStreamRunOutput<TrueHdOutput, Ac3Output, InterleavedOutput>>
+    where
+        TrueHdOutput: Write,
+        Ac3Output: Write,
+        InterleavedOutput: Write,
+        EventCallback: for<'a> FnMut(PesEvent<'a>) -> Result<()>,
+    {
+        let pid_schedule = self.pid_schedule()?;
+        let items = self.stream_items();
+        let mut reader = SegmentedReader::with_sources(self.sources());
+        let (truehd_merge_sink, ac3_merge_sink, merge_handle) =
+            InterleavedFrameSink::pair(interleaved_output);
+        let truehd_sink = TeePlaylistFrameSink::new(truehd_output, truehd_merge_sink);
+        let ac3_sink = TeePlaylistFrameSink::new(ac3_output, ac3_merge_sink);
+        let mut truehd_writer =
+            PlaylistStreamWriter::new(StreamCodec::TrueHd, items.clone(), truehd_sink)?;
+        let mut ac3_writer =
+            PlaylistStreamWriter::new(StreamCodec::Ac3, items, ac3_sink)?;
+
+        let (demux, mixed_audio, truehd) =
+            crate::demux_segmented_pid_schedule_to_mixed_processors_with_provenance(
+                &mut reader,
+                &pid_schedule,
+                0,
+                MixedAudioStreamProcessor::new(),
+                &mut on_event,
+                |au, provenance| {
+                    truehd_writer.push_truehd_au(au, provenance)?;
+                    Ok(())
+                },
+                |candidate, bytes, provenance| {
+                    ac3_writer.push_ac3_frame(&candidate, bytes, provenance)?;
+                    Ok(())
+                },
+            ).context("processing playlist-wide separate and interleaved audio outputs")?;
+
+        let truehd_writer_report = truehd_writer.finish()?;
+        let ac3_writer_report = ac3_writer.finish()?;
+        let truehd_sinks = truehd_writer.into_inner()?;
+        let ac3_sinks = ac3_writer.into_inner()?;
+        let (truehd_output, truehd_merge_sink) = truehd_sinks.into_parts();
+        let (ac3_output, ac3_merge_sink) = ac3_sinks.into_parts();
+        drop(truehd_merge_sink);
+        drop(ac3_merge_sink);
+        let (interleaved_merge, interleaved_output) = merge_handle.finish()?;
+
+        Ok(PlaylistInterleavedAndSeparateStreamRunOutput {
+            report: PlaylistStreamRunReport {
+                demux,
+                mixed_audio,
+                truehd,
+                truehd_writer: truehd_writer_report,
+                ac3_writer: ac3_writer_report,
+            },
+            interleaved_merge,
+            truehd_output,
+            ac3_output,
+            interleaved_output,
         })
     }
 
