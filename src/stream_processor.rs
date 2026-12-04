@@ -303,6 +303,7 @@ impl MixedAudioStreamProcessor {
     /// Production output mode remains strict and fails closed.
     pub fn new_diagnostic() -> Self {
         let mut processor = Self::new();
+        processor.truehd = TrueHdStreamProcessor::new_diagnostic();
         processor.allow_incomplete_truehd_tail = true;
         processor
     }
