@@ -229,6 +229,27 @@ mod tests {
     }
 
     #[test]
+    fn pid_schedule_uses_concatenated_source_offsets_and_collapses_empty_sources() {
+        let directory = tempfile::tempdir().unwrap();
+        let first_path = directory.path().join("first.m2ts");
+        let empty_path = directory.path().join("empty.m2ts");
+        let third_path = directory.path().join("third.m2ts");
+        std::fs::write(&first_path, vec![0u8; 188]).unwrap();
+        std::fs::write(&empty_path, []).unwrap();
+        std::fs::write(&third_path, vec![0u8; 376]).unwrap();
+
+        let mut first = item(1, "unused", 0x1100);
+        first.stream_path = first_path;
+        let mut second = item(2, "unused", 0x1101);
+        second.stream_path = empty_path;
+        let mut third = item(3, "unused", 0x1102);
+        third.stream_path = third_path;
+
+        let plan = PlaylistStreamPlan::new(vec![first, second, third]).unwrap();
+        assert_eq!(plan.pid_schedule().unwrap(), vec![(0, 0x1100), (188, 0x1102)]);
+    }
+
+    #[test]
     fn plan_requires_each_playitem_once_in_playlist_order() {
         let result = PlaylistStreamPlan::new(vec![
             item(1, "00001.m2ts", 0x1100),
