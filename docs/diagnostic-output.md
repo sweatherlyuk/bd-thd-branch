@@ -27,6 +27,15 @@ Detailed all-frame timing is available only when explicitly requested with `--fu
 - The default run must not create `audio-source-provenance.jsonl`.
 - A regression test should cover large synthetic frame counts without a playlist-wide frame metadata collection or selected-index list.
 
+## Source-span and boundary accounting
+
+- `frame-provenance.json` reports bounded aggregate counts for TrueHD and AC-3 frames whose compressed-byte provenance crosses logical PlayItem boundaries or physical M2TS source boundaries.
+- Every completed audio frame must have contiguous physical source spans whose combined byte length equals the compressed frame length. The report includes both totals; the diagnostic run fails if the totals differ or a playlist frame lacks physical source spans.
+- These counts come from the frame's actual source spans, not from PTS/duration overlap with an MPLS IN/OUT boundary. The latter remains a separate timing concept.
+- `pusi-prefix.json` distinguishes leading unanchored payload (no active PES in the current PlayItem) from payload belonging to a PES that began in an earlier PlayItem. A zero leading-prefix count does not mean that no PES or codec frame crosses a PlayItem boundary.
+- Video access-unit records do not yet carry complete physical source spans, so `frame-provenance.json` explicitly marks video cross-boundary frame counts as not measured rather than inferring them from per-PlayItem timing.
+- The console summary labels extracted frame counts separately from counts that survive MPLS IN/OUT trimming.
+
 ## Streaming continuity accounting
 
 Selected-frame continuity statistics are calculated as frames are emitted. The diagnostic retains only the preceding frame's PTS and duration; it does not collect or sort a playlist-wide interval array. If a selected frame's PTS moves backwards relative to the previous emitted frame, that transition is counted separately as a PTS-order regression and excluded from adjacent gap/overlap arithmetic. This makes ordering anomalies explicit rather than silently sorting them away.
