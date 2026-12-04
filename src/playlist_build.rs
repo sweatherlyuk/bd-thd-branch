@@ -2595,12 +2595,13 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
     let mut ac3_frame_count = 0usize;
     let mut pusi_prefix_play_items;
     let mut selection_decisions;
+    let mut truehd_filtered_items = Vec::new();
 
     {
         let mut captured = capture.borrow_mut();
         pusi_prefix_play_items = captured.pusi_prefix.clone();
         selection_decisions = captured.decisions.clone();
-        let truehd_filtered_items = captured.truehd_filtered_items.clone();
+        truehd_filtered_items = captured.truehd_filtered_items.clone();
         for (index, item) in scan.items.iter().enumerate() {
             let item_capture = &mut captured.item_captures[index];
             truehd_access_unit_count = truehd_access_unit_count
