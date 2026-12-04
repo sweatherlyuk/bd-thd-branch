@@ -933,8 +933,9 @@ mod tests {
 
     #[test]
     fn deferred_lookahead_suffix_is_rechecked_with_the_next_playitem_continuation() {
-        let frame = valid_ac3_frame();
-        let partial = &frame[..23];
+        let frame = valid_448kbps_ac3_frame();
+        let partial = &frame[..351];
+        assert_eq!(frame.len() - partial.len(), 1441);
 
         // The current PlayItem's two-source look-ahead ends part-way through
         // this AC-3 frame. Keep the original bytes, but do not feed this
@@ -1182,6 +1183,20 @@ mod tests {
         }
         let crc2 = crc16(&frame[80..126]);
         frame[126..128].copy_from_slice(&crc2.to_be_bytes());
+        frame
+    }
+
+    fn valid_448kbps_ac3_frame() -> Vec<u8> {
+        let mut frame = vec![0u8; 1792];
+        frame[..8].copy_from_slice(&[0x0b, 0x77, 0, 0, 28, 8 << 3, 0, 0]);
+        for value in 0..=u16::MAX {
+            frame[2..4].copy_from_slice(&value.to_be_bytes());
+            if crc16(&frame[2..1120]) == 0 {
+                break;
+            }
+        }
+        let crc2 = crc16(&frame[1120..1790]);
+        frame[1790..1792].copy_from_slice(&crc2.to_be_bytes());
         frame
     }
 
