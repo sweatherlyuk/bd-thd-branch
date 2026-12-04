@@ -30,6 +30,8 @@ pub mod fragment_extract;
 pub mod segmented_reader;
 pub mod pes_events;
 pub mod stream_processor;
+pub mod stream_selection;
+pub use stream_selection::{BoundaryFrameQueue, FrameDisposition, FrameSelectionDecision, PcmFrame, StreamCodec, StreamFrame};
 pub use stream_processor::{
     demux_pid_to_mixed_processors,
     demux_pid_to_mixed_processors_with_provenance,
