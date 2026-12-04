@@ -47,6 +47,9 @@ impl<W: Write> PlaylistFrameSink for W {
 }
 
 const MAX_INTERLEAVED_PENDING_FRAMES: usize = 8192;
+// Compact PTS/duration pairs for the builder's exact sorted continuity report.
+// This is metadata only (no compressed payload or decoded PCM) and has a hard cap.
+const MAX_CONTINUITY_INTERVALS: usize = 1_000_000;
 const MAX_INTERLEAVED_PENDING_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -256,26 +259,25 @@ impl<W: Write> InterleavedFrameMergeHandle<W> {
     }
 }
 
-pub(crate) struct TeePlaylistFrameSink<A, B> {
-    first: A,
+pub(crate) struct TeePlaylistFrameSink<W: Write, B> {
+    first: W,
     second: B,
 }
 
-impl<A, B> TeePlaylistFrameSink<A, B> {
-    pub(crate) fn new(first: A, second: B) -> Self {
+impl<W: Write, B> TeePlaylistFrameSink<W, B> {
+    pub(crate) fn new(first: W, second: B) -> Self {
         Self { first, second }
     }
 
-    pub(crate) fn into_parts(self) -> (A, B) {
+    pub(crate) fn into_parts(self) -> (W, B) {
         (self.first, self.second)
     }
 }
 
-impl<A: PlaylistFrameSink, B: PlaylistFrameSink> PlaylistFrameSink
-    for TeePlaylistFrameSink<A, B>
-{
+impl<W: Write, B: PlaylistFrameSink> PlaylistFrameSink for TeePlaylistFrameSink<W, B> {
     fn write_frame(&mut self, frame: StreamFrame) -> Result<()> {
-        self.first.write_frame(frame.clone())?;
+        self.first.write_all(&frame.compressed_bytes)
+            .context("writing separate codec stream from tee sink")?;
         self.second.write_frame(frame)
     }
 }
@@ -564,6 +566,9 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
                 .context("selected frame PlayItem is outside the playlist report")?;
             *item_count = item_count.saturating_add(1);
             if let Some(duration) = selected_duration {
+                ensure!(continuity_intervals.len() < MAX_CONTINUITY_INTERVALS,
+                    "playlist continuity metadata exceeded its bounded {}-frame limit",
+                    MAX_CONTINUITY_INTERVALS);
                 continuity_intervals.push((selected_pts, duration));
             }
             Ok(())
