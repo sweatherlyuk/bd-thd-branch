@@ -114,6 +114,24 @@ impl SegmentedReader {
         }).collect()
     }
 
+    /// Logical offsets at which the selected PlayItem identity changes.
+    /// File lengths are metadata-only; this does not open or read source payloads.
+    /// A transport packet may straddle an offset, so the demuxer applies the
+    /// reset before the first packet whose start follows that transition.
+    pub fn logical_play_item_boundary_offsets(&self) -> io::Result<Vec<u64>> {
+        let mut offsets = Vec::new();
+        let mut logical_offset = 0u64;
+        for index in 0..self.paths.len() {
+            if index > 0 && self.play_item_indices[index - 1] != self.play_item_indices[index] {
+                offsets.push(logical_offset);
+            }
+            let length = std::fs::metadata(&self.paths[index])?.len();
+            logical_offset = logical_offset.checked_add(length)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "segmented source length overflow"))?;
+        }
+        Ok(offsets)
+    }
+
     /// Physical source transitions encountered so far. These remain available
     /// after EOF and are not hidden by the logical Read interface.
     pub fn segment_boundaries(&self) -> &[SegmentBoundary] {
