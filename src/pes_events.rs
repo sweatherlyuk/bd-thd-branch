@@ -95,6 +95,7 @@ where
 {
     if let Some(pes) = current.take() {
         ensure!(pes.started, "PES ended before its complete header was available");
+        ensure!(pes.prefix_remaining == 0, "configured PES payload prefix exceeds the available PES payload");
         callback(PesEvent::End { index: pes.index, elementary_end })?;
     }
     Ok(())
