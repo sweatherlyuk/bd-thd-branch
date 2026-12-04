@@ -569,7 +569,7 @@ where
         on_event(event)?;
         match event {
             PesEvent::Payload {
-                index, pts_90khz, pts_unwrapped_90khz: _, pes_payload_start,
+                index, pts_90khz, pts_unwrapped_90khz, pes_payload_start,
                 elementary_offset, bytes, source, ..
             } => {
                 let physical = physical_map(source, bytes.len(), elementary_offset)?;
@@ -595,12 +595,7 @@ where
                 } else {
                     // Preserve the original global unwrap for non-playlist
                     // readers that do not expose PlayItem provenance.
-                    let mut fallback = None;
-                    if let Some(raw) = pts_90khz {
-                        let value = crate::timing::unwrap_pts_33(&[raw])?.first().copied();
-                        fallback = value;
-                    }
-                    fallback
+                    pts_unwrapped_90khz
                 };
                 processor.push_payload_event(
                     elementary_offset,
