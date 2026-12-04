@@ -6,6 +6,7 @@
 //! source/PES/physical-segment descriptors only while a frame is undecided.
 
 use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
     collections::VecDeque,
@@ -27,7 +28,7 @@ pub struct MixedAudioStreamSummary {
     pub ac3_frames: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PesFrameAnchor {
     pub index: u64,
     /// First elementary byte after the configured PES payload prefix.
@@ -38,7 +39,7 @@ pub struct PesFrameAnchor {
 
 /// Physical file range intersecting an elementary-stream frame. The elementary
 /// and file ranges are half-open and have equal lengths.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PhysicalSourceSpan {
     pub elementary_start: u64,
     pub elementary_end: u64,
@@ -53,7 +54,7 @@ pub struct PhysicalSourceSpan {
 /// Compact provenance for one completed TrueHD AU or CRC-valid AC-3 frame.
 /// A frame spanning PES packets or physical files has multiple corresponding
 /// entries; payload bytes themselves are never retained here.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FrameProvenance {
     pub elementary_start: u64,
     pub elementary_end: u64,
