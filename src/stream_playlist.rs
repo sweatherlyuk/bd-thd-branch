@@ -6,7 +6,7 @@
 //! timeline or compressed frame store.
 
 use anyhow::{ensure, Context, Result};
-use std::io::Write;
+use std::{cell::RefCell, io::Write, rc::Rc};
 
 use crate::{
     Ac3Candidate, FrameDisposition, FrameProvenance, FrameSelectionDecision,
@@ -32,6 +32,164 @@ struct WindowState {
     previous_pts: Option<i64>,
 }
 
+/// Receives a completed frame after playlist-window trimming and boundary selection.
+/// Implementations may write bytes directly or retain the frame temporarily for
+/// a bounded cross-codec ordering decision.
+pub trait PlaylistFrameSink {
+    fn write_frame(&mut self, frame: StreamFrame) -> Result<()>;
+}
+
+impl<W: Write> PlaylistFrameSink for W {
+    fn write_frame(&mut self, frame: StreamFrame) -> Result<()> {
+        self.write_all(&frame.compressed_bytes)
+            .context("writing selected streamed compressed frame")
+    }
+}
+
+const MAX_INTERLEAVED_PENDING_FRAMES: usize = 8192;
+const MAX_INTERLEAVED_PENDING_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InterleavedStreamMergeReport {
+    pub selected_truehd_frame_count: usize,
+    pub selected_ac3_frame_count: usize,
+    pub output_bytes: u64,
+    pub initial_offset_90khz_subticks: i64,
+    pub max_pending_frames: usize,
+    pub max_pending_payload_bytes: usize,
+    pub ordering: String,
+}
+
+struct InterleavedFrameMergeWriter<W: Write> {
+    writer: W,
+    pending: Vec<StreamFrame>,
+    pending_bytes: usize,
+    latest_pts: [Option<i64>; 2],
+    first_pts: [Option<i64>; 2],
+    selected_truehd_frame_count: usize,
+    selected_ac3_frame_count: usize,
+    output_bytes: u64,
+    max_pending_frames: usize,
+    max_pending_payload_bytes: usize,
+    finished: bool,
+}
+
+impl<W: Write> InterleavedFrameMergeWriter<W> {
+    fn new(writer: W) -> Self {
+        Self {
+            writer,
+            pending: Vec::new(),
+            pending_bytes: 0,
+            latest_pts: [None, None],
+            first_pts: [None, None],
+            selected_truehd_frame_count: 0,
+            selected_ac3_frame_count: 0,
+            output_bytes: 0,
+            max_pending_frames: 0,
+            max_pending_payload_bytes: 0,
+            finished: false,
+        }
+    }
+
+    fn codec_order(codec: StreamCodec) -> usize {
+        match codec {
+            StreamCodec::TrueHd => 0,
+            StreamCodec::Ac3 => 1,
+        }
+    }
+
+    fn sort_pending(&mut self) {
+        self.pending.sort_by_key(|frame| (
+            frame.pts_90khz_subticks.expect("merge frames must have playlist PTS"),
+            frame.play_item_index,
+            frame.source_offset,
+            Self::codec_order(frame.codec),
+        ));
+    }
+
+    fn emit_one(&mut self) -> Result<()> {
+        let frame = self.pending.remove(0);
+        self.pending_bytes = self.pending_bytes.saturating_sub(frame.compressed_bytes.len());
+        self.writer.write_all(&frame.compressed_bytes)
+            .context("writing PTS-ordered interleaved frame")?;
+        self.output_bytes = self.output_bytes.checked_add(frame.compressed_bytes.len() as u64)
+            .context("interleaved output byte count overflow")?;
+        match frame.codec {
+            StreamCodec::TrueHd => self.selected_truehd_frame_count += 1,
+            StreamCodec::Ac3 => self.selected_ac3_frame_count += 1,
+        }
+        Ok(())
+    }
+
+    fn push(&mut self, frame: StreamFrame) -> Result<()> {
+        ensure!(!self.finished, "cannot add frames after interleaved merge EOF");
+        let pts = frame.pts_90khz_subticks
+            .context("interleaved frame has no trustworthy playlist PTS")?;
+        let codec = Self::codec_order(frame.codec);
+        if let Some(previous) = self.latest_pts[codec] {
+            ensure!(pts >= previous,
+                "non-monotonic interleaved {:?} PTS: {} follows {}",
+                frame.codec, pts, previous);
+        } else {
+            self.first_pts[codec] = Some(pts);
+        }
+        self.latest_pts[codec] = Some(pts);
+        self.pending_bytes = self.pending_bytes.checked_add(frame.compressed_bytes.len())
+            .context("interleaved pending payload byte count overflow")?;
+        self.pending.push(frame);
+
+        if let (Some(truehd), Some(ac3)) = (self.latest_pts[0], self.latest_pts[1]) {
+            let watermark = truehd.min(ac3);
+            self.sort_pending();
+            while self.pending.first().is_some_and(|frame|
+                frame.pts_90khz_subticks.expect("validated PTS") < watermark
+            ) {
+                self.emit_one()?;
+            }
+        }
+
+        self.max_pending_frames = self.max_pending_frames.max(self.pending.len());
+        self.max_pending_payload_bytes = self.max_pending_payload_bytes.max(self.pending_bytes);
+        ensure!(self.pending.len() <= MAX_INTERLEAVED_PENDING_FRAMES,
+            "interleaved merge exceeded its bounded pending-frame limit ({MAX_INTERLEAVED_PENDING_FRAMES})");
+        ensure!(self.pending_bytes <= MAX_INTERLEAVED_PENDING_PAYLOAD_BYTES,
+            "interleaved merge exceeded its bounded pending-payload limit ({MAX_INTERLEAVED_PENDING_PAYLOAD_BYTES} bytes)");
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<InterleavedStreamMergeReport> {
+        ensure!(!self.finished, "interleaved merge was already finalised");
+        self.finished = true;
+        ensure!(self.first_pts[0].is_some(), "interleaved output contains no selected TrueHD frames");
+        ensure!(self.first_pts[1].is_some(), "interleaved output contains no selected AC-3 frames");
+        self.sort_pending();
+        while !self.pending.is_empty() {
+            self.emit_one()?;
+        }
+        self.writer.flush().context("flushing interleaved output")?;
+        Ok(InterleavedStreamMergeReport {
+            selected_truehd_frame_count: self.selected_truehd_frame_count,
+            selected_ac3_frame_count: self.selected_ac3_frame_count,
+            output_bytes: self.output_bytes,
+            initial_offset_90khz_subticks: self.first_pts[0].unwrap().min(self.first_pts[1].unwrap()),
+            max_pending_frames: self.max_pending_frames,
+            max_pending_payload_bytes: self.max_pending_payload_bytes,
+            ordering: "frames sorted by reconstructed playlist PTS; equal-PTS frames use PlayItem index, source elementary offset, then TrueHD before AC-3; online watermark merge".to_string(),
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct InterleavedFrameSink<W: Write> {
+    shared: Rc<RefCell<InterleavedFrameMergeWriter<W>>>,
+}
+
+impl<W: Write> PlaylistFrameSink for InterleavedFrameSink<W> {
+    fn write_frame(&mut self, frame: StreamFrame) -> Result<()> {
+        self.shared.borrow_mut().push(frame)
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PlaylistStreamWriterReport {
     pub selected_frame_count: usize,
@@ -53,7 +211,7 @@ pub struct PlaylistStreamWriterReport {
 /// The writer then applies the bounded adjacent-PlayItem PCM selector and writes
 /// accepted compressed bytes directly to the supplied writer. No frame timeline
 /// or playlist-wide payload collection is constructed.
-pub struct PlaylistStreamWriter<W: Write> {
+pub struct PlaylistStreamWriter<W: PlaylistFrameSink> {
     codec: StreamCodec,
     items: Vec<StreamPlaylistItem>,
     mapper: PlaylistPtsMapper,
@@ -64,7 +222,7 @@ pub struct PlaylistStreamWriter<W: Write> {
     finished: bool,
 }
 
-impl<W: Write> PlaylistStreamWriter<W> {
+impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
     pub fn new(codec: StreamCodec, items: Vec<StreamPlaylistItem>, writer: W) -> Result<Self> {
         ensure!(!items.is_empty(), "streaming playlist writer needs at least one PlayItem");
         for pair in items.windows(2) {
@@ -263,8 +421,7 @@ impl<W: Write> PlaylistStreamWriter<W> {
         let writer = &mut self.writer;
         let report = &mut self.report;
         let decisions = self.queue.push(frame, |selected| {
-            writer.write_all(&selected.compressed_bytes)
-                .context("writing selected streamed playlist frame")?;
+            writer.write_frame(selected)?;
             report.selected_frame_count = report.selected_frame_count.saturating_add(1);
             report.output_bytes = report.output_bytes
                 .checked_add(selected.compressed_bytes.len() as u64)
@@ -320,8 +477,7 @@ impl<W: Write> PlaylistStreamWriter<W> {
         let writer = &mut self.writer;
         let report = &mut self.report;
         let final_decision = self.queue.finish(|selected| {
-            writer.write_all(&selected.compressed_bytes)
-                .context("writing final streamed playlist frame")?;
+            writer.write_frame(selected)?;
             report.selected_frame_count = report.selected_frame_count.saturating_add(1);
             report.output_bytes = report.output_bytes
                 .checked_add(selected.compressed_bytes.len() as u64)
