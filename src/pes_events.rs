@@ -548,6 +548,40 @@ mod tests {
     }
 
     #[test]
+    fn playlist_transport_observer_sees_every_packet_with_logical_offsets() {
+        let audio_pid = 0x1100;
+        let video_pid = 0x1011;
+        let audio_pes = [0, 0, 1, 0xbd, 0, 7, 0x80, 0, 0, 0xf8, 0x72, 0x6f, 0xba];
+        let video_pes = [0, 0, 1, 0xe0, 0, 7, 0x80, 0, 0, 0, 0, 1, 0x65];
+        let mut transport = packet(audio_pid, 0, true, &audio_pes);
+        transport.extend_from_slice(&packet(video_pid, 0, true, &video_pes));
+        transport.extend_from_slice(&packet(audio_pid, 1, true, &audio_pes));
+
+        let mut observed = Vec::new();
+        let report = demux_pid_with_events_for_playlist_and_transport_observer(
+            Cursor::new(transport),
+            &[(0, audio_pid)],
+            0,
+            &[],
+            |_| Ok(()),
+            |offset, raw| {
+                let sync_offset = if raw.len() == 192 { 4 } else { 0 };
+                let ts = &raw[sync_offset..sync_offset + 188];
+                let pid = (((ts[1] & 0x1f) as u16) << 8) | ts[2] as u16;
+                observed.push((offset, pid, raw.len()));
+                Ok(())
+            },
+        ).unwrap();
+
+        assert_eq!(report.pes_packets, 2);
+        assert_eq!(observed, vec![
+            (0, audio_pid, 188),
+            (188, video_pid, 188),
+            (376, audio_pid, 188),
+        ]);
+    }
+
+    #[test]
     fn playitem_transition_resets_transport_cc_but_preserves_inflight_pes() {
         let pid = 0x1100;
         // An unbounded PES starts in the outgoing PlayItem and receives its
