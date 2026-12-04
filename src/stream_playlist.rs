@@ -999,7 +999,16 @@ mod tests {
 
         for item in 1..=2 {
             for index in 0..=11 {
-                writer.push_frame(frame(item, index, index as i64 * 20)).unwrap();
+                let mut candidate = frame(item, index, index as i64 * 20);
+                if (item == 1 && index == 10) || (item == 2 && index == 0) {
+                    candidate.pcm = Some(crate::PcmFrame {
+                        sample_rate_hz: 48_000,
+                        channel_count: 1,
+                        samples: vec![0.25, 0.5, 0.75, 1.0],
+                    });
+                    candidate.major_sync = Some(item == 2);
+                }
+                writer.push_frame(candidate).unwrap();
             }
         }
         let report = writer.finish().unwrap();
@@ -1009,11 +1018,14 @@ mod tests {
         let decisions = observed.decisions.borrow();
         assert_eq!(frames.len(), 24, "observer sees all mapped candidates, including OUT-window frames");
         assert!(frames.iter().any(|(item, offset, _)| *item == 1 && *offset == 10_022));
-        assert_eq!(decisions.len(), 22, "only the 22 frames inside the two playlist windows reach selection");
-        assert!(decisions.iter().all(|(_, disposition, _)| *disposition == FrameDisposition::Kept));
-        assert_eq!(report.selected_frame_count, 22);
-        assert_eq!(report.dropped_frame_count, 0);
-        assert_eq!(report.output_bytes, 44);
+        assert_eq!(decisions.len(), 22, "each of the 22 in-window frames receives one selector decision");
+        assert!(decisions.iter().any(|(_, disposition, reason)|
+            *disposition == FrameDisposition::Dropped
+                && reason == "drop_outgoing_minor_sync_duplicate"
+        ));
+        assert_eq!(report.selected_frame_count, 21);
+        assert_eq!(report.dropped_frame_count, 1);
+        assert_eq!(report.output_bytes, 42);
         assert_eq!(sink, DiscardPlaylistFrameSink);
     }
 }
