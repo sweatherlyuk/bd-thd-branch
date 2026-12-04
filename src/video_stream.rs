@@ -56,18 +56,22 @@ impl PesState {
     }
 }
 
-fn unwrap_next_pts(raw: u64, previous_raw: Option<u64>, previous_unwrapped: Option<i64>) -> i64 {
-    let raw = raw as i64;
+fn unwrap_next_pts(raw: u64, previous_raw: Option<u64>, previous_unwrapped: Option<i64>) -> Result<i64> {
+    ensure!(raw < PTS_MODULUS as u64, "PTS value {raw} exceeds the 33-bit clock");
+    let raw_i = raw as i64;
     let (Some(previous_raw), Some(previous_unwrapped)) = (previous_raw, previous_unwrapped) else {
-        return raw;
+        return Ok(raw_i);
     };
-    let mut delta = raw - previous_raw as i64;
-    if delta < -PTS_HALF_RANGE {
-        delta += PTS_MODULUS;
-    } else if delta > PTS_HALF_RANGE {
+    let mut delta = raw_i - previous_raw as i64;
+    if delta > PTS_HALF_RANGE {
         delta -= PTS_MODULUS;
+    } else if delta < -PTS_HALF_RANGE {
+        delta += PTS_MODULUS;
+    } else {
+        ensure!(delta.abs() != PTS_HALF_RANGE, "ambiguous half-wrap PTS jump");
     }
-    previous_unwrapped.saturating_add(delta)
+    i64::try_from(i128::from(previous_unwrapped) + i128::from(delta))
+        .context("unwrapped PTS exceeds signed 64-bit range")
 }
 
 fn parse_pts(bytes: &[u8]) -> u64 {
@@ -250,7 +254,7 @@ where
         if flags == 2 || flags == 3 {
             ensure!(state.header.len() >= 14, "truncated PES PTS");
             let raw = parse_pts(&state.header[9..14]);
-            let unwrapped = unwrap_next_pts(raw, *previous_raw_pts, *previous_unwrapped_pts);
+            let unwrapped = unwrap_next_pts(raw, *previous_raw_pts, *previous_unwrapped_pts)?;
             state.pts = Some(raw);
             state.unwrapped_pts = Some(unwrapped);
             *previous_raw_pts = Some(raw);
