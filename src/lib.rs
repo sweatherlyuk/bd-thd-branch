@@ -1128,6 +1128,7 @@ struct MultiPidDemuxState<'a> {
     pes_payload_prefix: usize,
     current_pes: Vec<u8>,
     current_pts: Option<u64>,
+    previous_pts: Option<(u64, i64)>,
     seen_pusi: bool,
     last_cc: Option<u8>,
     disabled: bool,
@@ -1151,6 +1152,7 @@ impl<'a> MultiPidDemuxState<'a> {
             pes_payload_prefix,
             current_pes: Vec::new(),
             current_pts: None,
+            previous_pts: None,
             seen_pusi: false,
             last_cc: None,
             disabled: false,
@@ -1183,10 +1185,17 @@ impl<'a> MultiPidDemuxState<'a> {
         self.report.pes_packets += 1;
         self.report.elementary_bytes = elementary_end;
         let packet_pts = self.current_pts.take();
-        if let Some(pts) = packet_pts { self.report.record_pts(pts, None); }
+        let packet_unwrapped_pts = if let Some(raw) = packet_pts {
+            let unwrapped = crate::pes_events::unwrap_next_pts_33(raw, self.previous_pts)?;
+            self.previous_pts = Some((raw, unwrapped));
+            self.report.record_pts(raw, Some(unwrapped));
+            Some(unwrapped)
+        } else {
+            None
+        };
         self.report.record_pes_segment(PesSegment {
             elementary_start, elementary_end, pts_90khz: packet_pts,
-            unwrapped_pts_90khz: None,
+            unwrapped_pts_90khz: packet_unwrapped_pts,
         });
         self.current_pes.clear();
         Ok(())
@@ -1263,15 +1272,6 @@ impl<'a> MultiPidDemuxState<'a> {
         if self.report.demux_error.is_none() { self.flush_pes()?; }
         // An absent secondary PID is returned as an empty report so callers
         // can record a video-probe failure without aborting audio diagnostics.
-        self.report.unwrapped_pts_90khz = crate::timing::unwrap_pts_33(&self.report.pts_90khz)?;
-        let mut unwrapped_index = 0usize;
-        for segment in &mut self.report.pes_segments {
-            if segment.pts_90khz.is_some() {
-                segment.unwrapped_pts_90khz =
-                    self.report.unwrapped_pts_90khz.get(unwrapped_index).copied();
-                unwrapped_index += 1;
-            }
-        }
         Ok(self.report)
     }
 }
