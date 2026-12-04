@@ -806,6 +806,7 @@ pub struct TimelineContinuityCheck {
     pub frame_count: usize,
     pub gap_count: usize,
     pub overlap_count: usize,
+    pub pts_order_regression_count: usize,
     pub largest_gap_subticks: i64,
     pub largest_overlap_subticks: i64,
     pub status: String,
@@ -2076,9 +2077,11 @@ fn timeline_continuity_from_stream(
         frame_count: report.timeline_frame_count,
         gap_count: report.timeline_gap_count,
         overlap_count: report.timeline_overlap_count,
+        pts_order_regression_count: report.timeline_pts_regression_count,
         largest_gap_subticks: report.largest_gap_90khz_subticks,
         largest_overlap_subticks: report.largest_overlap_90khz_subticks,
-        status: if report.timeline_gap_count == 0 && report.timeline_overlap_count == 0 {
+        status: if report.timeline_gap_count == 0 && report.timeline_overlap_count == 0
+            && report.timeline_pts_regression_count == 0 {
             "passed".into()
         } else {
             "warning".into()
@@ -2975,6 +2978,7 @@ mod output_validation_tests {
         assert_eq!(report.status, "passed");
         assert_eq!(report.gap_count, 0);
         assert_eq!(report.overlap_count, 0);
+        assert_eq!(report.pts_order_regression_count, 0);
     }
 
     #[test]

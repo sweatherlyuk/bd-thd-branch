@@ -26,3 +26,7 @@ Detailed all-frame timing is available only when explicitly requested with `--fu
 - The timing scratch file must be streamed and cleaned up after use, including when the optional full CSV is not requested.
 - The default run must not create `audio-source-provenance.jsonl`.
 - A regression test should cover large synthetic frame counts without a playlist-wide frame metadata collection or selected-index list.
+
+## Streaming continuity accounting
+
+Selected-frame continuity statistics are calculated as frames are emitted. The diagnostic retains only the preceding frame's PTS and duration; it does not collect or sort a playlist-wide interval array. If a selected frame's PTS moves backwards relative to the previous emitted frame, that transition is counted separately as a PTS-order regression and excluded from adjacent gap/overlap arithmetic. This makes ordering anomalies explicit rather than silently sorting them away.

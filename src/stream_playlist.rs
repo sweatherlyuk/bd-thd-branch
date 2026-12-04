@@ -74,9 +74,6 @@ impl<W: Write> PlaylistFrameSink for W {
 }
 
 const MAX_INTERLEAVED_PENDING_FRAMES: usize = 8192;
-// Compact PTS/duration pairs for the builder's exact sorted continuity report.
-// This is metadata only (no compressed payload or decoded PCM) and has a hard cap.
-const MAX_CONTINUITY_INTERVALS: usize = 1_000_000;
 const MAX_INTERLEAVED_PENDING_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -339,8 +336,41 @@ pub struct PlaylistStreamWriterReport {
     pub timeline_frame_count: usize,
     pub timeline_gap_count: usize,
     pub timeline_overlap_count: usize,
+    /// Backwards PTS transitions in selected-frame emission order.
+    pub timeline_pts_regression_count: usize,
     pub largest_gap_90khz_subticks: i64,
     pub largest_overlap_90khz_subticks: i64,
+}
+
+/// Update continuity statistics as selected frames are emitted. Only the preceding
+/// interval is retained. A backwards PTS transition is reported separately rather
+/// than silently sorted into a different timeline.
+fn record_continuity_interval(
+    report: &mut PlaylistStreamWriterReport,
+    previous: &mut Option<(i64, i64)>,
+    pts: i64,
+    duration: i64,
+) {
+    report.timeline_frame_count = report.timeline_frame_count.saturating_add(1);
+    if let Some((previous_pts, previous_duration)) = *previous {
+        if pts < previous_pts {
+            report.timeline_pts_regression_count =
+                report.timeline_pts_regression_count.saturating_add(1);
+        } else {
+            let previous_end = previous_pts.saturating_add(previous_duration);
+            let delta = pts.saturating_sub(previous_end);
+            if delta > 0 {
+                report.timeline_gap_count = report.timeline_gap_count.saturating_add(1);
+                report.largest_gap_90khz_subticks =
+                    report.largest_gap_90khz_subticks.max(delta);
+            } else if delta < 0 {
+                report.timeline_overlap_count = report.timeline_overlap_count.saturating_add(1);
+                report.largest_overlap_90khz_subticks =
+                    report.largest_overlap_90khz_subticks.max(delta.saturating_abs());
+            }
+        }
+    }
+    *previous = Some((pts, duration));
 }
 
 /// A single-codec streaming playlist writer.
@@ -362,7 +392,7 @@ pub struct PlaylistStreamWriter<W: PlaylistFrameSink> {
     window: Option<WindowState>,
     queue: crate::BoundaryFrameQueue,
     report: PlaylistStreamWriterReport,
-    continuity_intervals: Vec<(i64, i64)>,
+    last_continuity_interval: Option<(i64, i64)>,
     observer: Option<Box<dyn PlaylistFrameObserver>>,
     finished: bool,
 }
@@ -390,7 +420,7 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
             window: None,
             queue: crate::BoundaryFrameQueue::new(codec),
             report,
-            continuity_intervals: Vec::new(),
+            last_continuity_interval: None,
             observer: None,
             finished: false,
         })
@@ -585,7 +615,7 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
         }
         let writer = &mut self.writer;
         let report = &mut self.report;
-        let continuity_intervals = &mut self.continuity_intervals;
+        let previous_interval = &mut self.last_continuity_interval;
         let decisions = self.queue.push(frame, |selected| {
             let selected_bytes = selected.compressed_bytes.len() as u64;
             let selected_pts = selected.pts_90khz_subticks
@@ -606,10 +636,7 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
                 .context("selected frame PlayItem is outside the playlist report")?;
             *item_count = item_count.saturating_add(1);
             if let Some(duration) = selected_duration {
-                ensure!(continuity_intervals.len() < MAX_CONTINUITY_INTERVALS,
-                    "playlist continuity metadata exceeded its bounded {}-frame limit",
-                    MAX_CONTINUITY_INTERVALS);
-                continuity_intervals.push((selected_pts, duration));
+                record_continuity_interval(report, previous_interval, selected_pts, duration);
             }
             Ok(())
         })?;
@@ -666,7 +693,7 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
         self.finish_window()?;
         let writer = &mut self.writer;
         let report = &mut self.report;
-        let continuity_intervals = &mut self.continuity_intervals;
+        let previous_interval = &mut self.last_continuity_interval;
         let final_decision = self.queue.finish(|selected| {
             let selected_bytes = selected.compressed_bytes.len() as u64;
             let selected_pts = selected.pts_90khz_subticks
@@ -687,7 +714,7 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
                 .context("final selected frame PlayItem is outside the playlist report")?;
             *item_count = item_count.saturating_add(1);
             if let Some(duration) = selected_duration {
-                continuity_intervals.push((selected_pts, duration));
+                record_continuity_interval(report, previous_interval, selected_pts, duration);
             }
             Ok(())
         })?;
@@ -700,21 +727,6 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
             }
         }
         self.update_pending_high_water();
-        self.continuity_intervals.sort_by_key(|interval| interval.0);
-        self.report.timeline_frame_count = self.continuity_intervals.len();
-        for pair in self.continuity_intervals.windows(2) {
-            let end = pair[0].0.saturating_add(pair[0].1);
-            let delta = pair[1].0.saturating_sub(end);
-            if delta > 0 {
-                self.report.timeline_gap_count += 1;
-                self.report.largest_gap_90khz_subticks =
-                    self.report.largest_gap_90khz_subticks.max(delta);
-            } else if delta < 0 {
-                self.report.timeline_overlap_count += 1;
-                self.report.largest_overlap_90khz_subticks =
-                    self.report.largest_overlap_90khz_subticks.max(delta.saturating_abs());
-            }
-        }
         Ok(self.report.clone())
     }
 
