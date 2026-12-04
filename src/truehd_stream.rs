@@ -6,6 +6,7 @@
 //! Only the extractor's incomplete-AU/sync-search tail and codec state persist.
 
 use anyhow::{ensure, Context, Result};
+use std::collections::HashSet;
 use truehd::process::{
     decode::Decoder,
     extract::Extractor,
@@ -61,6 +62,7 @@ pub struct TrueHdStreamProcessor {
     finished: bool,
     prefix_probe: Vec<u8>,
     allow_unclassified_gaps: bool,
+    allowed_timestamp_prefix_ends: HashSet<usize>,
 }
 
 impl Default for TrueHdStreamProcessor {
@@ -79,6 +81,7 @@ impl TrueHdStreamProcessor {
             finished: false,
             prefix_probe: Vec::with_capacity(16),
             allow_unclassified_gaps: false,
+            allowed_timestamp_prefix_ends: HashSet::new(),
         }
     }
 
@@ -86,6 +89,12 @@ impl TrueHdStreamProcessor {
         let mut processor = Self::new();
         processor.allow_unclassified_gaps = true;
         processor
+    }
+
+    /// Mark the filtered-stream end offset of a verified per-PlayItem 16-byte
+    /// timestamp prefix. The prefix remains in the byte stream, but is not an AU.
+    pub fn allow_timestamp_prefix_end(&mut self, filtered_end_offset: usize) {
+        self.allowed_timestamp_prefix_ends.insert(filtered_end_offset);
     }
 
     /// Supply another input chunk and synchronously deliver every complete AU
@@ -204,7 +213,9 @@ impl TrueHdStreamProcessor {
                 frame_end <= self.summary.input_bytes,
                 "TrueHD extractor returned AU ending beyond supplied input"
             );
-            if self.summary.access_units > 0 && frame_start != self.summary.last_complete_au_end_offset {
+            if self.summary.access_units > 0 && frame_start != self.summary.last_complete_au_end_offset
+                && !self.allowed_timestamp_prefix_ends.remove(&frame_start)
+            {
                 if self.allow_unclassified_gaps && frame_start > self.summary.last_complete_au_end_offset {
                     let previous_end = self.summary.last_complete_au_end_offset;
                     if !self.summary.extractor_error_events.iter().any(|event|
