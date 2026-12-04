@@ -2241,6 +2241,8 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
         ac3_branch_timing_json: ac3_plan.as_ref().map(|_| ac3_branch_timing_json_path.display().to_string()).unwrap_or_default(),
         ac3_branch_timing_csv: ac3_plan.as_ref().map(|_| ac3_branch_timing_csv_path.display().to_string()).unwrap_or_default(),
         truehd_extractor_errors,
+        truehd_extractor_error_events,
+        truehd_extractor_error_events_omitted,
         truehd_parse_errors,
         truehd_decode_errors,
         pusi_prefix_play_items,
