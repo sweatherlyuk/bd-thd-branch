@@ -858,7 +858,8 @@ pub struct DemuxReport {
     pub leading_unanchored_elementary_start: Option<u64>,
     #[serde(default)]
     pub leading_unanchored_elementary_end: Option<u64>,
-    /// Source transport-packet provenance for each leading unanchored payload fragment.
+    /// Bounded first/last samples of leading unanchored packet provenance.
+    /// Aggregate packet and byte totals above remain exact.
     #[serde(default)]
     pub leading_unanchored_packet_details: Vec<LeadingUnanchoredPacket>,
     /// Non-PUSI payload encountered after a length-delimited PES has completed.
@@ -867,8 +868,9 @@ pub struct DemuxReport {
     pub continuation_unanchored_bytes: usize,
     #[serde(default)]
     pub continuation_unanchored_packets: usize,
+    /// Bounded first/last samples of PTS-bearing PES timestamps.
     pub pts_90khz: Vec<u64>,
-    /// PTS values unwrapped across the 33-bit MPEG clock rollover.
+    /// Corresponding unwrapped PTS samples across the 33-bit MPEG clock rollover.
     #[serde(default)]
     pub unwrapped_pts_90khz: Vec<i64>,
     /// Bounded first/last PES samples. Complete PES timing remains attached to
