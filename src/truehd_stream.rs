@@ -122,6 +122,7 @@ impl TrueHdStreamProcessor {
             "TrueHD extractor retained more than {} MiB without completing an access unit",
             MAX_UNCONSUMED_TRUEHD_BYTES / (1024 * 1024));
         Ok(())
+    }
 
     /// Finalise only at logical playlist EOF. A partial AU or unclassified tail
     /// is an error; an incomplete intermediate chunk is simply retained by the
