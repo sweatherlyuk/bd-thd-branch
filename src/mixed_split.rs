@@ -932,6 +932,56 @@ mod tests {
     }
 
     #[test]
+    fn deferred_lookahead_suffix_is_rechecked_with_the_next_playitem_continuation() {
+        let frame = valid_ac3_frame();
+        let partial = &frame[..23];
+
+        // The current PlayItem's two-source look-ahead ends part-way through
+        // this AC-3 frame. Keep the original bytes, but do not feed this
+        // deferred suffix to the current PlayItem's TrueHD AU accounting.
+        let source_writer = tempfile::tempfile().unwrap();
+        let mut source_reader = source_writer.try_clone().unwrap();
+        let mut writer = MixedClipStreamWriter::with_source_spool(Vec::new(), source_writer);
+        writer.write_all(partial).unwrap();
+        let (filtered, index) = writer.finish_deferred().unwrap();
+        assert!(filtered.is_empty());
+        assert_eq!(index.source_len(), partial.len());
+        assert_eq!(index.filtered_len(), 0);
+        let deferred = index.deferred_candidate.as_ref().unwrap();
+        assert_eq!(deferred.offset, 0);
+        assert!(!deferred.complete);
+        assert!(!deferred.crc_valid());
+
+        source_reader.seek(SeekFrom::Start(0)).unwrap();
+        let mut preserved_source = Vec::new();
+        source_reader.read_to_end(&mut preserved_source).unwrap();
+        assert_eq!(preserved_source, partial);
+
+        // The next PlayItem's overlapping window re-reads the frame with its
+        // continuation. Only now do both CRC regions pass and the frame vanish
+        // from the filtered TrueHD payload.
+        let mut next_writer = MixedClipStreamWriter::new(Vec::new());
+        next_writer.write_all(&frame).unwrap();
+        let (next_filtered, next_index) = next_writer.finish().unwrap();
+        assert!(next_filtered.is_empty());
+        assert_eq!(next_index.candidates.len(), 1);
+        assert!(next_index.candidates[0].crc_valid());
+        assert!(next_index.deferred_candidate.is_none());
+    }
+
+    #[test]
+    fn deferred_finish_without_a_recognised_incomplete_frame_is_normal_eof() {
+        let source = b"ordinary trailing bytes";
+        let mut writer = MixedClipStreamWriter::new(Vec::new());
+        writer.write_all(source).unwrap();
+        let (filtered, index) = writer.finish_deferred().unwrap();
+        assert_eq!(filtered, source);
+        assert_eq!(index.source_len(), source.len());
+        assert_eq!(index.filtered_len(), source.len());
+        assert!(index.deferred_candidate.is_none());
+    }
+
+    #[test]
     fn incremental_writer_preserves_crc_invalid_and_truncated_ac3_candidates() {
         let mut invalid = valid_ac3_frame();
         invalid[40] ^= 0x80;
