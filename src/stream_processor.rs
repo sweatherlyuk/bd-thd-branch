@@ -487,11 +487,12 @@ impl MixedAudioStreamProcessor {
         let provenance_spans = &self.payload_provenance;
         let truehd_frontier = &mut self.truehd_source_frontier;
         let prefix_ends = &self.initial_prefix_end_by_item;
+        let initial_anchors = &self.initial_pes_anchor_by_item;
         let truehd = &mut self.truehd;
         truehd.push_bytes(bytes, |mut au| {
             let (source_start, source_end) =
                 validate_and_retire_au_mapping(mappings, au.offset, au.bytes.len())?;
-            let provenance = frame_provenance_for_range(
+            let mut provenance = frame_provenance_for_range(
                 provenance_spans, source_start, source_end,
             )?;
             if let Some(item_index) = provenance.physical_sources.first()
@@ -499,6 +500,8 @@ impl MixedAudioStreamProcessor {
             {
                 if prefix_ends.get(&item_index).copied() == Some(au.offset) {
                     au.initial_timestamp_prefix = true;
+                    provenance.initial_timestamp_prefix_anchor =
+                        initial_anchors.get(&item_index).cloned();
                 }
             }
             *truehd_frontier = source_end;
