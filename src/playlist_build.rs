@@ -1445,6 +1445,77 @@ fn remove_optional_report_if_present(path: &Path) -> Result<()> {
     }
 }
 
+fn write_audio_timing_csv_from_stream(
+    path: &Path,
+    streamed_rows_path: &Path,
+    decisions: &[FrameSelectionDecision],
+) -> Result<()> {
+    let codec_key = |codec: StreamCodec| match codec {
+        StreamCodec::TrueHd => 0u8,
+        StreamCodec::Ac3 => 1u8,
+    };
+    let mut selected = HashMap::<(u8, usize, u64), bool>::new();
+    for decision in decisions {
+        selected.insert(
+            (codec_key(decision.codec), decision.play_item_index, decision.source_offset),
+            decision.disposition == FrameDisposition::Kept,
+        );
+    }
+
+    let file = fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
+    let mut writer = BufWriter::new(file);
+    writeln!(writer, "codec,play_item_index,clip_id,mpls_in_time_45khz,mpls_out_time_45khz,access_unit_index,source_elementary_offset,byte_length,pts_90khz_subticks,duration_90khz_subticks,containing_pes_pts_90khz,containing_pes_unwrapped_pts_90khz,pts_provenance,pts_anchor_pes_index,pts_anchor_elementary_offset,pts_anchor_unwrapped_90khz,pts_anchor_frame_delta,selected_for_output")?;
+
+    // The observer writes rows immediately in source order. Read that compact
+    // metadata stream twice to preserve the long-standing codec-grouped CSV
+    // order without retaining all row strings in memory.
+    for (codec_name, codec_id) in [("TrueHD", 0u8), ("AC-3", 1u8)] {
+        let input = fs::File::open(streamed_rows_path)
+            .with_context(|| format!("opening streamed timing rows {}", streamed_rows_path.display()))?;
+        for line in BufReader::new(input).lines() {
+            let line = line?;
+            let value: serde_json::Value = serde_json::from_str(&line)
+                .context("parsing streamed audio timing row")?;
+            if value["codec"].as_str() != Some(codec_name) {
+                continue;
+            }
+            let item_index = value["play_item_index"].as_u64()
+                .context("streamed timing row has no PlayItem index")? as usize;
+            let global_source_offset = value["global_source_offset"].as_u64()
+                .context("streamed timing row has no global source offset")?;
+            let selected_for_output = selected.remove(&(codec_id, item_index, global_source_offset))
+                .context("streamed timing row has no matching authoritative selector decision")?;
+            let optional_number = |name: &str| value[name].as_i64().map(|number| number.to_string()).unwrap_or_default();
+            let optional_unsigned = |name: &str| value[name].as_u64().map(|number| number.to_string()).unwrap_or_default();
+            let fields = [
+                csv_field(codec_name),
+                item_index.to_string(),
+                csv_field(value["clip_id"].as_str().unwrap_or_default()),
+                optional_unsigned("mpls_in_time_45khz"),
+                optional_unsigned("mpls_out_time_45khz"),
+                optional_unsigned("access_unit_index"),
+                optional_unsigned("source_elementary_offset"),
+                optional_unsigned("byte_length"),
+                optional_number("pts_90khz_subticks"),
+                optional_number("duration_90khz_subticks"),
+                optional_unsigned("containing_pes_pts_90khz"),
+                optional_number("containing_pes_unwrapped_pts_90khz"),
+                csv_field(value["pts_provenance"].as_str().unwrap_or_default()),
+                optional_unsigned("pts_anchor_pes_index"),
+                optional_unsigned("pts_anchor_elementary_offset"),
+                optional_number("pts_anchor_unwrapped_90khz"),
+                optional_number("pts_anchor_frame_delta"),
+                selected_for_output.to_string(),
+            ];
+            writeln!(writer, "{}", fields.join(","))?;
+        }
+    }
+    ensure!(selected.is_empty(),
+        "{} selector decisions had no streamed timing row", selected.len());
+    writer.flush().with_context(|| format!("flushing {}", path.display()))?;
+    Ok(())
+}
+
 fn write_audio_timing_csv(
     path: &Path,
     truehd: &[crate::PlayItemAudioTimeline],
