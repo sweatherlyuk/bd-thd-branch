@@ -55,6 +55,8 @@ pub struct MixedClipStreamIndex {
     filtered_len: usize,
     runs: Vec<KeptRun>,
     candidates: Vec<Ac3Candidate>,
+    /// Header-valid AC-3 suffix held for the next overlapping PlayItem window.
+    deferred_candidate: Option<Ac3Candidate>,
 }
 
 impl MixedClipStreamIndex {
@@ -114,9 +116,33 @@ impl<W: Write> MixedClipStreamWriter<W> {
     }
 
     /// Finish at logical elementary-stream EOF, after all physical M2TS segments.
-    pub fn finish(mut self) -> Result<(W, MixedClipStreamIndex)> {
-        let final_scan = self.scanner.finish();
-        self.accept_scan(final_scan).context("writing final filtered TrueHD suffix")?;
+    /// Incomplete candidates are emitted as ordinary payload and remain subject
+    /// to the TrueHD byte-accounting checks.
+    pub fn finish(self) -> Result<(W, MixedClipStreamIndex)> {
+        self.finish_inner(false)
+    }
+
+    /// Finish a non-final PlayItem look-ahead window. A header-valid AC-3 frame
+    /// that starts in the look-ahead tail is held back, not classified or
+    /// discarded; the next overlapping PlayItem window re-reads it with its
+    /// continuation and applies both CRC checks. If no such candidate exists,
+    /// this is identical to normal logical EOF finalisation.
+    pub fn finish_deferred(self) -> Result<(W, MixedClipStreamIndex)> {
+        self.finish_inner(true)
+    }
+
+    fn finish_inner(mut self, defer_incomplete_candidate: bool) -> Result<(W, MixedClipStreamIndex)> {
+        let deferred_candidate = if defer_incomplete_candidate {
+            let scan = self.scanner.push_bytes(&[]);
+            self.accept_scan(scan).context("writing filtered TrueHD bytes before deferred AC-3 suffix")?;
+            self.scanner.pending_incomplete_candidate()
+        } else {
+            None
+        };
+        if deferred_candidate.is_none() {
+            let final_scan = self.scanner.finish();
+            self.accept_scan(final_scan).context("writing final filtered TrueHD suffix")?;
+        }
         self.output.flush().context("flushing incremental filtered TrueHD spool")?;
         if let Some(source) = self.source_output.as_mut() {
             source.flush().context("flushing original elementary-stream spool")?;
@@ -127,6 +153,7 @@ impl<W: Write> MixedClipStreamWriter<W> {
             filtered_len: self.filtered_len,
             runs: self.runs,
             candidates: self.candidates,
+            deferred_candidate,
         }))
     }
 }
