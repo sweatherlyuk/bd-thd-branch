@@ -212,6 +212,29 @@ impl MixedAudioStreamProcessor {
     pub fn summary(&self) -> MixedAudioStreamSummary { self.summary }
 }
 
+/// Playlist-ready variant that also attaches the segmented reader's physical
+/// M2TS transition map to the returned demux report.
+pub fn demux_segmented_pid_to_mixed_processors<FO, FT, FA>(
+    reader: &mut crate::SegmentedReader,
+    pid: u16,
+    pes_payload_prefix: usize,
+    processor: MixedAudioStreamProcessor,
+    on_event: FO,
+    on_truehd_au: FT,
+    on_ac3_frame: FA,
+) -> Result<(DemuxReport, MixedAudioStreamSummary, TrueHdStreamSummary)>
+where
+    FO: for<'a> FnMut(PesEvent<'a>) -> Result<()>,
+    FT: FnMut(TrueHdAccessUnit<'_>) -> Result<()>,
+    FA: FnMut(Ac3Candidate, &[u8]) -> Result<()>,
+{
+    let mut result = demux_pid_to_mixed_processors(
+        reader, pid, pes_payload_prefix, processor, on_event, on_truehd_au, on_ac3_frame,
+    )?;
+    result.0.source_segment_boundaries = reader.segment_boundaries().to_vec();
+    Ok(result)
+}
+
 /// Drive the mixed TrueHD+AC-3 processors directly from live PES payload events.
 /// The observer sees PES lifecycle/unanchored events as they arrive; codec
 /// callbacks receive complete TrueHD AUs and CRC-valid AC-3 frames.
