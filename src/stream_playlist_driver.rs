@@ -5,10 +5,9 @@
 //! the first selected PlayItem through the final selected PlayItem; only the
 //! final logical EOF finalises PES, AC-3 and TrueHD state.
 //!
-//! This first driver deliberately requires a stable selected audio PID across
-//! the playlist. A PID change is rejected rather than silently finalising and
-//! restarting codec state. Multi-PID routing can be added when the playlist
-//! packet-routing contract is explicit.
+//! The selected audio PID may change between PlayItems. Packet routing follows
+//! the per-item STN/CLPI selection while the PES assembler and codec processors
+//! remain alive across the entire playlist.
 
 use anyhow::{ensure, Context, Result};
 use std::io::Write;
@@ -50,9 +49,9 @@ impl PlaylistStreamPlan {
                 "playlist streaming plan must contain every PlayItem exactly once and in order");
             ensure!(item.timing.out_time_45khz > item.timing.in_time_45khz,
                 "PlayItem {} has a non-positive IN/OUT interval", item.timing.play_item_index);
-            ensure!(item.audio_pid == audio_pid,
-                "selected audio PID changes within playlist (PlayItem {} uses 0x{:04x}, expected 0x{:04x}); refusing to reset live PES/codec state",
-                item.timing.play_item_index, item.audio_pid, audio_pid);
+            ensure!(item.audio_pid <= 0x1fff,
+                "PlayItem {} selected audio PID is outside the TS PID range",
+                item.timing.play_item_index);
             ensure!(!item.clip_id.is_empty(), "PlayItem {} has an empty clip identity",
                 item.timing.play_item_index);
         }
@@ -61,6 +60,28 @@ impl PlaylistStreamPlan {
 
     pub fn audio_pid(&self) -> u16 {
         self.audio_pid
+    }
+
+    /// Resolve the per-PlayItem PID schedule against the concatenated physical
+    /// source lengths. Empty sources at the same logical offset collapse to the
+    /// last non-empty PlayItem's PID because they contribute no TS packets.
+    pub fn pid_schedule(&self) -> Result<Vec<(u64, u16)>> {
+        let mut schedule = vec![(0, self.items[0].audio_pid)];
+        let mut offset = 0u64;
+        for item in self.items.iter().skip(1) {
+            let previous = self.items.iter().find(|candidate|
+                candidate.timing.play_item_index + 1 == item.timing.play_item_index
+            ).context("playlist PID schedule has a missing preceding PlayItem")?;
+            offset = offset.checked_add(std::fs::metadata(&previous.stream_path)
+                .with_context(|| format!("reading source length for {}", previous.stream_path.display()))?
+                .len()).context("playlist source byte offset overflow")?;
+            if let Some(last) = schedule.last_mut().filter(|last| last.0 == offset) {
+                last.1 = item.audio_pid;
+            } else {
+                schedule.push((offset, item.audio_pid));
+            }
+        }
+        Ok(schedule)
     }
 
     /// Source descriptors intentionally preserve repeated clip paths as
@@ -117,6 +138,7 @@ impl PlaylistStreamPlan {
         Ac3Output: Write,
         EventCallback: for<'a> FnMut(PesEvent<'a>) -> Result<()>,
     {
+        let pid_schedule = self.pid_schedule()?;
         let items = self.stream_items();
         let mut reader = SegmentedReader::with_sources(self.sources());
         let mut truehd_writer =
@@ -125,9 +147,9 @@ impl PlaylistStreamPlan {
             PlaylistStreamWriter::new(StreamCodec::Ac3, items, ac3_output)?;
 
         let (demux, mixed_audio, truehd) =
-            crate::demux_segmented_pid_to_mixed_processors_with_provenance(
+            crate::demux_segmented_pid_schedule_to_mixed_processors_with_provenance(
                 &mut reader,
-                self.audio_pid,
+                &pid_schedule,
                 0,
                 MixedAudioStreamProcessor::new(),
                 &mut on_event,
@@ -198,12 +220,12 @@ mod tests {
     }
 
     #[test]
-    fn plan_rejects_pid_change_instead_of_resetting_codec_state() {
-        let result = PlaylistStreamPlan::new(vec![
+    fn plan_accepts_a_pid_change_between_playitems() {
+        let plan = PlaylistStreamPlan::new(vec![
             item(1, "00001.m2ts", 0x1100),
             item(2, "00002.m2ts", 0x1101),
-        ]);
-        assert!(result.is_err());
+        ]).unwrap();
+        assert_eq!(plan.audio_pid(), 0x1100);
     }
 
     #[test]
