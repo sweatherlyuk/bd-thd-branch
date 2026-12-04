@@ -1300,6 +1300,22 @@ mod tests {
     }
 
     #[test]
+    fn incremental_writer_retains_original_source_only_in_disk_spool() {
+        let source = [vec![0x22; 31], valid_ac3_frame(), vec![0x44; 23]].concat();
+        let source_writer = tempfile::tempfile().unwrap();
+        let mut source_reader = source_writer.try_clone().unwrap();
+        let mut writer = MixedClipStreamWriter::with_source_spool(Vec::new(), source_writer);
+        for chunk in source.chunks(7) { writer.write_all(chunk).unwrap(); }
+        let (filtered, index) = writer.finish().unwrap();
+        assert_eq!(filtered, [&source[..31], &source[31 + 128..]].concat());
+        source_reader.seek(SeekFrom::Start(0)).unwrap();
+        let mut recovered = Vec::new();
+        source_reader.read_to_end(&mut recovered).unwrap();
+        assert_eq!(recovered, source);
+        assert_eq!(index.source_len(), source.len());
+    }
+
+    #[test]
     fn pending_pcm_spool_round_trips_full_width_samples() {
         let mut file = tempfile::tempfile().unwrap();
         let samples = vec![[i32::MIN, -1, 0, 1, i32::MAX, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]; 3];
