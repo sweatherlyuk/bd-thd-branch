@@ -262,6 +262,28 @@ mod tests {
     }
 
     #[test]
+    fn records_logical_play_item_transition_even_when_clip_path_repeats() {
+        let clip = temp_file("same-clip-playitem", b"abcdef");
+        let mut reader = SegmentedReader::with_sources([
+            SegmentedSource::for_play_item(&clip, 0, "00001"),
+            SegmentedSource::for_play_item(&clip, 1, "00001"),
+        ]);
+        let mut received = Vec::new();
+        reader.read_to_end(&mut received).unwrap();
+
+        assert_eq!(received, b"abcdefabcdef");
+        assert_eq!(reader.segment_boundaries().len(), 1);
+        let boundary = &reader.segment_boundaries()[0];
+        assert_eq!(boundary.logical_offset, 6);
+        assert_eq!(boundary.outgoing_play_item_index, Some(0));
+        assert_eq!(boundary.incoming_play_item_index, Some(1));
+        assert_eq!(boundary.outgoing_clip_id.as_deref(), Some("00001"));
+        assert_eq!(boundary.incoming_clip_id.as_deref(), Some("00001"));
+
+        std::fs::remove_file(clip).unwrap();
+    }
+
+    #[test]
     fn empty_path_list_is_an_empty_stream() {
         let mut reader = SegmentedReader::new(std::iter::empty::<PathBuf>());
         let mut byte = [0u8; 1];
