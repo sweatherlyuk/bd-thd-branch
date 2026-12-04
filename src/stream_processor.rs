@@ -322,6 +322,67 @@ mod tests {
         assert!(mappings.is_empty());
     }
 
+    fn ts_packet(pid: u16, cc: u8, pusi: bool, payload: &[u8]) -> Vec<u8> {
+        assert!(payload.len() <= 184);
+        let mut packet = vec![0xff; 188];
+        packet[0] = 0x47;
+        packet[1] = (((pid >> 8) as u8) & 0x1f) | if pusi { 0x40 } else { 0 };
+        packet[2] = pid as u8;
+        if payload.len() == 184 {
+            packet[3] = 0x10 | (cc & 0x0f);
+            packet[4..].copy_from_slice(payload);
+        } else {
+            packet[3] = 0x30 | (cc & 0x0f);
+            let adaptation_len = 183 - payload.len();
+            packet[4] = adaptation_len as u8;
+            if adaptation_len > 0 { packet[5] = 0; }
+            let start = 5 + adaptation_len;
+            packet[start..start + payload.len()].copy_from_slice(payload);
+        }
+        packet
+    }
+
+    #[test]
+    fn live_demux_drives_truehd_processor_without_a_pes_spool() {
+        let pid = 0x1100;
+        let source = truehd::process::EXAMPLE_DATA;
+        let mut pes = vec![0, 0, 1, 0xbd, 0, 0, 0x80, 0, 0];
+        pes.extend_from_slice(source);
+        let mut transport = Vec::new();
+        for (index, chunk) in pes.chunks(184).enumerate() {
+            transport.extend_from_slice(&ts_packet(pid, (index & 0x0f) as u8, index == 0, chunk));
+        }
+
+        let mut start_events = 0usize;
+        let mut end_events = 0usize;
+        let mut au_count = 0usize;
+        let mut ac3_count = 0usize;
+        let (demux, summary, truehd) = demux_pid_to_mixed_processors(
+            std::io::Cursor::new(transport),
+            pid,
+            0,
+            MixedAudioStreamProcessor::new(),
+            |event| {
+                match event {
+                    PesEvent::Start { .. } => start_events += 1,
+                    PesEvent::End { .. } => end_events += 1,
+                    _ => {}
+                }
+                Ok(())
+            },
+            |_| { au_count += 1; Ok(()) },
+            |_, _| { ac3_count += 1; Ok(()) },
+        ).unwrap();
+
+        assert_eq!(start_events, 1);
+        assert_eq!(end_events, 1);
+        assert!(au_count > 0);
+        assert_eq!(ac3_count, 0);
+        assert_eq!(demux.elementary_bytes, source.len() as u64);
+        assert_eq!(summary.demuxed_bytes, source.len() as u64);
+        assert_eq!(truehd.access_units, au_count);
+    }
+
     #[test]
     fn processor_rejects_payload_after_logical_eof() {
         let mut processor = MixedAudioStreamProcessor::new();
