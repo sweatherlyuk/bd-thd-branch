@@ -259,7 +259,7 @@ impl PlaylistDiagnosticCapture {
             }
             crate::PesEvent::Payload {
                 index, pts_90khz, pts_unwrapped_90khz, pes_payload_start,
-                elementary_offset, _bytes, source,
+                elementary_offset, bytes: _, source,
             } => {
                 self.observe_payload(source.packet_byte_offset, elementary_offset);
                 if let Some(item_index) = self.item_for_packet(source.packet_byte_offset) {
