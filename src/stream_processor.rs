@@ -197,6 +197,11 @@ fn physical_spans_for_payload(
     sources: &[SegmentedSource],
     boundaries: &[SegmentBoundary],
 ) -> Result<Vec<PhysicalSourceSpan>> {
+    ensure!(
+        source.payload_offset_in_packet.checked_add(payload_len)
+            .is_some_and(|end| end <= source.packet_size),
+        "PES elementary payload range exceeds its source transport packet"
+    );
     let physical_start = source.packet_byte_offset
         .checked_add(source.payload_offset_in_packet as u64)
         .context("physical payload start offset overflow")?;
