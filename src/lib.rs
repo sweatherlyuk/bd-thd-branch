@@ -31,6 +31,8 @@ pub mod segmented_reader;
 pub mod pes_events;
 pub mod stream_processor;
 pub mod stream_selection;
+pub mod stream_playlist;
+pub use stream_playlist::{PlaylistStreamWriter, PlaylistStreamWriterReport, StreamPlaylistItem};
 pub use stream_selection::{
     BoundaryFrameQueue, FrameDisposition, FrameSelectionDecision, PcmFrame,
     PlayItemTiming, PlaylistPtsMapper, StreamCodec, StreamFrame,
