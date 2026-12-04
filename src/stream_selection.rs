@@ -425,8 +425,9 @@ mod tests {
         let decisions = queue.push(frame(StreamCodec::TrueHd, 1, 4, 20, Some(false), &[1.0, 2.0]), |f| {
             emitted.push(f.source_offset); Ok(())
         }).unwrap();
+        assert_eq!(decisions.len(), 1);
         assert_eq!(decisions[0].disposition, FrameDisposition::Kept);
-        assert_eq!(decisions[1].disposition, FrameDisposition::Kept);
+        assert_eq!(queue.pending_frame_count(), 1);
         assert_eq!(emitted, vec![0]);
         queue.finish(|f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
         assert_eq!(emitted, vec![0, 4]);
