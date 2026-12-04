@@ -141,7 +141,8 @@ impl<W: Write> InterleavedFrameMergeWriter<W> {
         let ready_count = self.pending.partition_point(|frame|
             frame.pts_90khz_subticks.expect("validated PTS") < watermark
         );
-        for frame in self.pending.drain(..ready_count) {
+        let ready: Vec<_> = self.pending.drain(..ready_count).collect();
+        for frame in ready {
             self.pending_bytes = self.pending_bytes.saturating_sub(frame.compressed_bytes.len());
             self.emit_frame(frame)?;
         }
@@ -490,10 +491,11 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
         let writer = &mut self.writer;
         let report = &mut self.report;
         let decisions = self.queue.push(frame, |selected| {
+            let selected_bytes = selected.compressed_bytes.len() as u64;
             writer.write_frame(selected)?;
             report.selected_frame_count = report.selected_frame_count.saturating_add(1);
             report.output_bytes = report.output_bytes
-                .checked_add(selected.compressed_bytes.len() as u64)
+                .checked_add(selected_bytes)
                 .context("streamed playlist output byte count overflow")?;
             Ok(())
         })?;
@@ -546,10 +548,11 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
         let writer = &mut self.writer;
         let report = &mut self.report;
         let final_decision = self.queue.finish(|selected| {
+            let selected_bytes = selected.compressed_bytes.len() as u64;
             writer.write_frame(selected)?;
             report.selected_frame_count = report.selected_frame_count.saturating_add(1);
             report.output_bytes = report.output_bytes
-                .checked_add(selected.compressed_bytes.len() as u64)
+                .checked_add(selected_bytes)
                 .context("final streamed playlist output byte count overflow")?;
             Ok(())
         })?;
@@ -579,7 +582,7 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
 mod tests {
     use super::*;
 
-    fn frame(codec: StreamCodec, item: usize, offset: u64, pts: i64, byte: u8) -> StreamFrame {
+    fn merge_frame(codec: StreamCodec, item: usize, offset: u64, pts: i64, byte: u8) -> StreamFrame {
         StreamFrame {
             codec,
             play_item_index: item,
@@ -603,7 +606,7 @@ mod tests {
     #[test]
     fn online_merge_matches_global_pts_order_with_one_watermark_per_codec() {
         let mut merge = InterleavedFrameMergeWriter::new(Vec::new());
-        merge.push(frame(StreamCodec::TrueHd, 1, 0, 100, b'T')).unwrap();
+        merge.push(merge_frame(StreamCodec::TrueHd, 1, 0, 100, b'T')).unwrap();
         merge.push(frame(StreamCodec::TrueHd, 1, 1, 200, b'U')).unwrap();
         merge.push(frame(StreamCodec::Ac3, 1, 2, 150, b'a')).unwrap();
         merge.push(frame(StreamCodec::Ac3, 1, 3, 250, b'b')).unwrap();
