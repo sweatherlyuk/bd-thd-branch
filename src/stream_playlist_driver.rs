@@ -325,6 +325,69 @@ impl PlaylistStreamPlan {
         })
     }
 
+    /// Run the production pipeline with optional decision observers attached to
+    /// the same writers used for output. This is useful for proving that
+    /// diagnostics observe, rather than reconstruct, production decisions.
+    pub fn run_with_observers<TrueHdOutput, Ac3Output, TrueHdObserver, Ac3Observer, EventCallback>(
+        self,
+        truehd_output: TrueHdOutput,
+        ac3_output: Ac3Output,
+        mut truehd_observer: TrueHdObserver,
+        mut ac3_observer: Ac3Observer,
+        mut on_event: EventCallback,
+    ) -> Result<PlaylistStreamRunOutput<TrueHdOutput, Ac3Output>>
+    where
+        TrueHdOutput: Write,
+        Ac3Output: Write,
+        TrueHdObserver: PlaylistFrameObserver + 'static,
+        Ac3Observer: PlaylistFrameObserver + 'static,
+        EventCallback: for<'a> FnMut(PesEvent<'a>) -> Result<()>,
+    {
+        let pid_schedule = self.pid_schedule()?;
+        let items = self.stream_items();
+        let mut reader = SegmentedReader::with_sources(self.sources());
+        let mut truehd_writer =
+            PlaylistStreamWriter::new(StreamCodec::TrueHd, items.clone(), truehd_output)?;
+        let mut ac3_writer =
+            PlaylistStreamWriter::new(StreamCodec::Ac3, items, ac3_output)?;
+        truehd_writer.set_observer(truehd_observer);
+        ac3_writer.set_observer(ac3_observer);
+
+        let (demux, mixed_audio, truehd) =
+            crate::demux_segmented_pid_schedule_to_mixed_processors_with_provenance(
+                &mut reader,
+                &pid_schedule,
+                0,
+                MixedAudioStreamProcessor::new(),
+                &mut on_event,
+                |au, provenance| {
+                    truehd_writer.push_truehd_au(au, provenance)?;
+                    Ok(())
+                },
+                |candidate, bytes, provenance| {
+                    ac3_writer.push_ac3_frame(&candidate, bytes, provenance)?;
+                    Ok(())
+                },
+            ).context("processing playlist-wide audio stream with decision observers")?;
+
+        let truehd_writer_report = truehd_writer.finish()?;
+        let truehd_output = truehd_writer.into_inner()?;
+        let ac3_writer_report = ac3_writer.finish()?;
+        let ac3_output = ac3_writer.into_inner()?;
+
+        Ok(PlaylistStreamRunOutput {
+            report: PlaylistStreamRunReport {
+                demux,
+                mixed_audio,
+                truehd,
+                truehd_writer: truehd_writer_report,
+                ac3_writer: ac3_writer_report,
+            },
+            truehd_output,
+            ac3_output,
+        })
+    }
+
     /// Run one stateful demux/processor across every PlayItem source.
     ///
     /// The TrueHD output is required. Supply an AC-3 sink only when the selected
@@ -507,16 +570,29 @@ mod tests {
             },
         ]).unwrap();
 
-        let process_output = plan.clone().run(Vec::new(), Vec::new(), |_| Ok(())).unwrap();
-        let recorder = DecisionRecorder::default();
-        let observed_decisions = recorder.decisions.clone();
-        let observed_prefixes = recorder.prefixes.clone();
+        let process_recorder = DecisionRecorder::default();
+        let process_decisions = process_recorder.decisions.clone();
+        let process_output = plan.clone().run_with_observers(
+            Vec::new(),
+            Vec::new(),
+            process_recorder,
+            DecisionRecorder::default(),
+            |_| Ok(()),
+        ).unwrap();
+        let diagnostic_recorder = DecisionRecorder::default();
+        let observed_decisions = diagnostic_recorder.decisions.clone();
+        let observed_prefixes = diagnostic_recorder.prefixes.clone();
         let diagnostic_report = plan.run_observed(
-            recorder,
+            diagnostic_recorder,
             DecisionRecorder::default(),
             |_| Ok(()),
         ).unwrap();
 
+        assert_eq!(
+            *observed_decisions.borrow(),
+            *process_decisions.borrow(),
+            "diagnose must report the exact ordered production selector decisions",
+        );
         assert_eq!(
             diagnostic_report.truehd_writer.selected_frame_count,
             process_output.report.truehd_writer.selected_frame_count,
