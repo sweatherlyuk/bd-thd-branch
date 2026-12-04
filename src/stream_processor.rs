@@ -1114,6 +1114,7 @@ mod tests {
                     pts_unwrapped_90khz: Some(180_000),
                 },
             ],
+            initial_timestamp_prefix_anchor: None,
             physical_sources: Vec::new(),
         };
         assert_eq!(provenance.exact_pes_start_anchor().map(|anchor| anchor.index), Some(4));
