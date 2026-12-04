@@ -549,6 +549,7 @@ fn demux_pid_to_mixed_processors_internal<R, FO, FT, FA, FM>(
     mut on_event: FO,
     mut on_truehd_au: FT,
     mut on_ac3_frame: FA,
+    play_item_boundary_offsets: &[u64],
     mut physical_map: FM,
 ) -> Result<(DemuxReport, MixedAudioStreamSummary, TrueHdStreamSummary)>
 where
@@ -565,7 +566,8 @@ where
     let mut clock_previous: Option<(u64, i64)> = None;
     let mut current_pes_index: Option<u64> = None;
     let mut current_pes_unwrapped: Option<i64> = None;
-    let report = crate::demux_pid_with_events(reader, pid, pes_payload_prefix, |event| {
+    let report = crate::pes_events::demux_pid_with_events_at_boundaries(
+        reader, pid, pes_payload_prefix, play_item_boundary_offsets, |event| {
         on_event(event)?;
         match event {
             PesEvent::Payload {
@@ -646,6 +648,7 @@ where
 {
     demux_pid_to_mixed_processors_internal(
         reader, pid, pes_payload_prefix, processor, on_event, on_truehd_au, on_ac3_frame,
+        &[],
         |_, _, _| Ok(Vec::new()),
     )
 }
@@ -691,6 +694,8 @@ where
     FA: FnMut(Ac3Candidate, &[u8], FrameProvenance) -> Result<()>,
 {
     let sources = reader.sources();
+    let play_item_boundary_offsets = reader.logical_play_item_boundary_offsets()
+        .context("reading source lengths for PlayItem boundary accounting")?;
     let boundaries = Rc::new(RefCell::new(reader.segment_boundaries().to_vec()));
     let tracking_reader = BoundaryTrackingReader {
         inner: reader,
@@ -699,6 +704,7 @@ where
     let mut result = demux_pid_to_mixed_processors_internal(
         tracking_reader, pid, pes_payload_prefix, processor, &mut on_event,
         on_truehd_au, on_ac3_frame,
+        &play_item_boundary_offsets,
         |source, payload_len, elementary_start| {
             physical_spans_for_payload(
                 source, payload_len, elementary_start, &sources, &boundaries.borrow(),
