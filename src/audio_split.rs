@@ -602,3 +602,79 @@ mod tests {
         assert_eq!(candidates.iter().map(|candidate| candidate.offset).collect::<Vec<_>>(), vec![400]);
     }
 }
+
+
+#[cfg(test)]
+mod ac3_stream_scanner_tests {
+    use super::*;
+
+    fn valid_frame() -> Vec<u8> {
+        let mut frame = vec![0u8; 128];
+        frame[..8].copy_from_slice(&[0x0b, 0x77, 0, 0, 0, 8 << 3, 0, 0]);
+        let first_five_eighths = 80usize;
+        let mut found = false;
+        for value in 0..=u16::MAX {
+            frame[2..4].copy_from_slice(&value.to_be_bytes());
+            if ac3_crc16(&frame[2..first_five_eighths]) == 0 {
+                found = true;
+                break;
+            }
+        }
+        assert!(found);
+        let crc2 = ac3_crc16(&frame[first_five_eighths..126]);
+        frame[126..128].copy_from_slice(&crc2.to_be_bytes());
+        assert_eq!(validate_ac3_crc(&frame, 128), (true, true));
+        frame
+    }
+
+    fn collect(mut scanner: Ac3StreamScanner, input: &[u8], chunk_size: usize)
+        -> (Vec<(u64, Vec<u8>)>, Vec<Ac3Candidate>, Vec<Ac3Candidate>)
+    {
+        let mut runs = Vec::new();
+        let mut frames = Vec::new();
+        let mut candidates = Vec::new();
+        for chunk in input.chunks(chunk_size) {
+            let output = scanner.push_bytes(chunk);
+            runs.extend(output.payload_runs);
+            frames.extend(output.ac3_frames);
+            candidates.extend(output.candidates);
+        }
+        let output = scanner.finish();
+        runs.extend(output.payload_runs);
+        frames.extend(output.ac3_frames);
+        candidates.extend(output.candidates);
+        (runs, frames, candidates)
+    }
+
+    #[test]
+    fn classification_is_independent_of_input_chunk_size_including_one_byte() {
+        let mut input = vec![0x55; 19];
+        let frame = valid_frame();
+        input.extend_from_slice(&frame);
+        input.extend_from_slice(&[0x33; 23]);
+
+        let expected = collect(Ac3StreamScanner::new(), &input, input.len());
+        for chunk_size in [1, 2, 7, 187, 4096] {
+            let actual = collect(Ac3StreamScanner::new(), &input, chunk_size);
+            assert_eq!(actual, expected, "different result for chunk size {chunk_size}");
+        }
+        assert_eq!(expected.1.len(), 1);
+        assert_eq!(expected.1[0].offset, 19);
+        assert!(expected.1[0].crc_valid());
+        assert_eq!(expected.0, vec![(0, vec![0x55; 19]), (147, vec![0x33; 23])]);
+    }
+
+    #[test]
+    fn incomplete_candidate_is_reported_and_its_bytes_are_preserved_at_eof() {
+        let mut input = vec![0x44; 11];
+        let frame = valid_frame();
+        input.extend_from_slice(&frame[..37]);
+        let (runs, frames, candidates) = collect(Ac3StreamScanner::new(), &input, 5);
+        assert!(frames.is_empty());
+        assert_eq!(candidates.len(), 1);
+        assert!(!candidates[0].complete);
+        assert_eq!(candidates[0].offset, 11);
+        let recovered: Vec<u8> = runs.into_iter().flat_map(|(_, bytes)| bytes).collect();
+        assert_eq!(recovered, input);
+    }
+}
