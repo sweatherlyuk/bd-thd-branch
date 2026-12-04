@@ -1378,7 +1378,7 @@ pub fn build_playlist_candidates(
         let stem = format!("{:03}-clip-{}-pid-{:04x}", item.index, item.clip_id, pid);
         let es_path = working_dir.join(format!("{stem}.es"));
         let es_output = fs::File::create(&es_path).with_context(|| format!("creating temporary elementary payload {}", es_path.display()))?;
-        let mut es_writer = crate::mixed_split::MixedClipStreamWriter::new(BufWriter::new(es_output));
+        let mut es_writer = BufWriter::new(es_output);
         let demux_report = crate::demux_pid_to_writer(BufReader::new(m2ts), pid, 0, &mut es_writer)
             .with_context(|| format!("demuxing PlayItem {} PID 0x{pid:04x}", item.index))?;
         es_writer.flush().context("flushing temporary elementary payload")?;
@@ -1720,7 +1720,7 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
     let working_dir = temporary_working_directory.path();
 
     let mut video_timing_collector = crate::video_timing::VideoTimingCollector::new(scan.items.len());
-    let mut audio_demux_cache: std::collections::HashMap<(String, u16, Option<(u16, u8)>), (std::path::PathBuf, crate::DemuxReport, crate::mixed_split::MixedClipStreamIndex)> = std::collections::HashMap::new();
+    let mut audio_demux_cache: std::collections::HashMap<(String, u16, Option<(u16, u8)>), (std::path::PathBuf, std::path::PathBuf, crate::DemuxReport, crate::mixed_split::MixedClipStreamIndex)> = std::collections::HashMap::new();
     // Cache identity includes the look-ahead segment because its bytes can
     // complete a PES or codec frame that began in the current PlayItem.
     let mut audio_demux_remaining_uses: std::collections::HashMap<(String, u16, Option<(u16, u8)>), usize> = std::collections::HashMap::new();
@@ -1796,19 +1796,26 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
         let source_key = source_segments.join("\\0");
         let cache_key = (source_key, pid, video_selection);
         let mut video_es: Option<(std::path::PathBuf, crate::DemuxReport)> = None;
-        let (es_path, demux_report, stream_index) = if let Some((cached_path, cached_report, cached_index)) = audio_demux_cache.get(&cache_key) {
-            (cached_path.clone(), cached_report.clone(), cached_index.clone())
+        let (es_path, filtered_path, demux_report, stream_index) = if let Some((cached_path, cached_filtered_path, cached_report, cached_index)) = audio_demux_cache.get(&cache_key) {
+            (cached_path.clone(), cached_filtered_path.clone(), cached_report.clone(), cached_index.clone())
         } else {
             // Demux the current and immediately following M2TS files as one
             // lazy byte stream so packet/PES data split by the file boundary
             // is not discarded. Both audio and video PID routes share it.
             let m2ts = crate::SegmentedReader::new(source_segments.iter());
             let es_path = working_dir.join(format!(
-                "{:03}-clip-{}-pid-{:04x}.es", item.index, item.clip_id, pid
+                "{:03}-clip-{}-pid-{:04x}.source.es", item.index, item.clip_id, pid
+            ));
+            let filtered_path = working_dir.join(format!(
+                "{:03}-clip-{}-pid-{:04x}.truehd.es", item.index, item.clip_id, pid
             ));
             let es_output = fs::File::create(&es_path)
-                .with_context(|| format!("creating temporary diagnostic payload {}", es_path.display()))?;
-            let mut es_writer = crate::mixed_split::MixedClipStreamWriter::new(BufWriter::new(es_output));
+                .with_context(|| format!("creating temporary original payload {}", es_path.display()))?;
+            let filtered_output = fs::File::create(&filtered_path)
+                .with_context(|| format!("creating temporary filtered TrueHD payload {}", filtered_path.display()))?;
+            let mut es_writer = crate::mixed_split::MixedClipStreamWriter::with_source_spool(
+                BufWriter::new(filtered_output), BufWriter::new(es_output),
+            );
 
             // Route selected audio and primary-video packets from one M2TS
             // traversal. Cache the resulting elementary spools for repeated
@@ -1837,10 +1844,10 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
             let (es_writer, stream_index) = es_writer
                 .finish().context("finishing incremental mixed-audio filtering")?;
             drop(es_writer);
-            audio_demux_cache.insert(cache_key.clone(), (es_path.clone(), demux_report.clone(), stream_index.clone()));
-            (es_path, demux_report, stream_index)
+            audio_demux_cache.insert(cache_key.clone(), (es_path.clone(), filtered_path.clone(), demux_report.clone(), stream_index.clone()));
+            (es_path, filtered_path, demux_report, stream_index)
         };
-        let es_file = fs::File::open(&es_path).with_context(|| format!("opening temporary filtered TrueHD payload {}", es_path.display()))?;
+        let es_file = fs::File::open(&filtered_path).with_context(|| format!("opening temporary filtered TrueHD payload {}", filtered_path.display()))?;
         let filtered_payload_len = stream_index.filtered_len();
         let source_payload_len = stream_index.source_len();
         ensure!(demux_report.pes_packets > 0,
