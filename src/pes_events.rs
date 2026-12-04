@@ -635,6 +635,33 @@ mod tests {
         assert_eq!(report.pes_segments[0].elementary_end, elementary.len() as u64);
     }
 
+    #[test]
+    fn leading_unanchored_payload_is_accounted_per_play_item() {
+        let pid = 0x1100;
+        let elementary = [0x11, 0x22, 0x33, 0x44];
+        let mut pes = vec![0, 0, 1, 0xbd, 0, 7, 0x80, 0, 0];
+        pes.extend_from_slice(&elementary);
+        let mut transport = packet(pid, 0, true, &pes);
+        transport.extend_from_slice(&packet(pid, 1, false, &[0xaa, 0xbb, 0xcc]));
+
+        let mut unanchored = Vec::new();
+        demux_pid_with_events_for_playlist(
+            Cursor::new(transport),
+            &[(0, pid)],
+            0,
+            &[188],
+            |event| {
+                if let PesEvent::UnanchoredPayload { leading, bytes, .. } = event {
+                    unanchored.push((leading, bytes.len()));
+                }
+                Ok(())
+            },
+        ).unwrap();
+
+        assert_eq!(unanchored, vec![(true, 3)],
+            "PUSI=0 payload after the preceding PlayItem PES has ended is a leading prefix for the new item");
+    }
+
     fn encode_pts(pts: u64) -> [u8; 5] {
         [
             ((((pts >> 30) & 0x07) << 1) as u8) | 1,
