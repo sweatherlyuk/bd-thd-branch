@@ -3471,7 +3471,8 @@ mod streamed_audio_timing_tests {
             play_item_index: 1,
             source_offset: 116,
             disposition: FrameDisposition::Dropped,
-            reason: "drop_outgoing_minor_sync_duplicate",
+            major_sync: Some(false),
+            reason: "dropped_outgoing_pcm_duplicate",
         }];
         write_audio_timing_csv_from_stream(&output, &streamed, &decisions).unwrap();
         let csv = fs::read_to_string(output).unwrap();
