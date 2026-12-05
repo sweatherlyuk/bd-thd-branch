@@ -6,7 +6,7 @@
 //! timeline or compressed frame store.
 
 use anyhow::{ensure, Context, Result};
-use std::{cell::RefCell, io::Write, rc::Rc};
+use std::{cell::RefCell, collections::HashMap, io::Write, rc::Rc};
 
 use crate::{
     Ac3Candidate, FrameDisposition, FrameProvenance, FrameSelectionDecision,
@@ -387,6 +387,8 @@ fn record_continuity_interval(
 pub struct PlaylistStreamWriter<W: PlaylistFrameSink> {
     codec: StreamCodec,
     items: Vec<StreamPlaylistItem>,
+    item_positions: HashMap<usize, usize>,
+    playlist_windows: Vec<(i64, i64)>,
     mapper: PlaylistPtsMapper,
     writer: W,
     window: Option<WindowState>,
@@ -410,12 +412,28 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
             }
         }
         let timings = items.iter().map(|item| item.timing).collect();
+        let mut item_positions = HashMap::with_capacity(items.len());
+        let mut playlist_windows = Vec::with_capacity(items.len());
+        let mut playlist_base = 0i128;
+        let scale = i128::from(crate::PTS_SUBTICKS_PER_TICK);
+        for (position, item) in items.iter().enumerate() {
+            item_positions.insert(item.timing.play_item_index, position);
+            let start = playlist_base;
+            let end = start + i128::from(item.timing.out_time_45khz - item.timing.in_time_45khz) * 2 * scale;
+            playlist_windows.push((
+                i64::try_from(start).context("playlist IN window exceeds signed PTS range")?,
+                i64::try_from(end).context("playlist OUT window exceeds signed PTS range")?,
+            ));
+            playlist_base = end;
+        }
         let mut report = PlaylistStreamWriterReport::default();
         report.per_play_item_frame_counts = vec![0; items.len()];
         Ok(Self {
             codec,
             mapper: PlaylistPtsMapper::new(timings)?,
             items,
+            item_positions,
+            playlist_windows,
             writer,
             window: None,
             queue: crate::BoundaryFrameQueue::new(codec),
@@ -487,9 +505,9 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
             .context("streamed frame has no physical source provenance")?;
         let play_item_index = source.play_item_index
             .context("streamed frame source has no PlayItem identity")?;
-        let item = self.items.iter().find(|item|
-            item.timing.play_item_index == play_item_index
-        ).context("streamed frame belongs to a PlayItem outside this playlist")?;
+        let position = *self.item_positions.get(&play_item_index)
+            .context("streamed frame belongs to a PlayItem outside this playlist")?;
+        let item = &self.items[position];
         ensure!(source.clip_id.as_deref() == Some(item.clip_id.as_str()),
             "streamed frame clip identity does not match its PlayItem");
         Ok((item, play_item_index))
@@ -507,10 +525,9 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
             observer.on_frame(&frame)?;
         }
 
-        let item = self.items.iter().find(|item|
-            item.timing.play_item_index == frame.play_item_index
-        ).context("streamed frame PlayItem is absent from playlist metadata")?;
-        let (in_pts, out_pts) = self.playlist_window(item)?;
+        let item_position = *self.item_positions.get(&frame.play_item_index)
+            .context("streamed frame PlayItem is absent from playlist metadata")?;
+        let (in_pts, out_pts) = self.playlist_windows[item_position];
 
         let mut decisions = Vec::new();
         if self.window.as_ref().is_some_and(|window|
@@ -650,24 +667,6 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
                 decision.disposition == FrameDisposition::Dropped
             ).count());
         Ok(decisions)
-    }
-
-    fn playlist_window(&self, item: &StreamPlaylistItem) -> Result<(i64, i64)> {
-        let position = self.items.iter().position(|candidate|
-            candidate.timing.play_item_index == item.timing.play_item_index
-        ).context("PlayItem is absent from streaming playlist")?;
-        let scale = i128::from(crate::PTS_SUBTICKS_PER_TICK);
-        let base: i128 = self.items[..position].iter().map(|previous|
-            i128::from(previous.timing.out_time_45khz - previous.timing.in_time_45khz)
-                * 2 * scale
-        ).sum();
-        let start = base;
-        let end = base + i128::from(item.timing.out_time_45khz - item.timing.in_time_45khz)
-            * 2 * scale;
-        Ok((
-            i64::try_from(start).context("playlist IN window exceeds signed PTS range")?,
-            i64::try_from(end).context("playlist OUT window exceeds signed PTS range")?,
-        ))
     }
 
     fn update_pending_high_water(&mut self) {
