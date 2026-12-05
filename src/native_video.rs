@@ -45,8 +45,12 @@ fn start_codes(data: &[u8]) -> Vec<Nal> {
 fn first_ue_is_zero(data: &[u8]) -> Option<bool> {
     let mut leading_zero_bits = 0usize;
     let mut ebsp_zero_run = 0usize;
-    for &byte in data {
-        if ebsp_zero_run >= 2 && byte == 3 { continue; }
+    for (index, &byte) in data.iter().enumerate() {
+        if ebsp_zero_run >= 2 && byte == 3
+            && data.get(index + 1).is_some_and(|next| *next <= 3)
+        {
+            continue;
+        }
         for bit in (0..8).rev() {
             if (byte >> bit) & 1 != 0 { return Some(leading_zero_bits == 0); }
             leading_zero_bits += 1;
@@ -88,8 +92,12 @@ impl Bits {
     fn from_ebsp(data: &[u8]) -> Self {
         let mut rbsp = Vec::with_capacity(data.len());
         let mut zeros = 0;
-        for &b in data {
-            if zeros >= 2 && b == 3 { continue; }
+        for (index, &b) in data.iter().enumerate() {
+            if zeros >= 2 && b == 3
+                && data.get(index + 1).is_some_and(|next| *next <= 3)
+            {
+                continue;
+            }
             rbsp.push(b);
             if b == 0 { zeros += 1; } else { zeros = 0; }
         }
@@ -384,7 +392,12 @@ pub fn codec_timing(data: &[u8], codec: VideoCodec) -> CodecTiming {
             }
             if timings.is_empty() { return CodecTiming::default(); }
             let first = timings[0].clone();
-            if timings.iter().any(|timing| timing != &first) {
+            if timings.iter().any(|timing|
+                timing.frame_rate != first.frame_rate
+                    || timing.frame_duration_90khz_subticks != first.frame_duration_90khz_subticks
+                    || timing.fixed_cadence != first.fixed_cadence
+                    || timing.picture_units_are_frames != first.picture_units_are_frames
+            ) {
                 return CodecTiming { provenance: Some("multiple_SPS_timing_parameters_disagree".into()), ..CodecTiming::default() };
             }
             first
