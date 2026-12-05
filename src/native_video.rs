@@ -112,7 +112,17 @@ impl Bits {
         let magnitude = ((code + 1) / 2) as i32;
         Some(if code & 1 == 0 { -magnitude } else { magnitude })
     }
-    fn skip(&mut self, n: usize) -> Option<()> { self.read(n).map(|_| ()) }
+    fn skip(&mut self, mut n: usize) -> Option<()> {
+        // read() deliberately caps individual reads at 64 bits. Syntax fields
+        // such as HEVC general_profile_tier_level are wider, so consume them
+        // in bounded chunks rather than passing the full width to read().
+        while n > 0 {
+            let chunk = n.min(64);
+            self.read(chunk)?;
+            n -= chunk;
+        }
+        Some(())
+    }
 }
 
 fn ratio_timing(num_units: u32, time_scale: u32, multiplier: u32) -> Option<(String, i64)> {
@@ -576,6 +586,57 @@ mod tests {
         }
         out
     }
+    #[test]
+    fn bit_reader_skip_supports_fields_wider_than_u64() {
+        let mut bits = Bits::from_ebsp(&[0xff; 12].into_iter().chain([0xa5]).collect::<Vec<_>>());
+        bits.skip(96).unwrap();
+        assert_eq!(bits.read(8), Some(0xa5));
+
+        let mut bits = Bits::from_ebsp(&[0xff; 11].into_iter().chain([0x5a]).collect::<Vec<_>>());
+        bits.skip(88).unwrap();
+        assert_eq!(bits.read(8), Some(0x5a));
+    }
+
+    #[test]
+    fn parses_realistic_hevc_sps_profile_tier_level_and_vui() {
+        let mut w = BitWriter::default();
+        w.write(0, 4); // sps_video_parameter_set_id
+        w.write(0, 3); // sps_max_sub_layers_minus1
+        w.write(1, 1); // sps_temporal_id_nesting_flag
+        w.write(0, 96); // general_profile_tier_level
+        w.ue(0); // sps_seq_parameter_set_id
+        w.ue(1); // chroma_format_idc: 4:2:0
+        w.ue(1920); w.ue(1080); // picture dimensions
+        w.write(0, 1); // conformance_window_flag
+        w.ue(2); w.ue(2); // bit depths
+        w.ue(12); // log2_max_pic_order_cnt_lsb_minus4
+        w.write(0, 1); // sps_sub_layer_ordering_info_present_flag
+        w.ue(2); w.ue(1); w.ue(0); // buffering, reorder, latency
+        w.ue(0); w.ue(3); w.ue(0); w.ue(3); w.ue(0); w.ue(0); // coding/transform block parameters
+        w.write(0, 1); // scaling_list_enabled_flag
+        w.write(0, 1); // amp_enabled_flag
+        w.write(0, 1); // sample_adaptive_offset_enabled_flag
+        w.write(0, 1); // pcm_enabled_flag
+        w.ue(0); // num_short_term_ref_pic_sets
+        w.write(0, 1); // long_term_ref_pics_present_flag
+        w.write(0, 1); // sps_temporal_mvp_enabled_flag
+        w.write(1, 1); // strong_intra_smoothing_enabled_flag
+        w.write(1, 1); // vui_parameters_present_flag
+        for _ in 0..8 { w.write(0, 1); } // VUI flags through default display window
+        w.write(1, 1); // vui_timing_info_present_flag
+        w.write(20_020, 32); w.write(480_000, 32);
+        w.write(1, 1); w.ue(0); // POC-proportional, one tick per POC
+
+        let mut es = vec![0, 0, 1, 0x42, 0x01]; // Annex-B HEVC SPS NAL header
+        es.extend(ebsp(&w.finish()));
+        let timing = codec_timing(&es, VideoCodec::Hevc);
+        assert_eq!(timing.frame_rate.as_deref(), Some("24000/1001"));
+        assert_eq!(timing.frame_duration_90khz_subticks, Some(5_885_880));
+        assert_eq!(timing.provenance.as_deref(), Some("HEVC_SPS_VUI_POC_proportional_timing"));
+        assert_eq!(timing.picture_units_are_frames, Some(true));
+        assert!(timing.fixed_cadence);
+    }
+
     #[test]
     fn parses_avc_sps_fixed_vui_cadence() {
         let mut w = BitWriter::default();
