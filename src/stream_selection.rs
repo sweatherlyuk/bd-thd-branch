@@ -379,6 +379,8 @@ pub struct FrameSelectionDecision {
     pub play_item_index: usize,
     pub source_offset: u64,
     pub disposition: FrameDisposition,
+    /// TrueHD sync classification used as a removal-safety gate; absent for AC-3.
+    pub major_sync: Option<bool>,
     pub reason: &'static str,
 }
 
@@ -496,10 +498,10 @@ impl BoundaryFrameQueue {
                         (false, false, "pcm_duplicate_not_confirmed")
                     } else {
                         match self.codec {
-                            StreamCodec::Ac3 => (true, false, "drop_outgoing_confirmed_pcm_duplicate"),
+                            StreamCodec::Ac3 => (true, false, "dropped_outgoing_pcm_duplicate"),
                             StreamCodec::TrueHd => match (outgoing.major_sync, frame.major_sync) {
-                                (Some(false), _) => (true, false, "drop_outgoing_minor_sync_duplicate"),
-                                (Some(true), Some(false)) => (false, true, "drop_incoming_minor_sync_duplicate"),
+                                (Some(false), _) => (true, false, "dropped_outgoing_pcm_duplicate"),
+                                (Some(true), Some(false)) => (false, true, "dropped_incoming_pcm_duplicate"),
                                 _ => (false, false, "retain_both_major_sync_or_unknown"),
                             },
                         }
@@ -645,6 +647,7 @@ fn decision(
         play_item_index: frame.play_item_index,
         source_offset: frame.source_offset,
         disposition,
+        major_sync: frame.major_sync,
         reason,
     }
 }
@@ -824,7 +827,8 @@ mod tests {
             emitted.push(f.source_offset); Ok(())
         }).unwrap();
         assert_eq!(decisions[0].disposition, FrameDisposition::Dropped);
-        assert_eq!(decisions[0].reason, "drop_outgoing_minor_sync_duplicate");
+        assert_eq!(decisions[0].reason, "dropped_outgoing_pcm_duplicate");
+        assert_eq!(decisions[0].major_sync, Some(false));
         assert!(emitted.is_empty());
         assert_eq!(queue.pending_frame_count(), 1);
         queue.finish(|f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
@@ -841,6 +845,8 @@ mod tests {
         }).unwrap();
         assert_eq!(decisions[0].disposition, FrameDisposition::Kept);
         assert_eq!(decisions[1].disposition, FrameDisposition::Dropped);
+        assert_eq!(decisions[1].reason, "dropped_incoming_pcm_duplicate");
+        assert_eq!(decisions[1].major_sync, Some(false));
         assert_eq!(emitted, vec![0]);
         assert_eq!(queue.pending_frame_count(), 0);
     }
@@ -900,7 +906,7 @@ mod tests {
         incoming.duration_90khz_subticks = None;
         let decisions = queue.push(incoming, |_| Ok(())).unwrap();
         assert_eq!(decisions[0].disposition, FrameDisposition::Dropped);
-        assert_eq!(decisions[0].reason, "drop_outgoing_confirmed_pcm_duplicate");
+        assert_eq!(decisions[0].reason, "dropped_outgoing_pcm_duplicate");
     }
 
     #[test]
