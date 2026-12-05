@@ -1705,6 +1705,10 @@ pub struct PlaylistBuildReport {
     pub ac3_timeline_continuity: Option<TimelineContinuityCheck>,
     pub final_video_frame_count: Option<usize>,
     pub final_video_duration_90khz_subticks: Option<i64>,
+    pub final_truehd_frame_count: usize,
+    pub final_truehd_duration_90khz_subticks: Option<i64>,
+    pub final_ac3_frame_count: Option<usize>,
+    pub final_ac3_duration_90khz_subticks: Option<i64>,
     pub warning: String,
 }
 
@@ -2724,6 +2728,10 @@ pub fn build_playlist_candidates(
         ac3_timeline_continuity,
         final_video_frame_count,
         final_video_duration_90khz_subticks,
+        final_truehd_frame_count: stream_report.truehd_writer.selected_frame_count,
+        final_truehd_duration_90khz_subticks: stream_report.truehd_writer.selected_duration_90khz_subticks,
+        final_ac3_frame_count: ac3_presence.then_some(stream_report.ac3_writer.selected_frame_count),
+        final_ac3_duration_90khz_subticks: ac3_presence.then_some(stream_report.ac3_writer.selected_duration_90khz_subticks).flatten(),
         warning: "TrueHD and AC-3 selection removes only confirmed PCM-matching boundary duplicates. Retained compressed frame/AU bytes and embedded timing fields are not retimed. AC-3 boundary PCM is decoded with a fresh decoder per frame; reference-disc and player interoperability have not yet been validated.".to_string(),
     })
 }
