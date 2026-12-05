@@ -452,10 +452,60 @@ pub struct VideoBoundaryDiagnostic {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+fn complete_selected_frame_sum(items: &[VideoPlayItemDiagnostic]) -> Option<usize> {
+    if items.iter().all(|item| item.selected_video_frame_count.is_some()) {
+        Some(items.iter().map(|item| item.selected_video_frame_count.unwrap_or(0)).sum())
+    } else {
+        None
+    }
+}
+
+fn timestamp_anchored_picture_sum(items: &[VideoPlayItemDiagnostic]) -> usize {
+    items.iter().map(|item| item.selected_timestamp_anchored_access_unit_count.unwrap_or(0)).sum()
+}
+
+fn complete_decoder_frame_sum(items: &[VideoPlayItemDiagnostic]) -> Option<u64> {
+    if items.iter().all(|item| item.decoder_selected_frame_count.is_some()) {
+        Some(items.iter().map(|item| item.decoder_selected_frame_count.unwrap_or(0)).sum())
+    } else {
+        None
+    }
+}
+
+fn decoder_validation_summary(
+    requested: bool,
+    native_count: Option<usize>,
+    decoder_count: Option<u64>,
+    items: &[VideoPlayItemDiagnostic],
+) -> String {
+    if !requested { return "not_requested".to_owned(); }
+    if let Some(decoder_count) = decoder_count {
+        return match native_count {
+            Some(native_count) if native_count as u64 == decoder_count => "match",
+            Some(_) => "mismatch",
+            None => "decoder_count_available_parser_count_incomplete",
+        }.to_owned();
+    }
+    if items.iter().all(|item|
+        item.decoder_validation_status.as_deref() == Some("ffmpeg_not_installed"))
+    {
+        "ffmpeg_not_installed".to_owned()
+    } else {
+        "decoder_validation_incomplete".to_owned()
+    }
+}
+
 pub struct VideoTimingReport {
     pub note: String,
     pub probe: String,
     pub decoder_validation_requested: bool,
+    /// Sum of confirmed complete frames in selected MPLS intervals, if all PlayItems are complete.
+    pub selected_video_frame_count: Option<usize>,
+    /// Coded pictures with exact PES PTS anchors inside selected MPLS intervals.
+    pub timestamp_anchored_picture_count: usize,
+    /// Sum of independent decoder output frames, if every PlayItem was decoded successfully.
+    pub decoder_selected_frame_count: Option<u64>,
+    pub decoder_validation_status: String,
     pub play_items: Vec<VideoPlayItemDiagnostic>,
     pub boundaries: Vec<VideoBoundaryDiagnostic>,
 }
@@ -1052,12 +1102,22 @@ pub fn collect_with_csv(
     if let Some(writer) = writers.access_units.as_mut() { writer.flush().context("flushing streamed access-unit CSV")?; }
 
     let boundaries = build_boundaries(&diagnostics);
+    let selected_video_frame_count = complete_selected_frame_sum(&diagnostics);
+    let timestamp_anchored_picture_count = timestamp_anchored_picture_sum(&diagnostics);
+    let decoder_selected_frame_count = complete_decoder_frame_sum(&diagnostics);
+    let decoder_validation_status = decoder_validation_summary(
+        decoder_video_validation, selected_video_frame_count, decoder_selected_frame_count, &diagnostics,
+    );
     Ok(VideoTimingReport {
         note: "Incremental native Rust TS/PES demux and AVC/HEVC/MPEG-2 picture-start scan. PES payload chunks are consumed as transport packets arrive; only the PES header, bounded codec-parameter probe, a bounded 128-picture PTS reorder window, and compact timing summaries are retained. The median adjacent-picture interval is a P² online estimate and is explicitly labelled approximate. A picture PTS is accepted only from the PES timestamp anchoring the first picture AU in that PES. When every progressive picture has its own anchor, each picture's natural duration is derived from the next picture PTS in presentation order. The final source-clip picture's natural duration is inferred from the mean adjacent-picture PTS interval only when all observed intervals span no more than one 90 kHz tick; otherwise it remains unknown. The inferred natural end is kept distinct from its effective selected end clipped at MPLS OUT. Detailed PES/AU CSV records are written as they become complete when --debug is enabled. PTS values are in 1/1568 of a 90 kHz tick; MPLS IN/OUT values are in 45 kHz ticks. Diagnostic only; remux and audio selection are unchanged.".to_owned(),
         probe: "streaming native Rust TS/PES demux + incremental AVC/HEVC/MPEG-2 picture-boundary parser; adjacent-picture PTS duration inference".to_owned(),
         play_items: diagnostics,
         boundaries,
         decoder_validation_requested: false,
+        selected_video_frame_count,
+        timestamp_anchored_picture_count,
+        decoder_selected_frame_count,
+        decoder_validation_status,
     })
 }
 
@@ -1247,12 +1307,22 @@ fn collect_from_packet_channel(
     if let Some(writer) = writers.access_units.as_mut() { writer.flush().context("flushing streamed access-unit CSV")?; }
 
     let boundaries = build_boundaries(&diagnostics);
+    let selected_video_frame_count = complete_selected_frame_sum(&diagnostics);
+    let timestamp_anchored_picture_count = timestamp_anchored_picture_sum(&diagnostics);
+    let decoder_selected_frame_count = complete_decoder_frame_sum(&diagnostics);
+    let decoder_validation_status = decoder_validation_summary(
+        false, selected_video_frame_count, decoder_selected_frame_count, &diagnostics,
+    );
     Ok(VideoTimingReport {
         note: "Incremental native Rust TS/PES demux and AVC/HEVC/MPEG-2 picture-start scan. Selected video PID packets are routed directly from the shared playlist pass through a bounded in-memory channel; no video transport or elementary-stream spool is created. PES payload chunks are consumed incrementally. Only the PES header, bounded codec-parameter probe, a bounded 128-picture PTS reorder window, and compact timing summaries are retained. The median adjacent-picture interval is a P² online estimate and is explicitly labelled approximate. A picture PTS is accepted only from the PES timestamp anchoring the first picture AU in that PES. When every progressive picture has its own anchor, each picture's natural duration is derived from the next picture PTS in presentation order. The final source-clip picture's natural duration is inferred from the mean adjacent-picture PTS interval only when all observed intervals span no more than one 90 kHz tick; otherwise it remains unknown. Detailed PES/AU CSV records are written as they become complete when requested. PTS values are in 1/1568 of a 90 kHz tick; MPLS IN/OUT values are in 45 kHz ticks. Diagnostic only; remux and audio selection are unchanged.".to_owned(),
         probe: "shared-pass selected-video-PID routing + bounded packet channel + incremental TS/PES demux + streaming AVC/HEVC/MPEG-2 picture-boundary parser; adjacent-picture PTS duration inference".to_owned(),
         play_items: diagnostics,
         boundaries,
         decoder_validation_requested: decoder_video_validation,
+        selected_video_frame_count,
+        timestamp_anchored_picture_count,
+        decoder_selected_frame_count,
+        decoder_validation_status,
     })
 }
 
