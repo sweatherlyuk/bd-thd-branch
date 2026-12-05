@@ -344,6 +344,15 @@ pub struct PlaylistStreamWriterReport {
     pub largest_overlap_90khz_subticks: i64,
 }
 
+/// Checked arithmetic shared by the streaming writer and diagnostic duration reports.
+pub(crate) fn checked_accumulate_duration(total: i64, duration: i64) -> Option<i64> {
+    total.checked_add(duration)
+}
+
+pub(crate) fn checked_remove_duration(total: i64, removed: i64) -> Option<i64> {
+    total.checked_sub(removed)
+}
+
 /// Update continuity statistics as selected frames are emitted. Only the preceding
 /// interval is retained. A backwards PTS transition is reported separately rather
 /// than silently sorted into a different timeline.
@@ -644,7 +653,7 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
             writer.write_frame(selected)?;
             report.selected_frame_count = report.selected_frame_count.saturating_add(1);
             report.selected_duration_90khz_subticks = match (report.selected_duration_90khz_subticks, selected_duration) {
-                (Some(total), Some(duration)) => total.checked_add(duration),
+                (Some(total), Some(duration)) => checked_accumulate_duration(total, duration),
                 (None, Some(duration)) if report.selected_frame_count == 1 => Some(duration),
                 _ => None,
             };
@@ -708,6 +717,11 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
             let selected_duration = selected.duration_90khz_subticks;
             writer.write_frame(selected)?;
             report.selected_frame_count = report.selected_frame_count.saturating_add(1);
+            report.selected_duration_90khz_subticks = match (report.selected_duration_90khz_subticks, selected_duration) {
+                (Some(total), Some(duration)) => checked_accumulate_duration(total, duration),
+                (None, Some(duration)) if report.selected_frame_count == 1 => Some(duration),
+                _ => None,
+            };
             report.output_bytes = report.output_bytes
                 .checked_add(selected_bytes)
                 .context("final streamed playlist output byte count overflow")?;
@@ -998,6 +1012,7 @@ mod tests {
         let output = writer.into_inner().unwrap();
 
         assert_eq!(report.selected_frame_count, 22);
+        assert_eq!(report.selected_duration_90khz_subticks, Some(22 * 20 * crate::PTS_SUBTICKS_PER_TICK));
         assert_eq!(report.dropped_frame_count, 0);
         assert_eq!(output.len(), 44);
         assert_eq!(report.max_pending_frames, 2);
