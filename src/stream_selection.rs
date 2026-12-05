@@ -876,7 +876,7 @@ mod tests {
             emitted.push(f.source_offset); Ok(())
         }).unwrap();
         assert_eq!(decisions[0].disposition, FrameDisposition::Dropped);
-        assert_eq!(decisions[0].reason, "drop_outgoing_minor_sync_duplicate");
+        assert_eq!(decisions[0].reason, "dropped_outgoing_pcm_duplicate");
         queue.finish(|f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
         assert_eq!(emitted, vec![4]);
     }
@@ -891,7 +891,7 @@ mod tests {
         incoming.duration_90khz_subticks = Some(3);
         let decisions = queue.push(incoming, |_| Ok(())).unwrap();
         assert_eq!(decisions[0].disposition, FrameDisposition::Dropped);
-        assert_eq!(decisions[0].reason, "drop_outgoing_minor_sync_duplicate");
+        assert_eq!(decisions[0].reason, "dropped_outgoing_pcm_duplicate");
     }
 
     #[test]
@@ -929,7 +929,7 @@ mod tests {
             emitted.push(f.source_offset); Ok(())
         }).unwrap();
         assert_eq!(decisions[0].disposition, FrameDisposition::Dropped);
-        assert_eq!(decisions[0].reason, "drop_outgoing_confirmed_pcm_duplicate");
+        assert_eq!(decisions[0].reason, "dropped_outgoing_pcm_duplicate");
         queue.finish(|f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
         assert_eq!(emitted, vec![4]);
     }
