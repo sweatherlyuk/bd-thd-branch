@@ -2841,6 +2841,7 @@ pub fn build_playlist_timing_diagnostics_with_decoder_validation(
         &scan.items,
         Some(&video_timing_pes_csv_path),
         Some(&video_timing_access_units_csv_path),
+        decoder_video_validation,
     )?;
     let mut video_item_start_offsets = Vec::with_capacity(scan.items.len());
     let mut video_logical_offset = 0u64;
@@ -3018,6 +3019,30 @@ pub fn build_playlist_timing_diagnostics_with_decoder_validation(
     let video_timestamp_anchored_picture_count = video_timing.play_items.iter()
         .map(|item| item.selected_timestamp_anchored_access_unit_count.unwrap_or(0))
         .sum();
+    let video_decoder_frame_count = if video_timing.play_items.iter()
+        .all(|item| item.decoder_selected_frame_count.is_some())
+    {
+        Some(video_timing.play_items.iter()
+            .map(|item| item.decoder_selected_frame_count.unwrap_or(0) as usize)
+            .sum())
+    } else {
+        None
+    };
+    let video_decoder_validation_status = if !decoder_video_validation {
+        "not_requested"
+    } else if let Some(decoder_count) = video_decoder_frame_count {
+        match video_frame_count {
+            Some(native_count) if native_count == decoder_count => "match",
+            Some(_) => "mismatch",
+            None => "decoder_count_available_parser_count_incomplete",
+        }
+    } else if video_timing.play_items.iter().all(|item|
+        item.decoder_validation_status.as_deref() == Some("ffmpeg_not_installed"))
+    {
+        "ffmpeg_not_installed"
+    } else {
+        "decoder_validation_incomplete"
+    }.to_owned();
     crate::write_json(&video_timing, &video_timing_json_path)?;
     crate::video_timing::write_boundaries_csv(&video_timing, &video_timing_csv_path)?;
 
@@ -3248,6 +3273,8 @@ pub fn build_playlist_timing_diagnostics_with_decoder_validation(
         pusi_prefix_csv: pusi_prefix_csv_path.display().to_string(),
         frame_provenance_json: frame_provenance_json_path.display().to_string(),
         video_frame_count,
+        video_decoder_frame_count,
+        video_decoder_validation_status,
         video_timestamp_anchored_picture_count,
         video_timing_json: video_timing_json_path.display().to_string(),
         video_timing_boundaries_csv: video_timing_csv_path.display().to_string(),
