@@ -49,6 +49,7 @@ fn first_ue_is_zero(data: &[u8]) -> Option<bool> {
         if ebsp_zero_run >= 2 && byte == 3
             && data.get(index + 1).is_some_and(|next| *next <= 3)
         {
+            ebsp_zero_run = 0;
             continue;
         }
         for bit in (0..8).rev() {
@@ -96,6 +97,7 @@ impl Bits {
             if zeros >= 2 && b == 3
                 && data.get(index + 1).is_some_and(|next| *next <= 3)
             {
+                zeros = 0;
                 continue;
             }
             rbsp.push(b);
@@ -640,6 +642,14 @@ mod tests {
             };
             (digit(pair[0]) << 4) | digit(pair[1])
         }).collect()
+    }
+
+    #[test]
+    fn ebsp_removal_preserves_a_literal_three_after_an_emulation_prevention_byte() {
+        let mut bits = Bits::from_ebsp(&[0x00, 0x00, 0x03, 0x03, 0x00]);
+        assert_eq!(bits.read(32), Some(0x0000_0300));
+        let mut bits = Bits::from_ebsp(&[0x00, 0x00, 0x03, 0xe9]);
+        assert_eq!(bits.read(32), Some(0x0000_03e9));
     }
 
     #[test]
