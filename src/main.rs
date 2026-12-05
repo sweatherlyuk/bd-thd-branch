@@ -149,9 +149,9 @@ fn run()->Result<()> {
             println!("Playlist: {}",playlist.display());
             println!("PlayItems: {}",report.play_item_count);
             match report.video_extracted_frame_count {
-                Some(count) => println!("Video frames extracted before MPLS IN/OUT trimming (native parser): {count} (length {})",
+                Some(count) => println!("Video frames extracted before MPLS IN/OUT trimming (native parser): {count} (estimated length {})",
                     format_stream_length(report.video_extracted_duration_90khz_subticks)),
-                None => println!("Video frames extracted before MPLS IN/OUT trimming (native parser): unavailable (picture units are not confirmed as frames; length {})",
+                None => println!("Video frames extracted before MPLS IN/OUT trimming (native parser): unavailable (picture units are not confirmed as frames; estimated length {})",
                     format_stream_length(report.video_extracted_duration_90khz_subticks)),
             }
             match report.video_frame_count {
