@@ -658,6 +658,27 @@ mod tests {
     }
 
     #[test]
+    fn avc_interlaced_capable_sps_does_not_assume_every_picture_is_a_field() {
+        let mut w = BitWriter::default();
+        w.write(66, 8); w.write(0, 8); w.write(30, 8);
+        w.ue(0); // sps id
+        w.ue(0); w.ue(0); w.ue(0); // frame_num and POC syntax
+        w.ue(1); w.write(0, 1); // max refs, gaps flag
+        w.ue(0); w.ue(0); // picture dimensions
+        w.write(0, 1); // frame_mbs_only_flag: interlaced-capable sequence
+        w.write(1, 1); // mb_adaptive_frame_field_flag
+        w.write(1, 1); // direct_8x8_inference_flag
+        w.write(0, 1); // frame_cropping_flag
+        w.write(0, 1); // vui_parameters_present_flag
+        let mut es = vec![0, 0, 1, 0x67];
+        es.extend(ebsp(&w.finish()));
+        let timing = codec_timing(&es, VideoCodec::Avc);
+        assert_eq!(timing.picture_units_are_frames, None);
+        assert!(timing.picture_structure_provenance.as_deref()
+            .unwrap().contains("requires_slice_field_pic_flag"));
+    }
+
+    #[test]
     fn parses_extracted_avc_disc_sps_as_complete_progressive_frames() {
         let fixture = "0000000167640029ac1b1a501e0089f9701100000303e90000bb80e260000f05300001c9c3a312e3130000782980000e4e1d18970f8e1852c0";
         let timing = codec_timing(&hex_bytes(fixture), VideoCodec::Avc);
