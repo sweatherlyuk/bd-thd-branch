@@ -123,6 +123,20 @@ fn run()->Result<()> {
             if let Some(check)=&report.ac3_timeline_continuity {
                 println!("AC-3 timeline: {} frames, {} gaps, {} overlaps",check.frame_count,check.gap_count,check.overlap_count);
             }
+            match report.final_video_frame_count {
+                Some(count) => println!("Final video stream size: {count} frames (length {})",
+                    format_stream_length(report.final_video_duration_90khz_subticks)),
+                None => println!("Final video stream size: unavailable (length {})",
+                    format_stream_length(report.final_video_duration_90khz_subticks)),
+            }
+            println!("Final TrueHD size: {} frames (length {})",
+                report.final_truehd_frame_count,
+                format_stream_length(report.final_truehd_duration_90khz_subticks));
+            match report.final_ac3_frame_count {
+                Some(count) => println!("Final AC-3 stream size: {count} frames (length {})",
+                    format_stream_length(report.final_ac3_duration_90khz_subticks)),
+                None => println!("Final AC-3 stream size: unavailable (length unavailable)"),
+            }
             println!("{}",report.warning);
         }
         Command::ExtractFragment{disc_root,playlist,play_item,output}=>{
@@ -205,10 +219,16 @@ fn run()->Result<()> {
             println!("Frames crossing PlayItem / physical M2TS boundaries (AC-3): {} / {}",
                 report.ac3_frame_provenance.frames_crossing_play_item_boundaries,
                 report.ac3_frame_provenance.frames_crossing_physical_m2ts_boundaries);
-            println!("TrueHD access units remaining after duplicate removal: {} (length {})",
+            match report.video_frame_count {
+                Some(count) => println!("Final video stream size: {count} frames (length {})",
+                    format_stream_length(report.video_selected_duration_90khz_subticks)),
+                None => println!("Final video stream size: unavailable (length {})",
+                    format_stream_length(report.video_selected_duration_90khz_subticks)),
+            }
+            println!("Final TrueHD size: {} frames (length {})",
                 report.truehd_trimmed_access_unit_count.saturating_sub(report.duplicate_truehd_aus_removed),
                 format_stream_length(report.truehd_output_duration_90khz_subticks));
-            println!("AC-3 frames retained after duplicate removal: {} (length {})",
+            println!("Final AC-3 stream size: {} frames (length {})",
                 report.ac3_trimmed_frame_count.saturating_sub(report.duplicate_ac3_frames_removed),
                 format_stream_length(report.ac3_output_duration_90khz_subticks));
             println!("Timing reports: {}",output_dir.display());
