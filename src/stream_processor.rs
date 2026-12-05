@@ -229,39 +229,56 @@ fn physical_spans_for_payload(
         .context("physical payload end offset overflow")?;
     let mut spans = Vec::new();
 
-    let last_available_segment = boundaries.last()
-        .map(|boundary| boundary.incoming_segment_index)
+    // Locate the first intersecting segment directly. The old implementation
+    // scanned every previously opened source and searched the boundary list
+    // twice for each one, for every PES payload callback.
+    let boundary_count = boundaries.partition_point(|boundary|
+        boundary.logical_offset <= physical_start
+    );
+    let mut segment_index = boundary_count.checked_sub(1)
+        .map(|index| boundaries[index].incoming_segment_index)
         .unwrap_or(0);
-    for (index, segment) in sources.iter().take(last_available_segment + 1).enumerate() {
-        let segment_start = if index == 0 {
+
+    loop {
+        let segment = sources.get(segment_index)
+            .context("PES payload refers to a source segment that is not available")?;
+        let segment_start = if segment_index == 0 {
             0
         } else {
-            boundaries.iter()
-                .find(|boundary| boundary.incoming_segment_index == index)
-                .map(|boundary| boundary.logical_offset)
-                .context("missing physical boundary before a referenced source segment")?
+            let boundary_index = boundaries.binary_search_by_key(
+                &segment_index, |boundary| boundary.incoming_segment_index,
+            ).map_err(|_| anyhow::anyhow!(
+                "missing physical boundary before source segment {segment_index}"
+            ))?;
+            boundaries[boundary_index].logical_offset
         };
-        let segment_end = boundaries.iter()
-            .find(|boundary| boundary.outgoing_segment_index == index)
-            .map(|boundary| boundary.logical_offset)
-            .unwrap_or(u64::MAX);
+        let segment_end = match boundaries.binary_search_by_key(
+            &segment_index, |boundary| boundary.outgoing_segment_index,
+        ) {
+            Ok(boundary_index) => boundaries[boundary_index].logical_offset,
+            Err(_) => u64::MAX,
+        };
         let overlap_start = physical_start.max(segment_start);
         let overlap_end = physical_end.min(segment_end);
-        if overlap_start >= overlap_end {
-            continue;
+        if overlap_start < overlap_end {
+            let relative_start = overlap_start - physical_start;
+            let relative_end = overlap_end - physical_start;
+            spans.push(PhysicalSourceSpan {
+                elementary_start: elementary_start + relative_start,
+                elementary_end: elementary_start + relative_end,
+                segment_index,
+                path: segment.path.display().to_string(),
+                play_item_index: segment.play_item_index,
+                clip_id: segment.clip_id.clone(),
+                source_byte_start: overlap_start - segment_start,
+                source_byte_end: overlap_end - segment_start,
+            });
         }
-        let relative_start = overlap_start - physical_start;
-        let relative_end = overlap_end - physical_start;
-        spans.push(PhysicalSourceSpan {
-            elementary_start: elementary_start + relative_start,
-            elementary_end: elementary_start + relative_end,
-            segment_index: index,
-            path: segment.path.display().to_string(),
-            play_item_index: segment.play_item_index,
-            clip_id: segment.clip_id.clone(),
-            source_byte_start: overlap_start - segment_start,
-            source_byte_end: overlap_end - segment_start,
-        });
+        if segment_end >= physical_end || segment_end == u64::MAX {
+            break;
+        }
+        segment_index = segment_index.checked_add(1)
+            .context("physical source segment index overflow")?;
     }
     ensure!(
         spans.iter().map(|span| span.elementary_end - span.elementary_start).sum::<u64>()
@@ -710,12 +727,19 @@ impl MixedAudioStreamProcessor {
 struct BoundaryTrackingReader<'a> {
     inner: &'a mut SegmentedReader,
     boundaries: Rc<RefCell<Vec<SegmentBoundary>>>,
+    last_boundary_count: usize,
 }
 
 impl Read for BoundaryTrackingReader<'_> {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
         let count = self.inner.read(output)?;
-        *self.boundaries.borrow_mut() = self.inner.segment_boundaries().to_vec();
+        let current_boundary_count = self.inner.segment_boundaries().len();
+        // Segment boundaries are append-only. Copy the snapshot only when a
+        // new physical source is opened, not on every tiny transport read.
+        if current_boundary_count != self.last_boundary_count {
+            *self.boundaries.borrow_mut() = self.inner.segment_boundaries().to_vec();
+            self.last_boundary_count = current_boundary_count;
+        }
         Ok(count)
     }
 }
@@ -943,10 +967,12 @@ where
     let sources = reader.sources();
     let play_item_boundary_offsets = reader.logical_play_item_boundary_offsets()
         .context("reading source lengths for PlayItem boundary accounting")?;
+    let initial_boundary_count = reader.segment_boundaries().len();
     let boundaries = Rc::new(RefCell::new(reader.segment_boundaries().to_vec()));
     let tracking_reader = BoundaryTrackingReader {
         inner: reader,
         boundaries: Rc::clone(&boundaries),
+        last_boundary_count: initial_boundary_count,
     };
     let mut result = demux_pid_to_mixed_processors_internal(
         tracking_reader, pid_schedule, pes_payload_prefix, processor, &mut on_event,
