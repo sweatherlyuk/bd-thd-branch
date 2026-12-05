@@ -451,7 +451,6 @@ pub struct VideoBoundaryDiagnostic {
     pub status: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
 fn complete_selected_frame_sum(items: &[VideoPlayItemDiagnostic]) -> Option<usize> {
     if items.iter().all(|item| item.selected_video_frame_count.is_some()) {
         Some(items.iter().map(|item| item.selected_video_frame_count.unwrap_or(0)).sum())
@@ -495,6 +494,7 @@ fn decoder_validation_summary(
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VideoTimingReport {
     pub note: String,
     pub probe: String,
