@@ -384,6 +384,7 @@ pub struct FrameSelectionDecision {
     pub disposition: FrameDisposition,
     /// TrueHD sync classification used as a removal-safety gate; absent for AC-3.
     pub major_sync: Option<bool>,
+    pub duration_90khz_subticks: Option<i64>,
     pub reason: &'static str,
 }
 
@@ -651,6 +652,7 @@ fn decision(
         source_offset: frame.source_offset,
         disposition,
         major_sync: frame.major_sync,
+        duration_90khz_subticks: frame.duration_90khz_subticks,
         reason,
     }
 }
