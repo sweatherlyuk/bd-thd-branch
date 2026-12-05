@@ -3009,9 +3009,9 @@ pub fn build_playlist_timing_diagnostics_with_decoder_validation(
     }
 
     let video_timing = video_timing_stream.finish()?;
-    let video_frame_count = if video_timing.play_items.iter().all(|item| item.selected_picture_count.is_some()) {
+    let video_frame_count = if video_timing.play_items.iter().all(|item| item.selected_video_frame_count.is_some()) {
         Some(video_timing.play_items.iter()
-            .map(|item| item.selected_picture_count.unwrap_or(0))
+            .map(|item| item.selected_video_frame_count.unwrap_or(0))
             .sum())
     } else {
         None
