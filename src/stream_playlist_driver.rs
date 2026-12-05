@@ -354,6 +354,81 @@ impl PlaylistStreamPlan {
         })
     }
 
+    /// Production runner that also forwards raw transport packets to a bounded observer.
+    pub fn run_with_transport_packets<TrueHdOutput, Ac3Output, EventCallback, PacketCallback>(
+        self, truehd_output: TrueHdOutput, ac3_output: Ac3Output,
+        mut on_event: EventCallback, mut on_transport_packet: PacketCallback,
+    ) -> Result<PlaylistStreamRunOutput<TrueHdOutput, Ac3Output>>
+    where
+        TrueHdOutput: Write, Ac3Output: Write,
+        EventCallback: for<'a> FnMut(PesEvent<'a>) -> Result<()>,
+        PacketCallback: FnMut(u64, &[u8]) -> Result<()>,
+    {
+        let pid_schedule = self.pid_schedule()?;
+        let items = self.stream_items();
+        let mut reader = SegmentedReader::with_sources(self.sources());
+        let mut truehd_writer = PlaylistStreamWriter::new(StreamCodec::TrueHd, items.clone(), truehd_output)?;
+        let mut ac3_writer = PlaylistStreamWriter::new(StreamCodec::Ac3, items, ac3_output)?;
+        let (demux, mixed_audio, truehd) =
+            crate::demux_segmented_pid_schedule_to_mixed_processors_with_transport_observer(
+                &mut reader, &pid_schedule, 0, MixedAudioStreamProcessor::new(),
+                &mut on_event,
+                |au, provenance| { truehd_writer.push_truehd_au(au, provenance)?; Ok(()) },
+                |candidate, bytes, provenance| { ac3_writer.push_ac3_frame(&candidate, bytes, provenance)?; Ok(()) },
+                &mut on_transport_packet,
+            ).context("processing playlist-wide segmented audio/video stream")?;
+        let truehd_writer_report = truehd_writer.finish()?;
+        let truehd_output = truehd_writer.into_inner()?;
+        let ac3_writer_report = ac3_writer.finish()?;
+        let ac3_output = ac3_writer.into_inner()?;
+        Ok(PlaylistStreamRunOutput {
+            report: PlaylistStreamRunReport { demux, mixed_audio, truehd,
+                truehd_writer: truehd_writer_report, ac3_writer: ac3_writer_report },
+            truehd_output, ac3_output,
+        })
+    }
+
+    /// Interleaved production runner with same-pass raw transport packet observation.
+    pub fn run_interleaved_with_separate_outputs_and_transport_packets<TrueHdOutput, Ac3Output, InterleavedOutput, EventCallback, PacketCallback>(
+        self, truehd_output: TrueHdOutput, ac3_output: Ac3Output, interleaved_output: InterleavedOutput,
+        mut on_event: EventCallback, mut on_transport_packet: PacketCallback,
+    ) -> Result<PlaylistInterleavedAndSeparateStreamRunOutput<TrueHdOutput, Ac3Output, InterleavedOutput>>
+    where
+        TrueHdOutput: Write, Ac3Output: Write, InterleavedOutput: Write,
+        EventCallback: for<'a> FnMut(PesEvent<'a>) -> Result<()>,
+        PacketCallback: FnMut(u64, &[u8]) -> Result<()>,
+    {
+        let pid_schedule = self.pid_schedule()?;
+        let items = self.stream_items();
+        let mut reader = SegmentedReader::with_sources(self.sources());
+        let (truehd_merge_sink, ac3_merge_sink, merge_handle) = InterleavedFrameSink::pair(interleaved_output);
+        let truehd_sink = TeePlaylistFrameSink::new(truehd_output, truehd_merge_sink);
+        let ac3_sink = TeePlaylistFrameSink::new(ac3_output, ac3_merge_sink);
+        let mut truehd_writer = PlaylistStreamWriter::new(StreamCodec::TrueHd, items.clone(), truehd_sink)?;
+        let mut ac3_writer = PlaylistStreamWriter::new(StreamCodec::Ac3, items, ac3_sink)?;
+        let (demux, mixed_audio, truehd) =
+            crate::demux_segmented_pid_schedule_to_mixed_processors_with_transport_observer(
+                &mut reader, &pid_schedule, 0, MixedAudioStreamProcessor::new(),
+                &mut on_event,
+                |au, provenance| { truehd_writer.push_truehd_au(au, provenance)?; Ok(()) },
+                |candidate, bytes, provenance| { ac3_writer.push_ac3_frame(&candidate, bytes, provenance)?; Ok(()) },
+                &mut on_transport_packet,
+            ).context("processing playlist-wide separate/interleaved audio and video outputs")?;
+        let truehd_writer_report = truehd_writer.finish()?;
+        let ac3_writer_report = ac3_writer.finish()?;
+        let truehd_sinks = truehd_writer.into_inner()?;
+        let ac3_sinks = ac3_writer.into_inner()?;
+        let (truehd_output, truehd_merge_sink) = truehd_sinks.into_parts();
+        let (ac3_output, ac3_merge_sink) = ac3_sinks.into_parts();
+        drop(truehd_merge_sink); drop(ac3_merge_sink);
+        let (interleaved_merge, interleaved_output) = merge_handle.finish()?;
+        Ok(PlaylistInterleavedAndSeparateStreamRunOutput {
+            report: PlaylistStreamRunReport { demux, mixed_audio, truehd,
+                truehd_writer: truehd_writer_report, ac3_writer: ac3_writer_report },
+            interleaved_merge, truehd_output, ac3_output, interleaved_output,
+        })
+    }
+
     /// Run the production pipeline with optional decision observers attached to
     /// the same writers used for output. This is useful for proving that
     /// diagnostics observe, rather than reconstruct, production decisions.
