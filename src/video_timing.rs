@@ -1492,6 +1492,24 @@ mod tests {
     }
 
     #[test]
+    fn ffmpeg_decoder_validation_counts_only_the_selected_interval() {
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let generated = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                "testsrc=size=64x64:rate=24000/1001", "-t", "1", "-c:v", "libx264",
+                "-f", "mpegts", "-y"])
+            .arg(temp.path())
+            .status();
+        let Ok(status) = generated else { return; };
+        if !status.success() { return; }
+
+        // 0.2s <= PTS < 0.8s contains 15 frames at 24000/1001 fps.
+        let (count, status) = decode_selected_video_frames(temp.path(), 0x0100, 9_000, 36_000);
+        assert_eq!(status.as_deref(), Some("ffmpeg_decoded_selected_mpls_interval"));
+        assert_eq!(count, Some(15));
+    }
+
+    #[test]
     fn selected_range_is_half_open_and_preserves_source_duration() {
         let frames = vec![TimedVideoUnit {
             pts_subticks: 100,
