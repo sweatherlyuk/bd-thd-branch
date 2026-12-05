@@ -212,9 +212,10 @@ impl PlaylistDiagnosticCapture {
     }
 
     fn item_for_packet(&self, packet_offset: u64) -> Option<usize> {
-        self.source_ranges.iter().position(|(start, end)|
-            packet_offset >= *start && packet_offset < *end
-        )
+        let index = self.source_ranges.partition_point(|(_, end)| *end <= packet_offset);
+        self.source_ranges.get(index)
+            .filter(|(start, end)| packet_offset >= *start && packet_offset < *end)
+            .map(|_| index)
     }
 
     fn observe_payload(&mut self, packet_offset: u64, elementary_offset: u64) {
