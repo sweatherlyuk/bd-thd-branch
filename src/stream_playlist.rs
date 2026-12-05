@@ -334,6 +334,8 @@ pub struct PlaylistStreamWriterReport {
     pub per_play_item_frame_counts: Vec<usize>,
     pub initial_offset_90khz_subticks: Option<i64>,
     pub timeline_frame_count: usize,
+    /// Sum of selected output-frame durations, excluding removed duplicates.
+    pub selected_duration_90khz_subticks: Option<i64>,
     pub timeline_gap_count: usize,
     pub timeline_overlap_count: usize,
     /// Backwards PTS transitions in selected-frame emission order.
@@ -352,6 +354,9 @@ fn record_continuity_interval(
     duration: i64,
 ) {
     report.timeline_frame_count = report.timeline_frame_count.saturating_add(1);
+    report.selected_duration_90khz_subticks = Some(
+        report.selected_duration_90khz_subticks.unwrap_or(0).checked_add(duration)
+    ).flatten();
     if let Some((previous_pts, previous_duration)) = *previous {
         if pts < previous_pts {
             report.timeline_pts_regression_count =
