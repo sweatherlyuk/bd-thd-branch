@@ -354,9 +354,6 @@ fn record_continuity_interval(
     duration: i64,
 ) {
     report.timeline_frame_count = report.timeline_frame_count.saturating_add(1);
-    report.selected_duration_90khz_subticks = Some(
-        report.selected_duration_90khz_subticks.unwrap_or(0).checked_add(duration)
-    ).flatten();
     if let Some((previous_pts, previous_duration)) = *previous {
         if pts < previous_pts {
             report.timeline_pts_regression_count =
@@ -646,6 +643,11 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
             let selected_duration = selected.duration_90khz_subticks;
             writer.write_frame(selected)?;
             report.selected_frame_count = report.selected_frame_count.saturating_add(1);
+            report.selected_duration_90khz_subticks = match (report.selected_duration_90khz_subticks, selected_duration) {
+                (Some(total), Some(duration)) => total.checked_add(duration),
+                (None, Some(duration)) if report.selected_frame_count == 1 => Some(duration),
+                _ => None,
+            };
             report.output_bytes = report.output_bytes
                 .checked_add(selected_bytes)
                 .context("streamed playlist output byte count overflow")?;
