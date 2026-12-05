@@ -2570,12 +2570,13 @@ pub fn build_playlist_candidates(
     let video_timing_report = video_timing_stream.finish()
         .context("finishing same-pass native video frame analysis")?;
     let final_video_frame_count = video_timing_report.selected_video_frame_count;
-    let final_video_duration_90khz_subticks = video_timing_report.play_items.iter()
-        .try_fold(0i64, |total, item| {
+    let final_video_duration_90khz_subticks = final_video_frame_count.and_then(|_| {
+        video_timing_report.play_items.iter().try_fold(0i64, |total, item| {
             let start = item.first_picture_start_playlist_90khz_subticks?;
             let end = item.last_picture_end_playlist_90khz_subticks?;
             total.checked_add(end.checked_sub(start)?)
-        });
+        })
+    });
 
     ensure!(stream_report.demux.pes_packets > 0,
         "playlist contains no PES packets for its selected TrueHD PID schedule");
