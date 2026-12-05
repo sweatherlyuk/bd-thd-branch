@@ -1703,6 +1703,8 @@ pub struct PlaylistBuildReport {
     pub ac3_decode_check: Option<CodecDecodeCheck>,
     pub truehd_timeline_continuity: TimelineContinuityCheck,
     pub ac3_timeline_continuity: Option<TimelineContinuityCheck>,
+    pub final_video_frame_count: Option<usize>,
+    pub final_video_duration_90khz_subticks: Option<i64>,
     pub warning: String,
 }
 
@@ -2460,6 +2462,46 @@ pub fn build_playlist_candidates(
     let stream_plan = PlaylistStreamPlan::new(stream_items)
         .context("constructing playlist-wide streaming plan")?;
 
+    // Observe the selected primary-video PID in the same transport traversal as
+    // audio. The bounded worker performs native codec/PES analysis without a
+    // second read of the physical M2TS sources.
+    let video_timing_stream = crate::video_timing::VideoTimingPacketStream::new(
+        &scan.items, None, None, false,
+    )?;
+    let mut video_item_start_offsets = Vec::with_capacity(scan.items.len());
+    let mut video_logical_offset = 0u64;
+    for item in &scan.items {
+        video_item_start_offsets.push(video_logical_offset);
+        video_logical_offset = video_logical_offset.checked_add(
+            fs::metadata(&item.stream_path)
+                .with_context(|| format!("reading video source length for {}", item.stream_path))?
+                .len()
+        ).context("playlist video source offset overflow")?;
+    }
+    let active_video_item = std::cell::Cell::new(0usize);
+    let capture_video_transport_packet = |packet_offset: u64, packet: &[u8]| -> Result<()> {
+        while video_item_start_offsets.get(active_video_item.get() + 1)
+            .is_some_and(|start| *start <= packet_offset)
+        {
+            video_timing_stream.finish_item()?;
+            active_video_item.set(active_video_item.get() + 1);
+        }
+        let item = &scan.items[active_video_item.get()];
+        let Some(video_pid) = item.playlist_primary_video_pids.first().copied()
+            .filter(|_| item.playlist_primary_video_pids.len() == 1
+                && item.playlist_primary_video_coding_types.len() == 1)
+        else { return Ok(()); };
+        let sync_offset = match packet.len() {
+            188 => 0, 192 => 4,
+            other => anyhow::bail!("unexpected transport packet size {other}"),
+        };
+        let ts = &packet[sync_offset..];
+        ensure!(ts.first() == Some(&0x47), "TS sync byte missing during process video routing");
+        let packet_pid = (((ts[1] & 0x1f) as u16) << 8) | ts[2] as u16;
+        if packet_pid == video_pid { video_timing_stream.push_packet(packet)?; }
+        Ok(())
+    };
+
     // All requested layouts are produced from one demux/codec pass. The
     // interleaved mode also tees per-codec streams to temporary files so
     // TrueHD validation/repair and legacy report fields remain available.
@@ -2480,13 +2522,14 @@ pub fn build_playlist_candidates(
     let (stream_report, interleaved_merge_report) = if write_interleaved {
         let interleaved_temp_ref = interleaved_temp.as_ref()
             .context("interleaved output temporary file was not created")?;
-        let run = stream_plan.run_interleaved_with_separate_outputs(
+        let run = stream_plan.run_interleaved_with_separate_outputs_and_transport_packets(
             BufWriter::new(truehd_temp.reopen().context("reopening temporary TrueHD output")?),
             BufWriter::new(ac3_temp.reopen().context("reopening temporary AC-3 output")?),
             BufWriter::new(interleaved_temp_ref.reopen()
                 .context("reopening temporary interleaved output")?),
             |_| Ok(()),
-        ).context("streaming playlist into separate and interleaved outputs")?;
+            capture_video_transport_packet,
+        ).context("streaming playlist into separate/interleaved outputs and video analysis")?;
         let mut truehd_writer = run.truehd_output;
         let mut ac3_writer = run.ac3_output;
         let mut interleaved_writer = run.interleaved_output;
@@ -2500,11 +2543,12 @@ pub fn build_playlist_candidates(
             .context("syncing temporary interleaved output")?;
         (run.report, Some(run.interleaved_merge))
     } else {
-        let run = stream_plan.run(
+        let run = stream_plan.run_with_transport_packets(
             BufWriter::new(truehd_temp.reopen().context("reopening temporary TrueHD output")?),
             BufWriter::new(ac3_temp.reopen().context("reopening temporary AC-3 output")?),
             |_| Ok(()),
-        ).context("streaming playlist into separate codec outputs")?;
+            capture_video_transport_packet,
+        ).context("streaming playlist into separate codec outputs and video analysis")?;
         let mut truehd_writer = run.truehd_output;
         let mut ac3_writer = run.ac3_output;
         truehd_writer.flush().context("flushing streamed TrueHD output")?;
@@ -2514,6 +2558,20 @@ pub fn build_playlist_candidates(
         ac3_temp.as_file().sync_all().context("syncing temporary AC-3 output")?;
         (run.report, None)
     };
+    // Finish any trailing logical PlayItems, then obtain the bounded native
+    // video summary generated from the same source pass.
+    for _ in active_video_item.get()..scan.items.len() {
+        video_timing_stream.finish_item()?;
+    }
+    let video_timing_report = video_timing_stream.finish()
+        .context("finishing same-pass native video frame analysis")?;
+    let final_video_frame_count = video_timing_report.selected_video_frame_count;
+    let final_video_duration_90khz_subticks = video_timing_report.play_items.iter()
+        .try_fold(0i64, |total, item| {
+            let start = item.first_picture_start_playlist_90khz_subticks?;
+            let end = item.last_picture_end_playlist_90khz_subticks?;
+            total.checked_add(end.checked_sub(start)?)
+        });
 
     ensure!(stream_report.demux.pes_packets > 0,
         "playlist contains no PES packets for its selected TrueHD PID schedule");
@@ -2664,6 +2722,8 @@ pub fn build_playlist_candidates(
         ac3_decode_check,
         truehd_timeline_continuity,
         ac3_timeline_continuity,
+        final_video_frame_count,
+        final_video_duration_90khz_subticks,
         warning: "TrueHD and AC-3 selection removes only confirmed PCM-matching boundary duplicates. Retained compressed frame/AU bytes and embedded timing fields are not retimed. AC-3 boundary PCM is decoded with a fresh decoder per frame; reference-disc and player interoperability have not yet been validated.".to_string(),
     })
 }
