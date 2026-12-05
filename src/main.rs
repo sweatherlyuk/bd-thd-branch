@@ -162,9 +162,9 @@ fn run()->Result<()> {
                     format_stream_length(report.video_selected_duration_90khz_subticks)),
             }
             match (report.video_decoder_frame_count, report.video_decoder_validation_status.as_str()) {
-                (Some(count), "match") => println!("FFmpeg decoder cross-check: {count} selected frames (matches native parser)"),
-                (Some(count), "mismatch") => println!("WARNING: FFmpeg decoder counted {count} selected frames; this differs from the native parser count"),
-                (Some(count), _) => println!("FFmpeg decoder counted {count} selected frames; native parser count is incomplete"),
+                (Some(count), "match") => println!("FFmpeg decoder cross-check: {count} selected frames (length {}; matches native parser)", format_stream_length(report.video_selected_duration_90khz_subticks)),
+                (Some(count), "mismatch") => println!("WARNING: FFmpeg decoder counted {count} selected frames (length {}); this differs from the native parser count", format_stream_length(report.video_selected_duration_90khz_subticks)),
+                (Some(count), _) => println!("FFmpeg decoder counted {count} selected frames (length {}); native parser count is incomplete", format_stream_length(report.video_selected_duration_90khz_subticks)),
                 (None, "not_requested") => println!("FFmpeg decoder cross-check: not run (use --decoder-video-validation)"),
                 (None, status) => println!("FFmpeg decoder cross-check: unavailable ({status})"),
             }
