@@ -85,6 +85,10 @@ struct PlaylistDiagnosticItemCapture {
     ac3_all_frames: usize,
     truehd_trimmed_frames: usize,
     ac3_trimmed_frames: usize,
+    truehd_extracted_duration: Option<i128>,
+    ac3_extracted_duration: Option<i128>,
+    truehd_trimmed_duration: Option<i128>,
+    ac3_trimmed_duration: Option<i128>,
     truehd_timeline_edges: Vec<crate::audio_split::TrueHdTimelineFrame>,
     truehd_pcm_first: Vec<TrueHdPcmFrameEdge>,
     truehd_pcm_last: VecDeque<TrueHdPcmFrameEdge>,
@@ -494,6 +498,15 @@ impl PlaylistDiagnosticCapture {
             StreamCodec::Ac3 => record_frame_provenance(&mut self.ac3_frame_provenance, frame.compressed_bytes.len(), &frame.provenance)?,
         }
         let (item_index, local_offset) = self.local_offset(frame)?;
+        let duration = frame.duration_90khz_subticks.map(i128::from);
+        let duration_total = match frame.codec {
+            StreamCodec::TrueHd => &mut self.item_captures[item_index].truehd_extracted_duration,
+            StreamCodec::Ac3 => &mut self.item_captures[item_index].ac3_extracted_duration,
+        };
+        *duration_total = match (*duration_total, duration) {
+            (Some(total), Some(value)) => total.checked_add(value),
+            _ => None,
+        };
         let frame_index = match frame.codec {
             StreamCodec::TrueHd => self.item_captures[item_index].truehd_all_frames,
             StreamCodec::Ac3 => self.item_captures[item_index].ac3_all_frames,
@@ -595,6 +608,15 @@ impl PlaylistDiagnosticCapture {
         let (item_index, local_offset) = self.local_offset(frame)?;
         let frame_index = self.item_captures[item_index]
             .next_trimmed_frame_index(frame.codec);
+        let duration_total = match frame.codec {
+            StreamCodec::TrueHd => &mut self.item_captures[item_index].truehd_trimmed_duration,
+            StreamCodec::Ac3 => &mut self.item_captures[item_index].ac3_trimmed_duration,
+        };
+        *duration_total = match *duration_total {
+            Some(total) => total.checked_add(i128::from(frame.duration_90khz_subticks
+                .context("trimmed frame has no duration")?)),
+            None => None,
+        };
         let all_frame_index = match frame.codec {
             StreamCodec::TrueHd => self.item_captures[item_index].truehd_all_frames,
             StreamCodec::Ac3 => self.item_captures[item_index].ac3_all_frames,
@@ -2653,6 +2675,15 @@ pub struct PlaylistTimingReport {
     pub ac3_frame_count: usize,
     pub truehd_trimmed_access_unit_count: usize,
     pub ac3_trimmed_frame_count: usize,
+    pub truehd_extracted_duration_90khz_subticks: Option<i64>,
+    pub ac3_extracted_duration_90khz_subticks: Option<i64>,
+    pub truehd_trimmed_duration_90khz_subticks: Option<i64>,
+    pub ac3_trimmed_duration_90khz_subticks: Option<i64>,
+    pub truehd_output_duration_90khz_subticks: Option<i64>,
+    pub ac3_output_duration_90khz_subticks: Option<i64>,
+    pub video_extracted_frame_count: Option<usize>,
+    pub video_extracted_duration_90khz_subticks: Option<i64>,
+    pub video_selected_duration_90khz_subticks: Option<i64>,
     pub truehd_frame_provenance: FrameProvenanceSummary,
     pub ac3_frame_provenance: FrameProvenanceSummary,
     pub duplicate_truehd_aus_removed: usize,
@@ -2915,6 +2946,10 @@ pub fn build_playlist_timing_diagnostics_with_decoder_validation(
     let mut ac3_frame_count = 0usize;
     let mut truehd_trimmed_access_unit_count = 0usize;
     let mut ac3_trimmed_frame_count = 0usize;
+    let mut truehd_extracted_duration = Some(0i128);
+    let mut ac3_extracted_duration = Some(0i128);
+    let mut truehd_trimmed_duration = Some(0i128);
+    let mut ac3_trimmed_duration = Some(0i128);
     let mut truehd_frame_provenance = FrameProvenanceSummary::default();
     let mut ac3_frame_provenance = FrameProvenanceSummary::default();
     let mut pusi_prefix_play_items;
@@ -2943,6 +2978,18 @@ pub fn build_playlist_timing_diagnostics_with_decoder_validation(
                 .saturating_add(item_capture.truehd_trimmed_frames);
             ac3_trimmed_frame_count = ac3_trimmed_frame_count
                 .saturating_add(item_capture.ac3_trimmed_frames);
+            truehd_extracted_duration = match (truehd_extracted_duration, item_capture.truehd_extracted_duration) {
+                (Some(total), Some(value)) => total.checked_add(value), _ => None,
+            };
+            ac3_extracted_duration = match (ac3_extracted_duration, item_capture.ac3_extracted_duration) {
+                (Some(total), Some(value)) => total.checked_add(value), _ => None,
+            };
+            truehd_trimmed_duration = match (truehd_trimmed_duration, item_capture.truehd_trimmed_duration) {
+                (Some(total), Some(value)) => total.checked_add(value), _ => None,
+            };
+            ac3_trimmed_duration = match (ac3_trimmed_duration, item_capture.ac3_trimmed_duration) {
+                (Some(total), Some(value)) => total.checked_add(value), _ => None,
+            };
 
             let has_ac3 = item_capture.ac3_all_frames > 0;
             if let Some(previous) = ac3_presence {
@@ -3011,6 +3058,23 @@ pub fn build_playlist_timing_diagnostics_with_decoder_validation(
 
     let video_timing = video_timing_stream.finish()?;
     let video_frame_count = video_timing.selected_video_frame_count;
+    let video_extracted_frame_count = if video_timing.play_items.iter().all(|item|
+        item.picture_units_are_frames == Some(true) && item.whole_clip_video_access_unit_count.is_some()
+    ) {
+        Some(video_timing.play_items.iter().map(|item|
+            item.whole_clip_video_access_unit_count.unwrap_or(0) as usize
+        ).sum())
+    } else { None };
+    let video_extracted_duration = video_timing.play_items.iter().try_fold(0i128, |total, item| {
+        let count = i128::from(item.whole_clip_video_access_unit_count?);
+        let interval = i128::from(item.median_picture_interval_90khz_subticks?);
+        total.checked_add(count.checked_mul(interval)?)
+    });
+    let video_selected_duration = video_timing.play_items.iter().try_fold(0i128, |total, item| {
+        let start = i128::from(item.first_picture_start_playlist_90khz_subticks?);
+        let end = i128::from(item.last_picture_end_playlist_90khz_subticks?);
+        total.checked_add(end.checked_sub(start)?)
+    });
     let video_timestamp_anchored_picture_count = video_timing.timestamp_anchored_picture_count;
     let video_decoder_frame_count = video_timing.decoder_selected_frame_count
         .and_then(|count| usize::try_from(count).ok());
@@ -3239,6 +3303,25 @@ pub fn build_playlist_timing_diagnostics_with_decoder_validation(
         pusi_prefix_play_items,
         truehd_trimmed_access_unit_count,
         ac3_trimmed_frame_count,
+        truehd_extracted_duration_90khz_subticks: truehd_extracted_duration.and_then(|v| i64::try_from(v).ok()),
+        ac3_extracted_duration_90khz_subticks: ac3_extracted_duration.and_then(|v| i64::try_from(v).ok()),
+        truehd_trimmed_duration_90khz_subticks: truehd_trimmed_duration.and_then(|v| i64::try_from(v).ok()),
+        ac3_trimmed_duration_90khz_subticks: ac3_trimmed_duration.and_then(|v| i64::try_from(v).ok()),
+        truehd_output_duration_90khz_subticks: truehd_trimmed_duration.and_then(|v| {
+            let dropped: i128 = selection_decisions.iter().filter(|d|
+                d.codec == StreamCodec::TrueHd && d.disposition == FrameDisposition::Dropped
+            ).filter_map(|d| d.duration_90khz_subticks).map(i128::from).sum();
+            i64::try_from(v.checked_sub(dropped)?).ok()
+        }),
+        ac3_output_duration_90khz_subticks: ac3_trimmed_duration.and_then(|v| {
+            let dropped: i128 = selection_decisions.iter().filter(|d|
+                d.codec == StreamCodec::Ac3 && d.disposition == FrameDisposition::Dropped
+            ).filter_map(|d| d.duration_90khz_subticks).map(i128::from).sum();
+            i64::try_from(v.checked_sub(dropped)?).ok()
+        }),
+        video_extracted_frame_count,
+        video_extracted_duration_90khz_subticks: video_extracted_duration.and_then(|v| i64::try_from(v).ok()),
+        video_selected_duration_90khz_subticks: video_selected_duration.and_then(|v| i64::try_from(v).ok()),
         truehd_frame_provenance,
         ac3_frame_provenance,
         pusi_prefix_json: pusi_prefix_json_path.display().to_string(),
