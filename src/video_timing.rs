@@ -1106,7 +1106,7 @@ pub fn collect_with_csv(
     let timestamp_anchored_picture_count = timestamp_anchored_picture_sum(&diagnostics);
     let decoder_selected_frame_count = complete_decoder_frame_sum(&diagnostics);
     let decoder_validation_status = decoder_validation_summary(
-        decoder_video_validation, selected_video_frame_count, decoder_selected_frame_count, &diagnostics,
+        false, selected_video_frame_count, decoder_selected_frame_count, &diagnostics,
     );
     Ok(VideoTimingReport {
         note: "Incremental native Rust TS/PES demux and AVC/HEVC/MPEG-2 picture-start scan. PES payload chunks are consumed as transport packets arrive; only the PES header, bounded codec-parameter probe, a bounded 128-picture PTS reorder window, and compact timing summaries are retained. The median adjacent-picture interval is a P² online estimate and is explicitly labelled approximate. A picture PTS is accepted only from the PES timestamp anchoring the first picture AU in that PES. When every progressive picture has its own anchor, each picture's natural duration is derived from the next picture PTS in presentation order. The final source-clip picture's natural duration is inferred from the mean adjacent-picture PTS interval only when all observed intervals span no more than one 90 kHz tick; otherwise it remains unknown. The inferred natural end is kept distinct from its effective selected end clipped at MPLS OUT. Detailed PES/AU CSV records are written as they become complete when --debug is enabled. PTS values are in 1/1568 of a 90 kHz tick; MPLS IN/OUT values are in 45 kHz ticks. Diagnostic only; remux and audio selection are unchanged.".to_owned(),
@@ -1311,7 +1311,7 @@ fn collect_from_packet_channel(
     let timestamp_anchored_picture_count = timestamp_anchored_picture_sum(&diagnostics);
     let decoder_selected_frame_count = complete_decoder_frame_sum(&diagnostics);
     let decoder_validation_status = decoder_validation_summary(
-        false, selected_video_frame_count, decoder_selected_frame_count, &diagnostics,
+        decoder_video_validation, selected_video_frame_count, decoder_selected_frame_count, &diagnostics,
     );
     Ok(VideoTimingReport {
         note: "Incremental native Rust TS/PES demux and AVC/HEVC/MPEG-2 picture-start scan. Selected video PID packets are routed directly from the shared playlist pass through a bounded in-memory channel; no video transport or elementary-stream spool is created. PES payload chunks are consumed incrementally. Only the PES header, bounded codec-parameter probe, a bounded 128-picture PTS reorder window, and compact timing summaries are retained. The median adjacent-picture interval is a P² online estimate and is explicitly labelled approximate. A picture PTS is accepted only from the PES timestamp anchoring the first picture AU in that PES. When every progressive picture has its own anchor, each picture's natural duration is derived from the next picture PTS in presentation order. The final source-clip picture's natural duration is inferred from the mean adjacent-picture PTS interval only when all observed intervals span no more than one 90 kHz tick; otherwise it remains unknown. Detailed PES/AU CSV records are written as they become complete when requested. PTS values are in 1/1568 of a 90 kHz tick; MPLS IN/OUT values are in 45 kHz ticks. Diagnostic only; remux and audio selection are unchanged.".to_owned(),
