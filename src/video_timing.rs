@@ -30,6 +30,8 @@ struct ClipVideoProbe {
     median_picture_interval_subticks: Option<i64>,
     frame_timing_provenance: Option<String>,
     codec_timing_provenance: Option<String>,
+    picture_units_are_frames: Option<bool>,
+    picture_structure_provenance: Option<String>,
     whole_clip_access_unit_count: u64,
     ts_packet_count: u64,
     pes_count: u64,
@@ -357,6 +359,10 @@ pub struct VideoPlayItemDiagnostic {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub codec_timing_provenance: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub picture_units_are_frames: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub picture_structure_provenance: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub whole_clip_ts_packet_count: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub whole_clip_video_pes_count: Option<u64>,
@@ -378,6 +384,9 @@ pub struct VideoPlayItemDiagnostic {
     pub selected_timestamp_anchored_access_unit_count: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selected_picture_count: Option<usize>,
+    /// Confirmed complete video frames in this exact MPLS interval.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_video_frame_count: Option<usize>,
     /// Optional independent decoder output-frame count for this exact MPLS interval.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decoder_selected_frame_count: Option<u64>,
@@ -765,6 +774,8 @@ fn probe_clip_reader<R: Read>(
             })
         } else { None },
         codec_timing_provenance: timing.provenance.clone(),
+        picture_units_are_frames: timing.picture_units_are_frames,
+        picture_structure_provenance: timing.picture_structure_provenance.clone(),
         whole_clip_access_unit_count: access_unit_count,
         ts_packet_count: source_len / demux.packet_size as u64,
         pes_count: demux.pes_packets,
@@ -807,6 +818,8 @@ fn empty_item(item: &crate::DiscPlayItemReport, pid: Option<u16>, status: &str,
         median_picture_interval_method: None,
         frame_timing_provenance: None,
         codec_timing_provenance: None,
+        picture_units_are_frames: None,
+        picture_structure_provenance: None,
         whole_clip_ts_packet_count: None,
         whole_clip_video_pes_count: None,
         whole_clip_video_access_unit_count: None,
@@ -818,6 +831,7 @@ fn empty_item(item: &crate::DiscPlayItemReport, pid: Option<u16>, status: &str,
         selected_timestamped_video_pes_count: None,
         selected_timestamp_anchored_access_unit_count: None,
         selected_picture_count: None,
+        selected_video_frame_count: None,
         decoder_selected_frame_count: None,
         decoder_validation_status: None,
         first_picture_pts_clip_90khz_subticks: None,
@@ -903,6 +917,8 @@ fn diagnostic_for_item(item: &crate::DiscPlayItemReport, pid: u16, probe: &ClipV
         median_picture_interval_method: probe.median_picture_interval_subticks.map(|_| "P² online median estimate (approximate)".to_owned()),
         frame_timing_provenance: probe.frame_timing_provenance.clone(),
         codec_timing_provenance: probe.codec_timing_provenance.clone(),
+        picture_units_are_frames: probe.picture_units_are_frames,
+        picture_structure_provenance: probe.picture_structure_provenance.clone(),
         whole_clip_ts_packet_count: Some(probe.ts_packet_count),
         whole_clip_video_pes_count: Some(probe.pes_count),
         whole_clip_video_access_unit_count: Some(probe.whole_clip_access_unit_count),
@@ -914,6 +930,7 @@ fn diagnostic_for_item(item: &crate::DiscPlayItemReport, pid: u16, probe: &ClipV
         selected_timestamped_video_pes_count: Some(probe.selected_timestamped_pes_count),
         selected_timestamp_anchored_access_unit_count: Some(probe.selected_picture_count),
         selected_picture_count: if probe.picture_timing_complete { Some(probe.selected_picture_count) } else { None },
+        selected_video_frame_count: if probe.picture_timing_complete { Some(probe.selected_picture_count) } else { None },
         decoder_selected_frame_count: probe.decoder_selected_frame_count,
         decoder_validation_status: probe.decoder_validation_status.clone(),
         first_picture_pts_clip_90khz_subticks: first.map(|frame| frame.pts_subticks),
