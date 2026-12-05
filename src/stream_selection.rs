@@ -6,7 +6,7 @@
 //! metadata only; it is not a prerequisite for PCM-confirmed boundary removal.
 
 use anyhow::{ensure, Context, Result};
-use std::io::Write;
+use std::{collections::HashMap, io::Write};
 
 use crate::{
     Ac3Candidate, FrameProvenance, TrueHdAccessUnit,
@@ -256,6 +256,7 @@ pub struct PlayItemTiming {
 pub struct PlaylistPtsMapper {
     timings: Vec<PlayItemTiming>,
     playlist_bases: Vec<i128>,
+    positions: HashMap<usize, usize>,
     next_playlist_pts: Option<i64>,
     last_play_item: Option<usize>,
 }
@@ -264,6 +265,7 @@ impl PlaylistPtsMapper {
     pub fn new(timings: Vec<PlayItemTiming>) -> Result<Self> {
         ensure!(!timings.is_empty(), "playlist PTS mapper needs at least one PlayItem");
         let mut playlist_bases = Vec::with_capacity(timings.len());
+        let mut positions = HashMap::with_capacity(timings.len());
         let mut base = 0i128;
         let mut previous_index = None;
         let scale = i128::from(crate::PTS_SUBTICKS_PER_TICK);
@@ -274,6 +276,7 @@ impl PlaylistPtsMapper {
                 ensure!(timing.play_item_index > previous,
                     "playlist timing PlayItem indices must be strictly increasing");
             }
+            positions.insert(timing.play_item_index, playlist_bases.len());
             playlist_bases.push(base);
             base += i128::from(timing.out_time_45khz - timing.in_time_45khz) * 2 * scale;
             previous_index = Some(timing.play_item_index);
@@ -281,6 +284,7 @@ impl PlaylistPtsMapper {
         Ok(Self {
             timings,
             playlist_bases,
+            positions,
             next_playlist_pts: None,
             last_play_item: None,
         })
@@ -304,9 +308,8 @@ impl PlaylistPtsMapper {
         provenance: &FrameProvenance,
         initial_timestamp_prefix: bool,
     ) -> Result<Option<i64>> {
-        let position = self.timings.iter().position(|timing|
-            timing.play_item_index == play_item_index
-        ).context("frame references a PlayItem absent from the playlist timing map")?;
+        let position = *self.positions.get(&play_item_index)
+            .context("frame references a PlayItem absent from the playlist timing map")?;
         if let Some(previous) = self.last_play_item {
             ensure!(play_item_index >= previous,
                 "playlist PTS mapping moved backwards from PlayItem {previous} to {play_item_index}");
