@@ -603,7 +603,7 @@ mod tests {
         w.write(0, 4); // sps_video_parameter_set_id
         w.write(0, 3); // sps_max_sub_layers_minus1
         w.write(1, 1); // sps_temporal_id_nesting_flag
-        w.write(0, 96); // general_profile_tier_level
+        w.write(0, 64); w.write(0, 32); // general_profile_tier_level
         w.ue(0); // sps_seq_parameter_set_id
         w.ue(1); // chroma_format_idc: 4:2:0
         w.ue(1920); w.ue(1080); // picture dimensions
