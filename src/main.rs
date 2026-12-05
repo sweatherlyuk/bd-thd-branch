@@ -73,6 +73,19 @@ fn resolve_playlist_argument(disc_root:&Path, playlist:&Path)->PathBuf {
     playlist.to_path_buf()
 }
 
+fn format_stream_length(subticks: Option<i64>) -> String {
+    const SUBTICKS_PER_SECOND: i128 = 90_000 * 1_568;
+    let Some(subticks) = subticks else { return "unavailable".to_owned(); };
+    let millis = (i128::from(subticks).saturating_mul(1_000)
+        + SUBTICKS_PER_SECOND / 2) / SUBTICKS_PER_SECOND;
+    let total_seconds = millis / 1_000;
+    let hours = total_seconds / 3_600;
+    let minutes = (total_seconds % 3_600) / 60;
+    let seconds = total_seconds % 60;
+    let milliseconds = millis % 1_000;
+    format!("{hours:02}:{minutes:02}:{seconds:02}.{milliseconds:03}")
+}
+
 fn main(){ if let Err(error)=run(){ eprintln!("error: {error:#}"); std::process::exit(2); } }
 
 fn run()->Result<()> {
@@ -135,9 +148,18 @@ fn run()->Result<()> {
             ).with_context(||format!("diagnosing playlist {}",playlist.display()))?;
             println!("Playlist: {}",playlist.display());
             println!("PlayItems: {}",report.play_item_count);
+            match report.video_extracted_frame_count {
+                Some(count) => println!("Video frames extracted before MPLS IN/OUT trimming (native parser): {count} (length {})",
+                    format_stream_length(report.video_extracted_duration_90khz_subticks)),
+                None => println!("Video frames extracted before MPLS IN/OUT trimming (native parser): unavailable (picture units are not confirmed as frames; length {})",
+                    format_stream_length(report.video_extracted_duration_90khz_subticks)),
+            }
             match report.video_frame_count {
-                Some(count) => println!("Video frames retained after MPLS IN/OUT trimming (native parser): {count}"),
-                None => println!("Video frames retained after MPLS IN/OUT trimming (native parser): unavailable (incomplete picture timing); {} timestamp-anchored coded pictures counted", report.video_timestamp_anchored_picture_count),
+                Some(count) => println!("Video frames retained after MPLS IN/OUT trimming (native parser): {count} (length {})",
+                    format_stream_length(report.video_selected_duration_90khz_subticks)),
+                None => println!("Video frames retained after MPLS IN/OUT trimming (native parser): unavailable (incomplete picture timing); {} timestamp-anchored coded pictures counted (length {})",
+                    report.video_timestamp_anchored_picture_count,
+                    format_stream_length(report.video_selected_duration_90khz_subticks)),
             }
             match (report.video_decoder_frame_count, report.video_decoder_validation_status.as_str()) {
                 (Some(count), "match") => println!("FFmpeg decoder cross-check: {count} selected frames (matches native parser)"),
@@ -146,10 +168,14 @@ fn run()->Result<()> {
                 (None, "not_requested") => println!("FFmpeg decoder cross-check: not run (use --decoder-video-validation)"),
                 (None, status) => println!("FFmpeg decoder cross-check: unavailable ({status})"),
             }
-            println!("TrueHD access units extracted before MPLS IN/OUT trimming: {}",report.truehd_access_unit_count);
-            println!("TrueHD access units retained after MPLS IN/OUT trimming: {}",report.truehd_trimmed_access_unit_count);
-            println!("AC-3 frames extracted before MPLS IN/OUT trimming: {}",report.ac3_frame_count);
-            println!("AC-3 frames retained after MPLS IN/OUT trimming: {}",report.ac3_trimmed_frame_count);
+            println!("TrueHD access units extracted before MPLS IN/OUT trimming: {} (length {})",
+                report.truehd_access_unit_count, format_stream_length(report.truehd_extracted_duration_90khz_subticks));
+            println!("TrueHD access units retained after MPLS IN/OUT trimming: {} (length {})",
+                report.truehd_trimmed_access_unit_count, format_stream_length(report.truehd_trimmed_duration_90khz_subticks));
+            println!("AC-3 frames extracted before MPLS IN/OUT trimming: {} (length {})",
+                report.ac3_frame_count, format_stream_length(report.ac3_extracted_duration_90khz_subticks));
+            println!("AC-3 frames retained after MPLS IN/OUT trimming: {} (length {})",
+                report.ac3_trimmed_frame_count, format_stream_length(report.ac3_trimmed_duration_90khz_subticks));
             println!("PCM-matching duplicate TrueHD AUs selected for removal: {}",report.duplicate_truehd_aus_removed);
             println!("PCM-matching duplicate AC-3 frames selected for removal: {}",report.duplicate_ac3_frames_removed);
             println!("TrueHD extractor/parse/decode errors: {}/{}/{}",
@@ -179,6 +205,12 @@ fn run()->Result<()> {
             println!("Frames crossing PlayItem / physical M2TS boundaries (AC-3): {} / {}",
                 report.ac3_frame_provenance.frames_crossing_play_item_boundaries,
                 report.ac3_frame_provenance.frames_crossing_physical_m2ts_boundaries);
+            println!("TrueHD access units remaining after duplicate removal: {} (length {})",
+                report.truehd_trimmed_access_unit_count.saturating_sub(report.duplicate_truehd_aus_removed),
+                format_stream_length(report.truehd_output_duration_90khz_subticks));
+            println!("AC-3 frames retained after duplicate removal: {} (length {})",
+                report.ac3_trimmed_frame_count.saturating_sub(report.duplicate_ac3_frames_removed),
+                format_stream_length(report.ac3_output_duration_90khz_subticks));
             println!("Timing reports: {}",output_dir.display());
             println!("PUSI/PES continuation: {}, {}",report.pusi_prefix_json,report.pusi_prefix_csv);
             println!("Frame provenance: {}",report.frame_provenance_json);
