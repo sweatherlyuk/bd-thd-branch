@@ -24,18 +24,53 @@ pub mod mkv_timecodes;
 pub mod video_timing;
 pub mod av_timing;
 pub mod native_video;
+pub mod video_stream;
 pub mod truehd_repair;
 pub mod truehd_internal_timing;
-pub use playlist_build::{build_playlist_candidates, build_playlist_timing_diagnostics, BuiltPlayItemReport, PlaylistBuildReport, PlaylistTimingReport};
+pub mod fragment_extract;
+pub mod segmented_reader;
+pub mod pes_events;
+pub mod stream_processor;
+pub mod stream_selection;
+pub mod stream_playlist;
+pub mod stream_playlist_driver;
+pub use stream_playlist::{DiscardPlaylistFrameSink, InterleavedFrameSink, InterleavedStreamMergeReport, PlaylistFrameObserver, PlaylistFrameSink, PlaylistStreamWriter, PlaylistStreamWriterReport, StreamPlaylistItem};
+pub use stream_playlist_driver::{PlaylistInterleavedAndSeparateStreamRunOutput, PlaylistInterleavedStreamRunOutput, PlaylistStreamPlan, PlaylistStreamRunOutput, PlaylistStreamRunReport, PlaylistStreamSourceItem};
+pub use stream_selection::{
+    BoundaryFrameQueue, FrameDisposition, FrameSelectionDecision, PcmFrame,
+    PlayItemTiming, PlaylistPtsMapper, StreamCodec, StreamFrame,
+    StreamSelectionReport, StreamSelectionWriter,
+};
+pub use stream_processor::{
+    demux_pid_to_mixed_processors,
+    demux_pid_to_mixed_processors_with_provenance,
+    demux_segmented_pid_to_mixed_processors,
+    demux_segmented_pid_to_mixed_processors_with_provenance,
+    demux_segmented_pid_schedule_to_mixed_processors_with_provenance,
+    demux_segmented_pid_schedule_to_mixed_processors_with_transport_observer,
+    FrameProvenance,
+    MixedAudioStreamProcessor,
+    MixedAudioStreamSummary,
+    PesFrameAnchor,
+    PhysicalSourceSpan,
+};
+pub use pes_events::{
+    demux_pid_with_events, demux_pid_with_events_for_playlist, PesEvent, PesSourcePosition,
+};
+pub mod truehd_stream;
+pub use truehd_stream::{TrueHdAccessUnit, TrueHdStreamProcessor, TrueHdStreamSummary};
+pub use segmented_reader::{SegmentedReader, SegmentedSource, SegmentBoundary};
+pub use fragment_extract::{extract_truehd_fragment, FragmentExtractionReport};
+pub use playlist_build::{build_playlist_candidates, build_playlist_timing_diagnostics, build_playlist_timing_diagnostics_with_options, build_playlist_timing_diagnostics_with_report_options, build_playlist_timing_diagnostics_with_decoder_validation, BuiltPlayItemReport, FrameProvenanceSummary, PusiPrefixPlayItemDiagnostic, PlaylistBuildReport, PlaylistTimingReport};
 pub use assemble::{
     assemble_interleaved_track, assemble_interleaved_track_to_writer, assemble_selected_track, assemble_selected_track_to_writer, AssembledInterleavedTrack,
     AssembledTrack, AssembledTrackReport, InterleavedTrackReport,
 };
-pub use branch_plan::{ac3_timeline_from_frames, plan_playlist_frames, trim_playitem_timeline, truehd_timeline_from_frames, PlaylistAudioFrame, PlayItemAudioTimeline, PlaylistFrameSelectionPlan, PlayItemFrameSelection, ConnectionPlanEntry};
+pub use branch_plan::{ac3_timeline_from_frames, plan_playlist_frames, trim_playitem_timeline, truehd_timeline_from_frames, truehd_timeline_from_compact_frames, PlaylistAudioFrame, PlayItemAudioTimeline, PlaylistFrameSelectionPlan, PlayItemFrameSelection, ConnectionPlanEntry};
 pub use branch::{frame_duration_90khz_subticks, select_connection_frames, AudioFrameTiming, ConnectionSelection, PTS_SUBTICKS_PER_TICK};
-pub use mixed_split::{split_mixed_clip, split_mixed_clip_for_playitem, split_mixed_clip_for_playitem_bounded, MixedClipSplit, MixedClipSplitReport};
+pub use mixed_split::{split_mixed_clip, split_mixed_clip_for_playitem, split_mixed_clip_for_playitem_bounded, split_mixed_clip_for_playitem_diagnostics, split_mixed_clip_for_playitem_bounded_stream, split_mixed_clip_for_playitem_diagnostics_stream, MixedClipSplit, MixedClipSplitReport, MixedClipStreamIndex, MixedClipStreamWriter, TrueHdPcmEdgeEvidence};
 pub use timing::{unwrap_pts_33, PTS_MODULUS};
-pub use audio_split::{find_ac3_candidates, inspect_mixed_payload, inspect_mixed_payload_with_pts, parse_ac3_header, Ac3Candidate, Ac3FrameHeader, MixedAudioInspection, TrueHdRange};
+pub use audio_split::{find_ac3_candidates, inspect_mixed_payload, inspect_mixed_payload_with_pts, parse_ac3_header, Ac3Candidate, Ac3FrameHeader, MixedAudioInspection, TrueHdRange, TrueHdTimelineFrame};
 pub use clpi::{discover_truehd_pids, parse_clpi, truehd_pids, ClpiInfo, ClpiProgram, ClpiStream, ClpiAtcSequence, ClpiStcSequence};
 pub use clpi_cpi::{parse_cpi, AccessPoint, CpiInfo, EpCoarseEntry, EpFineEntry, EpMap};
 pub use mpls_stn::PlaylistStream;
@@ -786,13 +821,33 @@ pub struct PesSegment {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeadingUnanchoredPacket {
+    /// Zero-based transport-packet index in the logical input stream (source segments in order).
+    pub source_packet_index: u64,
+    /// Byte offset of the complete packet in the logical concatenated transport stream.
+    pub source_packet_byte_offset: u64,
+    /// Payload start offset relative to the complete source packet.
+    pub payload_offset_in_packet: usize,
+    pub payload_length: usize,
+    pub elementary_start: u64,
+    pub elementary_end: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DemuxReport {
     pub pid: u16,
     pub packet_size: usize,
+    /// Physical source-file transitions in the input stream, expressed as
+    /// logical transport-stream byte offsets. Empty for non-segmented readers.
+    #[serde(default)]
+    pub source_segment_boundaries: Vec<crate::segmented_reader::SegmentBoundary>,
     pub pes_packets: u64,
     pub elementary_bytes: u64,
     pub continuity_errors: u64,
     pub transport_errors: u64,
+    /// Non-fatal demux error for a secondary PID in a shared multi-PID pass.
+    #[serde(default)]
+    pub demux_error: Option<String>,
     /// Bytes at the very start of the selected PID carried by PUSI=0 packets
     /// before the first PES start. These are retained as unanchored ES bytes.
     #[serde(default)]
@@ -803,13 +858,94 @@ pub struct DemuxReport {
     pub leading_unanchored_elementary_start: Option<u64>,
     #[serde(default)]
     pub leading_unanchored_elementary_end: Option<u64>,
+    /// Bounded first/last samples of leading unanchored packet provenance.
+    /// Aggregate packet and byte totals above remain exact.
+    #[serde(default)]
+    pub leading_unanchored_packet_details: Vec<LeadingUnanchoredPacket>,
+    /// Non-PUSI payload encountered after a length-delimited PES has completed.
+    /// Retained as unanchored elementary-stream continuation data.
+    #[serde(default)]
+    pub continuation_unanchored_bytes: usize,
+    #[serde(default)]
+    pub continuation_unanchored_packets: usize,
+    /// Bounded first/last samples of PTS-bearing PES timestamps.
     pub pts_90khz: Vec<u64>,
-    /// PTS values unwrapped across the 33-bit MPEG clock rollover.
+    /// Corresponding unwrapped PTS samples across the 33-bit MPEG clock rollover.
     #[serde(default)]
     pub unwrapped_pts_90khz: Vec<i64>,
-    /// Per-PES elementary payload ranges, retaining PTS association for AU mapping.
+    /// Bounded first/last PES samples. Complete PES timing remains attached to
+    /// live frame provenance; these report samples are only compact evidence.
     #[serde(default)]
     pub pes_segments: Vec<PesSegment>,
+    /// Number of PES segment records omitted from the bounded report sample.
+    #[serde(default)]
+    pub pes_segments_omitted: u64,
+    /// Number of PTS-bearing PES records omitted from the bounded report sample.
+    #[serde(default)]
+    pub pts_values_omitted: u64,
+    /// Number of leading unanchored packet details omitted from the bounded sample.
+    #[serde(default)]
+    pub leading_unanchored_packet_details_omitted: u64,
+}
+
+const MAX_DEMUX_REPORT_SAMPLES: usize = 4;
+
+fn push_bounded_report_sample<T>(samples: &mut Vec<T>, value: T) -> bool {
+    if samples.len() < MAX_DEMUX_REPORT_SAMPLES {
+        samples.push(value);
+        false
+    } else {
+        // Preserve the first two and most recent two records. The newest
+        // record remains last so the active PES range can still be extended.
+        samples.remove(2);
+        samples.push(value);
+        true
+    }
+}
+
+impl DemuxReport {
+    pub(crate) fn record_pes_segment(&mut self, segment: PesSegment) {
+        if push_bounded_report_sample(&mut self.pes_segments, segment) {
+            self.pes_segments_omitted = self.pes_segments_omitted.saturating_add(1);
+        }
+    }
+
+    pub(crate) fn record_pts(&mut self, raw: u64, unwrapped: i64) {
+        let omitted = push_bounded_report_sample(&mut self.pts_90khz, raw);
+        let unwrapped_omitted =
+            push_bounded_report_sample(&mut self.unwrapped_pts_90khz, unwrapped);
+        debug_assert_eq!(omitted, unwrapped_omitted);
+        if omitted {
+            self.pts_values_omitted = self.pts_values_omitted.saturating_add(1);
+        }
+    }
+
+    pub(crate) fn record_leading_unanchored_packet(&mut self, packet: LeadingUnanchoredPacket) {
+        if push_bounded_report_sample(&mut self.leading_unanchored_packet_details, packet) {
+            self.leading_unanchored_packet_details_omitted =
+                self.leading_unanchored_packet_details_omitted.saturating_add(1);
+        }
+    }
+}
+
+/// Return the declared total PES packet size, when PES_packet_length is nonzero.
+fn declared_pes_total_len(pes: &[u8]) -> Option<usize> {
+    if pes.len() < 6 { return None; }
+    let declared = u16::from_be_bytes([pes[4], pes[5]]) as usize;
+    (declared != 0).then_some(6 + declared)
+}
+
+/// Append only bytes belonging to the current PES. Bytes after its declared
+/// length in the same TS payload are transport stuffing and are not ES data.
+fn append_pes_payload(pes: &mut Vec<u8>, payload: &[u8]) {
+    let remaining = declared_pes_total_len(pes)
+        .map(|total| total.saturating_sub(pes.len()))
+        .unwrap_or(payload.len());
+    pes.extend_from_slice(&payload[..payload.len().min(remaining)]);
+}
+
+fn pes_packet_complete(pes: &[u8]) -> bool {
+    declared_pes_total_len(pes).is_some_and(|total| pes.len() >= total)
 }
 
 /// Extract one PID's PES elementary payload from an MPEG-2 TS or 192-byte M2TS.
@@ -821,6 +957,20 @@ pub fn demux_pid(data: &[u8], pid: u16, pes_payload_prefix: usize) -> Result<(Ve
     let report = demux_pid_to_writer(std::io::Cursor::new(data), pid, pes_payload_prefix, &mut elementary)?;
     Ok((elementary, report))
 }
+/// Demultiplex a segmented source and attach the physical M2TS transition map
+/// collected while the demuxer consumes it. The reader remains the sole source
+/// of transport bytes; callers retain boundary provenance in the report.
+pub fn demux_segmented_pid_to_writer<W: Write>(
+    reader: &mut crate::SegmentedReader,
+    pid: u16,
+    pes_payload_prefix: usize,
+    output: &mut W,
+) -> Result<DemuxReport> {
+    let mut report = demux_pid_to_writer(&mut *reader, pid, pes_payload_prefix, output)?;
+    report.source_segment_boundaries = reader.segment_boundaries().to_vec();
+    Ok(report)
+}
+
 pub fn demux_pid_to_writer<R: Read, W: Write>(mut reader: R, pid: u16, pes_payload_prefix: usize, output: &mut W) -> Result<DemuxReport> {
     ensure!(pid <= 0x1fff, "PID must be in 0..=0x1fff");
     let mut first = [0u8; 5];
@@ -833,12 +983,15 @@ pub fn demux_pid_to_writer<R: Read, W: Write>(mut reader: R, pid: u16, pes_paylo
     let mut current_pes = Vec::new();
     let mut current_pts = None;
     let mut report = DemuxReport {
-        pid, packet_size, pes_packets: 0, elementary_bytes: 0, continuity_errors: 0, transport_errors: 0,
+        pid, packet_size, source_segment_boundaries: Vec::new(), pes_packets: 0, elementary_bytes: 0, continuity_errors: 0, transport_errors: 0, demux_error: None,
         leading_unanchored_bytes: 0, leading_unanchored_packets: 0, leading_unanchored_elementary_start: None,
-        leading_unanchored_elementary_end: None, pts_90khz: Vec::new(), unwrapped_pts_90khz: Vec::new(), pes_segments: Vec::new(),
+        leading_unanchored_elementary_end: None, leading_unanchored_packet_details: Vec::new(), leading_unanchored_packet_details_omitted: 0,
+        continuation_unanchored_bytes: 0, continuation_unanchored_packets: 0,
+        pts_90khz: Vec::new(), unwrapped_pts_90khz: Vec::new(), pes_segments: Vec::new(), pes_segments_omitted: 0, pts_values_omitted: 0,
     };
     let mut seen_pusi = false;
     let mut last_cc: Option<u8> = None;
+    let source_packet_index = std::cell::Cell::new(0u64);
     let advance_packet = |reader: &mut R, packet: &mut Vec<u8>| -> Result<bool> {
         let mut first_byte = [0u8; 1];
         let first_read = loop {
@@ -851,9 +1004,11 @@ pub fn demux_pid_to_writer<R: Read, W: Write>(mut reader: R, pid: u16, pes_paylo
         if first_read == 0 { return Ok(false); }
         packet[0] = first_byte[0];
         reader.read_exact(&mut packet[1..]).context("reading transport packet after initial packet")?;
+        source_packet_index.set(source_packet_index.get().checked_add(1).context("source packet index overflow")?);
         Ok(true)
     };
-    let flush = |pes: &mut Vec<u8>, out: &mut W, rep: &mut DemuxReport, prefix: usize, pts: &mut Option<u64>| -> Result<()> {
+    let mut previous_pts: Option<(u64, i64)> = None;
+    let mut flush = |pes: &mut Vec<u8>, out: &mut W, rep: &mut DemuxReport, prefix: usize, pts: &mut Option<u64>| -> Result<()> {
         if pes.is_empty() { return Ok(()); }
         ensure!(pes.len() >= 9, "truncated PES header for PID 0x{:04x}", rep.pid);
         ensure!(pes[0..3] == [0, 0, 1], "invalid PES start code for PID 0x{:04x}", rep.pid);
@@ -871,8 +1026,18 @@ pub fn demux_pid_to_writer<R: Read, W: Write>(mut reader: R, pid: u16, pes_paylo
         rep.pes_packets += 1;
         rep.elementary_bytes = elementary_end;
         let packet_pts = pts.take();
-        if let Some(p) = packet_pts { rep.pts_90khz.push(p); }
-        rep.pes_segments.push(PesSegment { elementary_start, elementary_end, pts_90khz: packet_pts, unwrapped_pts_90khz: None });
+        let packet_unwrapped_pts = if let Some(raw) = packet_pts {
+            let unwrapped = crate::pes_events::unwrap_next_pts_33(raw, previous_pts)?;
+            previous_pts = Some((raw, unwrapped));
+            rep.record_pts(raw, unwrapped);
+            Some(unwrapped)
+        } else {
+            None
+        };
+        rep.record_pes_segment(PesSegment {
+            elementary_start, elementary_end, pts_90khz: packet_pts,
+            unwrapped_pts_90khz: packet_unwrapped_pts,
+        });
         pes.clear();
         Ok(())
     };
@@ -902,7 +1067,7 @@ pub fn demux_pid_to_writer<R: Read, W: Write>(mut reader: R, pid: u16, pes_paylo
             seen_pusi = true;
             flush(&mut current_pes, output, &mut report, pes_payload_prefix, &mut current_pts)?;
             ensure!(payload.len() >= 9 && payload[0..3] == [0, 0, 1], "PID 0x{:04x} payload-unit-start is not a PES header", pid);
-            current_pes.extend_from_slice(payload);
+            append_pes_payload(&mut current_pes, payload);
             let flags = (payload[7] >> 6) & 0x03;
             if flags == 2 || flags == 3 {
                 ensure!(payload.len() >= 14, "truncated PES PTS");
@@ -910,28 +1075,263 @@ pub fn demux_pid_to_writer<R: Read, W: Write>(mut reader: R, pid: u16, pes_paylo
                 current_pts = Some((((p[0] as u64 >> 1) & 7) << 30) | ((p[1] as u64) << 22)
                     | (((p[2] as u64 >> 1) & 0x7f) << 15) | ((p[3] as u64) << 7) | ((p[4] as u64 >> 1) & 0x7f));
             }
-        } else if !seen_pusi {
-            if report.leading_unanchored_elementary_start.is_none() { report.leading_unanchored_elementary_start = Some(report.elementary_bytes); }
-            output.write_all(payload).context("writing leading unanchored elementary payload")?;
-            report.leading_unanchored_bytes = report.leading_unanchored_bytes.checked_add(payload.len()).context("leading unanchored byte count overflow")?;
-            report.leading_unanchored_packets += 1;
-            report.elementary_bytes = report.elementary_bytes.checked_add(payload.len() as u64).context("elementary-stream byte count overflow")?;
-            report.leading_unanchored_elementary_end = Some(report.elementary_bytes);
-        } else if !current_pes.is_empty() { current_pes.extend_from_slice(payload); }
+            if pes_packet_complete(&current_pes) {
+                flush(&mut current_pes, output, &mut report, pes_payload_prefix, &mut current_pts)?;
+            }
+        } else if !current_pes.is_empty() {
+            append_pes_payload(&mut current_pes, payload);
+            if pes_packet_complete(&current_pes) {
+                flush(&mut current_pes, output, &mut report, pes_payload_prefix, &mut current_pts)?;
+            }
+        } else {
+            let elementary_start = report.elementary_bytes;
+            output.write_all(payload).context("writing unanchored elementary continuation")?;
+            report.elementary_bytes = report.elementary_bytes.checked_add(payload.len() as u64)
+                .context("elementary-stream byte count overflow")?;
+            if !seen_pusi {
+                if report.leading_unanchored_elementary_start.is_none() {
+                    report.leading_unanchored_elementary_start = Some(elementary_start);
+                }
+                report.leading_unanchored_bytes = report.leading_unanchored_bytes
+                    .checked_add(payload.len()).context("leading unanchored byte count overflow")?;
+                report.leading_unanchored_packets += 1;
+                report.leading_unanchored_elementary_end = Some(report.elementary_bytes);
+                report.record_leading_unanchored_packet(LeadingUnanchoredPacket {
+                    source_packet_index: source_packet_index.get(),
+                    source_packet_byte_offset: source_packet_index.get().checked_mul(packet_size as u64)
+                        .context("source packet byte offset overflow")?,
+                    payload_offset_in_packet: sync_offset + payload_pos,
+                    payload_length: payload.len(),
+                    elementary_start,
+                    elementary_end: report.elementary_bytes,
+                });
+            } else {
+                report.continuation_unanchored_bytes = report.continuation_unanchored_bytes
+                    .checked_add(payload.len()).context("continuation unanchored byte count overflow")?;
+                report.continuation_unanchored_packets += 1;
+            }
+        }
         if !advance_packet(&mut reader, &mut packet)? { break; }
     }
     flush(&mut current_pes, output, &mut report, pes_payload_prefix, &mut current_pts)?;
     ensure!(report.pes_packets > 0 || report.leading_unanchored_bytes > 0, "no PES packets or leading elementary payload found for PID 0x{:04x}", pid);
-    report.unwrapped_pts_90khz = crate::timing::unwrap_pts_33(&report.pts_90khz)?;
-    let mut unwrapped_index = 0usize;
-    for segment in &mut report.pes_segments {
-        if segment.pts_90khz.is_some() {
-            segment.unwrapped_pts_90khz = report.unwrapped_pts_90khz.get(unwrapped_index).copied();
-            unwrapped_index += 1;
-        }
-    }
     Ok(report)
 }
+/// Demux two distinct PIDs during a single transport-stream traversal.
+/// This is used by playlist diagnostics to extract the selected audio and
+/// primary-video elementary streams without scanning the M2TS twice.
+struct MultiPidDemuxState<'a> {
+    output: &'a mut dyn Write,
+    report: DemuxReport,
+    pes_payload_prefix: usize,
+    current_pes: Vec<u8>,
+    current_pts: Option<u64>,
+    previous_pts: Option<(u64, i64)>,
+    seen_pusi: bool,
+    last_cc: Option<u8>,
+    disabled: bool,
+}
+
+impl<'a> MultiPidDemuxState<'a> {
+    fn new(pid: u16, pes_payload_prefix: usize, output: &'a mut dyn Write) -> Self {
+        Self {
+            output,
+            report: DemuxReport {
+                pid, packet_size: 0, source_segment_boundaries: Vec::new(), pes_packets: 0, elementary_bytes: 0,
+                continuity_errors: 0, transport_errors: 0, demux_error: None,
+                leading_unanchored_bytes: 0, leading_unanchored_packets: 0,
+                leading_unanchored_elementary_start: None,
+                leading_unanchored_elementary_end: None,
+                leading_unanchored_packet_details: Vec::new(), leading_unanchored_packet_details_omitted: 0,
+                continuation_unanchored_bytes: 0, continuation_unanchored_packets: 0,
+                pts_90khz: Vec::new(), unwrapped_pts_90khz: Vec::new(),
+                pes_segments: Vec::new(), pes_segments_omitted: 0, pts_values_omitted: 0,
+            },
+            pes_payload_prefix,
+            current_pes: Vec::new(),
+            current_pts: None,
+            previous_pts: None,
+            seen_pusi: false,
+            last_cc: None,
+            disabled: false,
+        }
+    }
+
+    fn flush_pes(&mut self) -> Result<()> {
+        if self.current_pes.is_empty() { return Ok(()); }
+        ensure!(self.current_pes.len() >= 9,
+            "truncated PES header for PID 0x{:04x}", self.report.pid);
+        ensure!(self.current_pes[0..3] == [0, 0, 1],
+            "invalid PES start code for PID 0x{:04x}", self.report.pid);
+        let header_end = 9usize.checked_add(self.current_pes[8] as usize)
+            .context("PES header length overflow")?;
+        ensure!(header_end <= self.current_pes.len(),
+            "PES optional header exceeds assembled packet");
+        let declared = u16::from_be_bytes([self.current_pes[4], self.current_pes[5]]) as usize;
+        let usable_end = if declared == 0 { self.current_pes.len() }
+            else { self.current_pes.len().min(6 + declared) };
+        ensure!(header_end <= usable_end, "PES packet length shorter than its header");
+        let start = header_end.checked_add(self.pes_payload_prefix)
+            .context("PES prefix overflow")?;
+        ensure!(start <= usable_end,
+            "configured PES payload prefix exceeds payload length");
+        let elementary_start = self.report.elementary_bytes;
+        let payload = &self.current_pes[start..usable_end];
+        self.output.write_all(payload).context("writing demultiplexed elementary payload")?;
+        let elementary_end = elementary_start.checked_add(payload.len() as u64)
+            .context("elementary-stream byte count overflow")?;
+        self.report.pes_packets += 1;
+        self.report.elementary_bytes = elementary_end;
+        let packet_pts = self.current_pts.take();
+        let packet_unwrapped_pts = if let Some(raw) = packet_pts {
+            let unwrapped = crate::pes_events::unwrap_next_pts_33(raw, self.previous_pts)?;
+            self.previous_pts = Some((raw, unwrapped));
+            self.report.record_pts(raw, unwrapped);
+            Some(unwrapped)
+        } else {
+            None
+        };
+        self.report.record_pes_segment(PesSegment {
+            elementary_start, elementary_end, pts_90khz: packet_pts,
+            unwrapped_pts_90khz: packet_unwrapped_pts,
+        });
+        self.current_pes.clear();
+        Ok(())
+    }
+
+    fn push_packet(&mut self, ts: &[u8]) -> Result<()> {
+        if self.disabled { return Ok(()); }
+        let tei = ts[1] & 0x80 != 0;
+        let pusi = ts[1] & 0x40 != 0;
+        if tei { self.report.transport_errors += 1; }
+        let adaptation_control = (ts[3] >> 4) & 0x03;
+        ensure!(adaptation_control != 0,
+            "reserved adaptation_control on PID 0x{:04x}", self.report.pid);
+        let cc = ts[3] & 0x0f;
+        let has_payload = adaptation_control & 1 != 0;
+        let mut payload_pos = 4usize;
+        if adaptation_control & 2 != 0 {
+            let len = ts[4] as usize;
+            payload_pos = 5usize.checked_add(len).context("adaptation field overflow")?;
+            ensure!(payload_pos <= 188, "adaptation field exceeds TS packet");
+        }
+        if !has_payload || payload_pos == 188 { return Ok(()); }
+        if let Some(previous) = self.last_cc {
+            let expected = (previous + 1) & 0x0f;
+            if cc != expected { self.report.continuity_errors += 1; }
+        }
+        self.last_cc = Some(cc);
+        let payload = &ts[payload_pos..];
+        if pusi {
+            self.seen_pusi = true;
+            self.flush_pes()?;
+            ensure!(payload.len() >= 9 && payload[0..3] == [0, 0, 1],
+                "PID 0x{:04x} payload-unit-start is not a PES header", self.report.pid);
+            append_pes_payload(&mut self.current_pes, payload);
+            let flags = (payload[7] >> 6) & 0x03;
+            if flags == 2 || flags == 3 {
+                ensure!(payload.len() >= 14, "truncated PES PTS");
+                let p = &payload[9..14];
+                self.current_pts = Some(
+                    (((p[0] as u64 >> 1) & 7) << 30)
+                    | ((p[1] as u64) << 22)
+                    | (((p[2] as u64 >> 1) & 0x7f) << 15)
+                    | ((p[3] as u64) << 7)
+                    | ((p[4] as u64 >> 1) & 0x7f)
+                );
+            }
+            if pes_packet_complete(&self.current_pes) { self.flush_pes()?; }
+        } else if !self.current_pes.is_empty() {
+            append_pes_payload(&mut self.current_pes, payload);
+            if pes_packet_complete(&self.current_pes) { self.flush_pes()?; }
+        } else {
+            self.output.write_all(payload).context("writing unanchored elementary continuation")?;
+            self.report.elementary_bytes = self.report.elementary_bytes
+                .checked_add(payload.len() as u64).context("elementary-stream byte count overflow")?;
+            if !self.seen_pusi {
+                if self.report.leading_unanchored_elementary_start.is_none() {
+                    self.report.leading_unanchored_elementary_start =
+                        Some(self.report.elementary_bytes - payload.len() as u64);
+                }
+                self.report.leading_unanchored_bytes = self.report.leading_unanchored_bytes
+                    .checked_add(payload.len()).context("leading unanchored byte count overflow")?;
+                self.report.leading_unanchored_packets += 1;
+                self.report.leading_unanchored_elementary_end = Some(self.report.elementary_bytes);
+            } else {
+                self.report.continuation_unanchored_bytes = self.report.continuation_unanchored_bytes
+                    .checked_add(payload.len()).context("continuation unanchored byte count overflow")?;
+                self.report.continuation_unanchored_packets += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<DemuxReport> {
+        if self.report.demux_error.is_none() { self.flush_pes()?; }
+        // An absent secondary PID is returned as an empty report so callers
+        // can record a video-probe failure without aborting audio diagnostics.
+        Ok(self.report)
+    }
+}
+
+/// Read the transport stream once and route packets for two PIDs to separate
+/// elementary-stream writers. The PIDs must be distinct.
+pub fn demux_two_pids_to_writers<R: Read, W1: Write, W2: Write>(
+    mut reader: R,
+    first_pid: u16,
+    second_pid: u16,
+    first_prefix: usize,
+    second_prefix: usize,
+    first_output: &mut W1,
+    second_output: &mut W2,
+) -> Result<(DemuxReport, DemuxReport)> {
+    ensure!(first_pid <= 0x1fff && second_pid <= 0x1fff,
+        "PIDs must be in 0..=0x1fff");
+    ensure!(first_pid != second_pid, "two-PID demux requires distinct PIDs");
+    let mut first = [0u8; 5];
+    reader.read_exact(&mut first).context("reading initial transport packet bytes")?;
+    let packet_size = if first[4] == 0x47 { 192 }
+        else if first[0] == 0x47 { 188 }
+        else { bail!("input is not aligned to 188-byte TS or 192-byte M2TS packets") };
+    let sync_offset = if packet_size == 192 { 4 } else { 0 };
+    let mut packet = vec![0u8; packet_size];
+    packet[..5].copy_from_slice(&first);
+    reader.read_exact(&mut packet[5..]).context("reading first transport packet")?;
+    let mut first_state = MultiPidDemuxState::new(first_pid, first_prefix, first_output);
+    let mut second_state = MultiPidDemuxState::new(second_pid, second_prefix, second_output);
+    first_state.report.packet_size = packet_size;
+    second_state.report.packet_size = packet_size;
+
+    loop {
+        let ts = &packet[sync_offset..sync_offset + 188];
+        ensure!(ts[0] == 0x47, "TS sync byte missing during two-PID demux");
+        let packet_pid = (((ts[1] & 0x1f) as u16) << 8) | ts[2] as u16;
+        if packet_pid == first_pid {
+            first_state.push_packet(ts)?;
+        } else if packet_pid == second_pid && second_state.report.demux_error.is_none() {
+            if let Err(error) = second_state.push_packet(ts) {
+                second_state.report.demux_error = Some(format!("{error:#}"));
+                second_state.current_pes.clear();
+                second_state.disabled = true;
+            }
+        }
+        let mut first_byte = [0u8; 1];
+        let first_read = loop {
+            match reader.read(&mut first_byte) {
+                Ok(count) => break count,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error).context("reading transport stream"),
+            }
+        };
+        if first_read == 0 { break; }
+        packet[0] = first_byte[0];
+        reader.read_exact(&mut packet[1..])
+            .context("reading transport packet after initial packet")?;
+    }
+
+    Ok((first_state.finish()?, second_state.finish()?))
+}
+
 pub fn demux_pid_from_reader<R: Read>(reader: R, pid: u16, pes_payload_prefix: usize) -> Result<(Vec<u8>, DemuxReport)> {
     let mut elementary = Vec::new();
     let report = demux_pid_to_writer(reader, pid, pes_payload_prefix, &mut elementary)?;
@@ -1000,6 +1400,120 @@ mod tests {
     }
 
     #[test]
+    fn two_pid_demux_matches_independent_single_pid_demuxes() {
+        let audio_pid = 0x1100;
+        let video_pid = 0x1011;
+        let audio_payload = [0xf8, 0x72, 0x6f, 0xba, 0x01, 0x02];
+        let video_payload = [0x00, 0x00, 0x01, 0x65, 0xaa, 0xbb, 0xcc];
+        let audio_pes = [
+            0, 0, 1, 0xbd, 0, 9, 0x80, 0, 0,
+            audio_payload[0], audio_payload[1], audio_payload[2],
+            audio_payload[3], audio_payload[4], audio_payload[5],
+        ];
+        let video_pes = [
+            0, 0, 1, 0xe0, 0, 10, 0x80, 0, 0,
+            video_payload[0], video_payload[1], video_payload[2],
+            video_payload[3], video_payload[4], video_payload[5], video_payload[6],
+        ];
+        let mut transport_stream = make_test_ts_packet(audio_pid, 0, true, &audio_pes);
+        transport_stream.extend_from_slice(&make_test_ts_packet(video_pid, 0, true, &video_pes));
+
+        let (expected_audio, expected_audio_report) =
+            demux_pid(&transport_stream, audio_pid, 0).unwrap();
+        let (expected_video, expected_video_report) =
+            demux_pid(&transport_stream, video_pid, 0).unwrap();
+        let mut actual_audio = Vec::new();
+        let mut actual_video = Vec::new();
+        let (actual_audio_report, actual_video_report) = demux_two_pids_to_writers(
+            std::io::Cursor::new(transport_stream),
+            audio_pid, video_pid, 0, 0, &mut actual_audio, &mut actual_video,
+        ).unwrap();
+
+        assert_eq!(actual_audio, expected_audio);
+        assert_eq!(actual_video, expected_video);
+        assert_eq!(
+            serde_json::to_value(actual_audio_report).unwrap(),
+            serde_json::to_value(expected_audio_report).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(actual_video_report).unwrap(),
+            serde_json::to_value(expected_video_report).unwrap()
+        );
+    }
+
+    #[test]
+    fn single_and_multi_pid_reports_bound_pts_samples_without_losing_rollover_state() {
+        fn encode_pts(pts: u64) -> [u8; 5] {
+            [
+                ((((pts >> 30) & 0x07) << 1) as u8) | 1,
+                (pts >> 22) as u8,
+                ((((pts >> 15) & 0x7f) << 1) as u8) | 1,
+                (pts >> 7) as u8,
+                (((pts & 0x7f) << 1) as u8) | 1,
+            ]
+        }
+        fn pes_with_pts(pts: u64, payload: u8) -> Vec<u8> {
+            let declared = 9usize;
+            let mut pes = vec![
+                0, 0, 1, 0xbd,
+                (declared >> 8) as u8, declared as u8,
+                0x80, 0x80, 5,
+            ];
+            pes.extend_from_slice(&encode_pts(pts));
+            pes.push(payload);
+            pes
+        }
+        fn assert_samples(report: &DemuxReport) {
+            let modulus = crate::timing::PTS_MODULUS;
+            assert_eq!(report.pes_packets, 20);
+            assert_eq!(report.pes_segments.len(), 4);
+            assert_eq!(report.pes_segments_omitted, 16);
+            assert_eq!(report.pts_values_omitted, 16);
+            assert_eq!(report.pts_90khz, vec![modulus - 10, modulus - 9, 8, 9]);
+            assert_eq!(report.unwrapped_pts_90khz, vec![
+                (modulus - 10) as i64, (modulus - 9) as i64,
+                modulus as i64 + 8, modulus as i64 + 9,
+            ]);
+            assert_eq!(report.pes_segments[2].unwrapped_pts_90khz, Some(modulus as i64 + 8));
+            assert_eq!(report.pes_segments[3].unwrapped_pts_90khz, Some(modulus as i64 + 9));
+        }
+
+        let audio_pid = 0x1106;
+        let video_pid = 0x1012;
+        let modulus = crate::timing::PTS_MODULUS;
+        let mut transport = Vec::new();
+        for index in 0..20u64 {
+            let pts = (modulus - 10 + index) % modulus;
+            transport.extend_from_slice(&make_test_ts_packet(
+                audio_pid, index as u8, true, &pes_with_pts(pts, index as u8),
+            ));
+            transport.extend_from_slice(&make_test_ts_packet(
+                video_pid, index as u8, true, &pes_with_pts(pts, index as u8),
+            ));
+        }
+
+        let mut audio_output = Vec::new();
+        let mut video_output = Vec::new();
+        let (audio_multi, video_multi) = demux_two_pids_to_writers(
+            std::io::Cursor::new(transport.clone()),
+            audio_pid, video_pid, 0, 0, &mut audio_output, &mut video_output,
+        ).unwrap();
+        assert_samples(&audio_multi);
+        assert_samples(&video_multi);
+
+        let mut single_output = Vec::new();
+        let audio_single = demux_pid_to_writer(
+            std::io::Cursor::new(transport.clone()), audio_pid, 0, &mut single_output,
+        ).unwrap();
+        assert_samples(&audio_single);
+        let mut single_output = Vec::new();
+        let video_single = demux_pid_to_writer(
+            std::io::Cursor::new(transport), video_pid, 0, &mut single_output,
+        ).unwrap();
+        assert_samples(&video_single);
+    }
+
+    #[test]
     fn streaming_demux_matches_slice_demux_for_ts_and_m2ts_packets() {
         let pid = 0x1100;
         let pes = [0, 0, 1, 0xbd, 0, 7, 0x80, 0, 0, 0xf8, 0x72, 0x6f, 0xba];
@@ -1034,6 +1548,88 @@ mod tests {
         let actual_report = demux_pid_to_writer(std::io::Cursor::new(packet), pid, 0, &mut actual).unwrap();
         assert_eq!(actual, expected);
         assert_eq!(serde_json::to_value(actual_report).unwrap(), serde_json::to_value(expected_report).unwrap());
+    }
+
+    fn make_length_delimited_pes_with_following_unanchored_payload(pid: u16) -> (Vec<u8>, Vec<u8>) {
+        let pes_payload = vec![0x35; 351];
+        let declared_length = 3 + pes_payload.len();
+        let mut pes = vec![
+            0, 0, 1, 0xbd,
+            (declared_length >> 8) as u8, declared_length as u8,
+            0x80, 0, 0,
+        ];
+        pes.extend_from_slice(&pes_payload);
+
+        let continuation = vec![0x79; 1441];
+        let mut transport_stream = Vec::new();
+        let mut continuity_counter = 0u8;
+        for (index, chunk) in pes.chunks(184).enumerate() {
+            transport_stream.extend_from_slice(&make_test_ts_packet(
+                pid, continuity_counter, index == 0, chunk,
+            ));
+            continuity_counter = continuity_counter.wrapping_add(1);
+        }
+        for chunk in continuation.chunks(184) {
+            transport_stream.extend_from_slice(&make_test_ts_packet(
+                pid, continuity_counter, false, chunk,
+            ));
+            continuity_counter = continuity_counter.wrapping_add(1);
+        }
+
+        let mut expected = pes_payload;
+        expected.extend_from_slice(&continuation);
+        (transport_stream, expected)
+    }
+
+    #[test]
+    fn segmented_demux_preserves_unanchored_payload_after_declared_pes_end() {
+        let pid = 0x1100;
+        let (transport_stream, expected) =
+            make_length_delimited_pes_with_following_unanchored_payload(pid);
+        // The first file ends after the length-delimited PES. The next file
+        // starts with PUSI=0 payload that continues the codec access unit.
+        let boundary = 2 * 188;
+        let first_path = std::env::temp_dir().join(format!(
+            "bd-thd-segmented-demux-{}-first.ts", std::process::id()
+        ));
+        let second_path = std::env::temp_dir().join(format!(
+            "bd-thd-segmented-demux-{}-second.ts", std::process::id()
+        ));
+        std::fs::write(&first_path, &transport_stream[..boundary]).unwrap();
+        std::fs::write(&second_path, &transport_stream[boundary..]).unwrap();
+
+        let reader = SegmentedReader::new([first_path.as_path(), second_path.as_path()]);
+        let mut actual = Vec::new();
+        let report = demux_pid_to_writer(reader, pid, 0, &mut actual).unwrap();
+
+        assert_eq!(actual, expected);
+        assert_eq!(report.pes_packets, 1);
+        assert_eq!(report.elementary_bytes, expected.len() as u64);
+        assert_eq!(report.continuation_unanchored_bytes, 1441);
+        assert_eq!(report.continuation_unanchored_packets, 8);
+        assert_eq!(report.pes_segments[0].elementary_end, 351);
+
+        std::fs::remove_file(first_path).unwrap();
+        std::fs::remove_file(second_path).unwrap();
+    }
+
+    #[test]
+    fn two_pid_demux_preserves_unanchored_payload_after_declared_pes_end() {
+        let audio_pid = 0x1100;
+        let video_pid = 0x1011;
+        let (transport_stream, expected) =
+            make_length_delimited_pes_with_following_unanchored_payload(audio_pid);
+        let mut actual_audio = Vec::new();
+        let mut actual_video = Vec::new();
+        let (audio_report, _video_report) = demux_two_pids_to_writers(
+            std::io::Cursor::new(transport_stream),
+            audio_pid, video_pid, 0, 0,
+            &mut actual_audio, &mut actual_video,
+        ).unwrap();
+
+        assert_eq!(actual_audio, expected);
+        assert_eq!(audio_report.continuation_unanchored_bytes, 1441);
+        assert_eq!(audio_report.continuation_unanchored_packets, 8);
     }
 
     #[test]

@@ -166,6 +166,185 @@ pub fn find_ac3_candidates(data: &[u8], truehd_ranges: &[(usize, usize)]) -> Vec
 }
 
 
+
+/// Bytes and CRC-valid AC-3 frames released by the incremental scanner.
+/// Payload runs retain their original elementary-stream offsets; AC-3 frames
+/// are reported separately and are never silently discarded by the scanner.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Ac3StreamScanOutput {
+    pub payload_runs: Vec<(u64, Vec<u8>)>,
+    pub ac3_frames: Vec<Ac3Candidate>,
+    /// Complete CRC-valid AC-3 frame bytes, released with their metadata so a
+    /// streaming consumer can decode/emit them without rereading a source spool.
+    /// This collection is bounded by the current scanner push, not the stream.
+    pub ac3_frame_payloads: Vec<(Ac3Candidate, Vec<u8>)>,
+    pub candidates: Vec<Ac3Candidate>,
+}
+
+/// Incremental AC-3 scanner. It retains only the undecided suffix (at most one
+/// maximum-size AC-3 frame plus the sync/header look-behind), so callers may
+/// feed arbitrary chunk sizes, including individual bytes.
+///
+/// A syncword is not enough to classify a frame: the complete frame must be
+/// present and both CRC regions must validate. Invalid/incomplete candidates
+/// remain in payload_runs and are also exposed in candidates for diagnostics.
+#[derive(Debug, Default)]
+pub struct Ac3StreamScanner {
+    pending: Vec<u8>,
+    pending_offset: u64,
+}
+
+impl Ac3StreamScanner {
+    pub fn new() -> Self { Self::default() }
+
+    /// Earliest source offset still retained for AC-3 classification. Bytes
+    /// before this frontier have been irrevocably emitted as payload or frames.
+    pub fn pending_offset(&self) -> u64 {
+        self.pending_offset
+    }
+
+    /// Exclusive source offset of all bytes supplied so far.
+    pub fn input_end_offset(&self) -> u64 {
+        self.pending_offset.saturating_add(self.pending.len() as u64)
+    }
+
+    pub fn push_bytes(&mut self, bytes: &[u8]) -> Ac3StreamScanOutput {
+        self.pending.extend_from_slice(bytes);
+        self.scan(false, true, false)
+    }
+
+    /// As `push_bytes`, but also returns the complete compressed bytes for each
+    /// CRC-valid AC-3 frame. The returned payloads are bounded by this push.
+    pub fn push_bytes_with_frame_payloads(&mut self, bytes: &[u8]) -> Ac3StreamScanOutput {
+        self.pending.extend_from_slice(bytes);
+        self.scan(false, true, true)
+    }
+
+    /// Classification-only path for streaming sinks that do not need copied
+    /// non-AC-3 payload runs. This avoids copying every demux chunk a second time.
+    pub fn push_candidates(&mut self, bytes: &[u8]) -> Ac3StreamScanOutput {
+        self.pending.extend_from_slice(bytes);
+        self.scan(false, false, false)
+    }
+
+    /// Mark the logical stream EOF. Any truncated syncframe candidate is
+    /// surfaced as incomplete and its bytes remain in the payload output.
+    pub fn finish(&mut self) -> Ac3StreamScanOutput {
+        self.scan(true, true, false)
+    }
+
+    /// Finish and also return any complete CRC-valid AC-3 frame payloads.
+    pub fn finish_with_frame_payloads(&mut self) -> Ac3StreamScanOutput {
+        self.scan(true, true, true)
+    }
+
+    /// Finish classification without materialising payload-run copies.
+    pub fn finish_candidates(&mut self) -> Ac3StreamScanOutput {
+        self.scan(true, false, false)
+    }
+
+    /// Describe a recognised AC-3 frame whose header is present but whose
+    /// complete frame has not arrived yet. The scanner retains these bytes so
+    /// a caller with overlapping PlayItem look-ahead can defer finalisation.
+    pub fn pending_incomplete_candidate(&self) -> Option<Ac3Candidate> {
+        if self.pending.len() < 7 || self.pending[0] != 0x0b || self.pending[1] != 0x77 {
+            return None;
+        }
+        let header = parse_ac3_header(&self.pending).ok()?;
+        if self.pending.len() >= header.frame_size_bytes {
+            return None;
+        }
+        Some(Ac3Candidate {
+            offset: usize::try_from(self.pending_offset).ok()?,
+            header,
+            complete: false,
+            crc1_valid: None,
+            crc2_valid: None,
+            containing_pes_pts_90khz: None,
+            containing_pes_unwrapped_pts_90khz: None,
+            pts_90khz_subticks: None,
+            duration_90khz_subticks: None,
+        })
+    }
+
+    fn scan(&mut self, eof: bool, emit_payload: bool, emit_frame_payloads: bool) -> Ac3StreamScanOutput {
+        let mut output = Ac3StreamScanOutput::default();
+        let mut cursor = 0usize;
+        let mut pos = 0usize;
+        let mut incomplete_at = None;
+
+        while pos + 7 <= self.pending.len() {
+            if self.pending[pos] != 0x0b || self.pending[pos + 1] != 0x77 {
+                pos += 1;
+                continue;
+            }
+            let header = match parse_ac3_header(&self.pending[pos..]) {
+                Ok(header) => header,
+                Err(_) => { pos += 1; continue; }
+            };
+            let end = pos.saturating_add(header.frame_size_bytes);
+            let complete = end <= self.pending.len();
+            if !complete && !eof {
+                incomplete_at = Some(pos);
+                break;
+            }
+            let (crc1_valid, crc2_valid) = if complete {
+                validate_ac3_crc(&self.pending[pos..end], header.frame_size_bytes)
+            } else {
+                (false, false)
+            };
+            let candidate = Ac3Candidate {
+                offset: self.pending_offset.saturating_add(pos as u64) as usize,
+                header,
+                complete,
+                crc1_valid: complete.then_some(crc1_valid),
+                crc2_valid: complete.then_some(crc2_valid),
+                containing_pes_pts_90khz: None,
+                containing_pes_unwrapped_pts_90khz: None,
+                pts_90khz_subticks: None,
+                duration_90khz_subticks: None,
+            };
+            output.candidates.push(candidate.clone());
+            if candidate.crc_valid() {
+                if emit_frame_payloads {
+                    output.ac3_frame_payloads.push((candidate.clone(), self.pending[pos..end].to_vec()));
+                }
+                if emit_payload && cursor < pos {
+                    output.payload_runs.push((
+                        self.pending_offset.saturating_add(cursor as u64),
+                        self.pending[cursor..pos].to_vec(),
+                    ));
+                }
+                output.ac3_frames.push(candidate);
+                cursor = end;
+                pos = end;
+            } else {
+                pos += 1;
+            }
+        }
+
+        let emit_end = if eof {
+            self.pending.len()
+        } else if let Some(incomplete) = incomplete_at {
+            incomplete
+        } else {
+            self.pending.len().saturating_sub(6)
+        };
+        let emit_end = emit_end.max(cursor).min(self.pending.len());
+        if emit_payload && cursor < emit_end {
+            output.payload_runs.push((
+                self.pending_offset.saturating_add(cursor as u64),
+                self.pending[cursor..emit_end].to_vec(),
+            ));
+        }
+        if emit_end > 0 {
+            self.pending.drain(..emit_end);
+            self.pending_offset = self.pending_offset.saturating_add(emit_end as u64);
+        }
+        output
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrueHdRestartTiming {
     pub presentation_index: usize,
@@ -234,6 +413,24 @@ pub struct TrueHdRange {
     pub pcm_tail_local_delta_count: usize,
     #[serde(skip)]
     pub pcm_channel_count: Option<usize>,
+}
+
+/// Compact TrueHD metadata required to construct the playlist timeline and protect major-sync edges.
+/// Parser/restart diagnostics are streamed separately and are not retained per AU in memory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrueHdTimelineFrame {
+    pub offset: usize,
+    pub length: usize,
+    pub major_sync: bool,
+    pub containing_pes_pts_90khz: Option<u64>,
+    pub containing_pes_unwrapped_pts_90khz: Option<i64>,
+    pub pts_90khz_subticks: Option<i64>,
+    pub duration_90khz_subticks: Option<i64>,
+    pub pts_provenance: Option<String>,
+    pub pts_anchor_pes_index: Option<usize>,
+    pub pts_anchor_elementary_offset: Option<u64>,
+    pub pts_anchor_unwrapped_90khz: Option<i64>,
+    pub pts_anchor_frame_delta: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -469,5 +666,104 @@ mod tests {
         // candidate frame at offset 400.
         let candidates = find_ac3_candidates(&bytes, &[(240, 280), (0, 128)]);
         assert_eq!(candidates.iter().map(|candidate| candidate.offset).collect::<Vec<_>>(), vec![400]);
+    }
+}
+
+
+#[cfg(test)]
+mod ac3_stream_scanner_tests {
+    use super::*;
+
+    fn valid_frame() -> Vec<u8> {
+        let mut frame = vec![0u8; 128];
+        frame[..8].copy_from_slice(&[0x0b, 0x77, 0, 0, 0, 8 << 3, 0, 0]);
+        let first_five_eighths = 80usize;
+        let mut found = false;
+        for value in 0..=u16::MAX {
+            frame[2..4].copy_from_slice(&value.to_be_bytes());
+            if ac3_crc16(&frame[2..first_five_eighths]) == 0 {
+                found = true;
+                break;
+            }
+        }
+        assert!(found);
+        let crc2 = ac3_crc16(&frame[first_five_eighths..126]);
+        frame[126..128].copy_from_slice(&crc2.to_be_bytes());
+        assert_eq!(validate_ac3_crc(&frame, 128), (true, true));
+        frame
+    }
+
+    fn collect(mut scanner: Ac3StreamScanner, input: &[u8], chunk_size: usize)
+        -> (Vec<(u64, Vec<u8>)>, Vec<Ac3Candidate>, Vec<Ac3Candidate>)
+    {
+        let mut runs = Vec::new();
+        let mut frames = Vec::new();
+        let mut candidates = Vec::new();
+        for chunk in input.chunks(chunk_size) {
+            let output = scanner.push_bytes(chunk);
+            runs.extend(output.payload_runs);
+            frames.extend(output.ac3_frames);
+            candidates.extend(output.candidates);
+        }
+        let output = scanner.finish();
+        runs.extend(output.payload_runs);
+        frames.extend(output.ac3_frames);
+        candidates.extend(output.candidates);
+        let mut coalesced: Vec<(u64, Vec<u8>)> = Vec::new();
+        for (offset, bytes) in runs {
+            if let Some((previous_offset, previous_bytes)) = coalesced.last_mut() {
+                if previous_offset.saturating_add(previous_bytes.len() as u64) == offset {
+                    previous_bytes.extend_from_slice(&bytes);
+                    continue;
+                }
+            }
+            coalesced.push((offset, bytes));
+        }
+        (coalesced, frames, candidates)
+    }
+
+    #[test]
+    fn scanner_releases_crc_valid_frame_bytes_incrementally() {
+        let mut input = vec![0x55; 19];
+        let frame = valid_frame();
+        input.extend_from_slice(&frame);
+        let mut scanner = Ac3StreamScanner::new();
+        let output = scanner.push_bytes_with_frame_payloads(&input);
+        assert_eq!(output.ac3_frame_payloads.len(), 1);
+        assert_eq!(output.ac3_frame_payloads[0].0.offset, 19);
+        assert_eq!(output.ac3_frame_payloads[0].1, frame);
+        assert_eq!(output.ac3_frame_payloads[0].0.crc_valid(), true);
+    }
+
+    #[test]
+    fn classification_is_independent_of_input_chunk_size_including_one_byte() {
+        let mut input = vec![0x55; 19];
+        let frame = valid_frame();
+        input.extend_from_slice(&frame);
+        input.extend_from_slice(&[0x33; 23]);
+
+        let expected = collect(Ac3StreamScanner::new(), &input, input.len());
+        for chunk_size in [1, 2, 7, 187, 4096] {
+            let actual = collect(Ac3StreamScanner::new(), &input, chunk_size);
+            assert_eq!(actual, expected, "different result for chunk size {chunk_size}");
+        }
+        assert_eq!(expected.1.len(), 1);
+        assert_eq!(expected.1[0].offset, 19);
+        assert!(expected.1[0].crc_valid());
+        assert_eq!(expected.0, vec![(0, vec![0x55; 19]), (147, vec![0x33; 23])]);
+    }
+
+    #[test]
+    fn incomplete_candidate_is_reported_and_its_bytes_are_preserved_at_eof() {
+        let mut input = vec![0x44; 11];
+        let frame = valid_frame();
+        input.extend_from_slice(&frame[..37]);
+        let (runs, frames, candidates) = collect(Ac3StreamScanner::new(), &input, 5);
+        assert!(frames.is_empty());
+        assert_eq!(candidates.len(), 1);
+        assert!(!candidates[0].complete);
+        assert_eq!(candidates[0].offset, 11);
+        let recovered: Vec<u8> = runs.into_iter().flat_map(|(_, bytes)| bytes).collect();
+        assert_eq!(recovered, input);
     }
 }

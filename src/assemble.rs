@@ -160,6 +160,7 @@ mod tests {
             source_path: Some(path.to_path_buf()),
             in_time_45khz: 0,
             out_time_45khz: 1,
+            frame_count: 1,
             frames: vec![
                 PlaylistAudioFrame { source_offset: 0, byte_len: 2, pts_90khz_subticks: 0, duration_90khz_subticks: 1 ,
                     containing_pes_pts_90khz: None,
@@ -413,6 +414,7 @@ mod interleaved_tests {
             source_path: Some(source_path.clone()),
             in_time_45khz: 0,
             out_time_45khz: 1,
+            frame_count: frames.len(),
             frames,
         };
         let truehd = vec![timeline(vec![
@@ -473,6 +475,7 @@ mod interleaved_tests {
             source_path: Some(source_path.clone()),
             in_time_45khz: 100,
             out_time_45khz: 101,
+            frame_count: 1,
             frames: vec![frame],
         };
         let truehd = vec![timeline(PlaylistAudioFrame {

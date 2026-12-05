@@ -12,8 +12,7 @@ pub(crate) fn playlist_pts(
         .get(item_index)
         .context("timeline PlayItem index out of range")?;
     let frame = timeline
-        .frames
-        .get(frame_index)
+        .frame_at(frame_index)
         .context("selected frame index out of range")?;
     let in_pts = i128::from(timeline.in_time_45khz)
         * 2
@@ -45,6 +44,7 @@ mod tests {
             source_path: None,
             in_time_45khz: in_45k,
             out_time_45khz: out_45k,
+            frame_count: 1,
             frames: vec![PlaylistAudioFrame {
                 source_offset: 0,
                 byte_len: 4,

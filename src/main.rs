@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
-use bd_thd_branch::{build_playlist_candidates, build_playlist_timing_diagnostics};
+use bd_thd_branch::{build_playlist_candidates, build_playlist_timing_diagnostics_with_decoder_validation, extract_truehd_fragment};
 
 #[derive(Debug, Parser)]
 #[command(name="bd-thd-branch", version, about="Reconstruct TrueHD and AC-3 audio from Blu-ray seamless-branch playlists")]
@@ -35,6 +35,32 @@ enum Command {
         /// Destination for diagnostic JSON/CSV reports.
         #[arg(short, long)]
         output_dir: PathBuf,
+        /// Include compact TrueHD internal-clock records for the first/last two AUs at each PlayItem.
+        #[arg(long, conflicts_with = "full_truehd_internal_timing")]
+        truehd_internal_timing: bool,
+        /// Include internal timing metadata for every TrueHD AU (very large and slow).
+        #[arg(long)]
+        full_truehd_internal_timing: bool,
+        /// Write the all-frame audio-timing.csv (millions of rows on long playlists).
+        #[arg(long)]
+        full_audio_timing: bool,
+        /// Independently decode each selected primary-video PID with FFmpeg and count
+        /// displayed frames inside the exact MPLS IN/OUT interval (can be slow).
+        #[arg(long)]
+        decoder_video_validation: bool,
+    },
+    /// Extract small raw fragments and PES timing metadata for one selected TrueHD PlayItem.
+    ExtractFragment {
+        /// Root of the extracted Blu-ray disc or BDMV folder.
+        disc_root: PathBuf,
+        /// Explicit playlist number, MPLS filename, or path.
+        playlist: PathBuf,
+        /// One-based PlayItem number within the selected playlist.
+        #[arg(long)]
+        play_item: usize,
+        /// Destination ZIP archive for the extracted fragments.
+        #[arg(short, long)]
+        output: PathBuf,
     },
 }
 
@@ -86,36 +112,87 @@ fn run()->Result<()> {
             }
             println!("{}",report.warning);
         }
-        Command::Diagnose{disc_root,playlist,output_dir}=>{
+        Command::ExtractFragment{disc_root,playlist,play_item,output}=>{
             let playlist=resolve_playlist_argument(&disc_root,&playlist);
-            let report=build_playlist_timing_diagnostics(&disc_root,&playlist,&output_dir)
-                .with_context(||format!("diagnosing playlist {}",playlist.display()))?;
+            let report=extract_truehd_fragment(&disc_root,&playlist,play_item,&output)
+                .with_context(||format!("extracting TrueHD fragment for PlayItem {play_item} from {}",playlist.display()))?;
+            println!("Playlist: {}",report.playlist_path);
+            println!("PlayItem: {}",report.play_item);
+            println!("Clip: {}",report.clip_id);
+            println!("Source M2TS: {}",report.source_m2ts);
+            println!("TrueHD PID: 0x{:04x}",report.truehd_pid);
+            println!("Demultiplexed elementary stream: {} bytes across {} PES packets",report.elementary_stream_bytes,report.pes_packet_count);
+            println!("Transport packet size: {} bytes",report.packet_size);
+            println!("Continuity errors: {}; transport errors: {}",report.continuity_errors,report.transport_errors);
+            println!("Fragment archive: {}",report.output_zip);
+        }
+        Command::Diagnose{disc_root,playlist,output_dir,truehd_internal_timing,full_truehd_internal_timing,full_audio_timing,decoder_video_validation}=>{
+            let playlist=resolve_playlist_argument(&disc_root,&playlist);
+            let include_truehd_internal_timing = truehd_internal_timing || full_truehd_internal_timing;
+            let report=build_playlist_timing_diagnostics_with_decoder_validation(
+                &disc_root,&playlist,&output_dir,include_truehd_internal_timing,
+                full_truehd_internal_timing,full_audio_timing,decoder_video_validation,
+            ).with_context(||format!("diagnosing playlist {}",playlist.display()))?;
             println!("Playlist: {}",playlist.display());
             println!("PlayItems: {}",report.play_item_count);
-            println!("TrueHD access units: {}",report.truehd_access_unit_count);
-            println!("AC-3 frames: {}",report.ac3_frame_count);
+            match report.video_frame_count {
+                Some(count) => println!("Video frames retained after MPLS IN/OUT trimming (native parser): {count}"),
+                None => println!("Video frames retained after MPLS IN/OUT trimming (native parser): unavailable (incomplete picture timing); {} timestamp-anchored coded pictures counted", report.video_timestamp_anchored_picture_count),
+            }
+            match (report.video_decoder_frame_count, report.video_decoder_validation_status.as_str()) {
+                (Some(count), "match") => println!("FFmpeg decoder cross-check: {count} selected frames (matches native parser)"),
+                (Some(count), "mismatch") => println!("WARNING: FFmpeg decoder counted {count} selected frames; this differs from the native parser count"),
+                (Some(count), _) => println!("FFmpeg decoder counted {count} selected frames; native parser count is incomplete"),
+                (None, "not_requested") => println!("FFmpeg decoder cross-check: not run (use --decoder-video-validation)"),
+                (None, status) => println!("FFmpeg decoder cross-check: unavailable ({status})"),
+            }
+            println!("TrueHD access units extracted before MPLS IN/OUT trimming: {}",report.truehd_access_unit_count);
+            println!("TrueHD access units retained after MPLS IN/OUT trimming: {}",report.truehd_trimmed_access_unit_count);
+            println!("AC-3 frames extracted before MPLS IN/OUT trimming: {}",report.ac3_frame_count);
+            println!("AC-3 frames retained after MPLS IN/OUT trimming: {}",report.ac3_trimmed_frame_count);
             println!("PCM-matching duplicate TrueHD AUs selected for removal: {}",report.duplicate_truehd_aus_removed);
             println!("PCM-matching duplicate AC-3 frames selected for removal: {}",report.duplicate_ac3_frames_removed);
             println!("TrueHD extractor/parse/decode errors: {}/{}/{}",
                 report.truehd_extractor_errors,report.truehd_parse_errors,report.truehd_decode_errors);
+            println!("TrueHD extractor error details: {}", report.truehd_extractor_error_json);
             let prefix_bytes: usize = report.pusi_prefix_play_items.iter()
                 .map(|row| row.leading_unanchored_bytes).sum();
             let prefix_aus: usize = report.pusi_prefix_play_items.iter()
                 .map(|row| row.truehd_access_units_overlapping_prefix).sum();
             let prefix_bytes_before_first_au: usize = report.pusi_prefix_play_items.iter()
                 .filter_map(|row| row.prefix_bytes_before_first_truehd_au).sum();
-            println!("Leading PUSI=0 payload: {} bytes across {} PlayItems; {} TrueHD AUs overlap those prefixes; {} prefix bytes precede the first complete AU",
+            println!("Leading unanchored PUSI=0 payload (no active PES): {} bytes across {} PlayItems; {} TrueHD AUs overlap those prefixes; {} prefix bytes precede the first complete AU",
                 prefix_bytes,
                 report.pusi_prefix_play_items.iter()
                     .filter(|row| row.leading_unanchored_bytes > 0).count(),
                 prefix_aus,
                 prefix_bytes_before_first_au);
+            let continued_pes_bytes: usize = report.pusi_prefix_play_items.iter()
+                .map(|row| row.pes_started_in_previous_play_item_payload_bytes).sum();
+            let continued_pes_packets: usize = report.pusi_prefix_play_items.iter()
+                .map(|row| row.pes_started_in_previous_play_item_payload_packets).sum();
+            println!("PES payload continued from an earlier PlayItem: {} bytes in {} TS payload packets",
+                continued_pes_bytes, continued_pes_packets);
+            println!("Frames crossing PlayItem / physical M2TS boundaries (TrueHD): {} / {}",
+                report.truehd_frame_provenance.frames_crossing_play_item_boundaries,
+                report.truehd_frame_provenance.frames_crossing_physical_m2ts_boundaries);
+            println!("Frames crossing PlayItem / physical M2TS boundaries (AC-3): {} / {}",
+                report.ac3_frame_provenance.frames_crossing_play_item_boundaries,
+                report.ac3_frame_provenance.frames_crossing_physical_m2ts_boundaries);
             println!("Timing reports: {}",output_dir.display());
-            println!("PUSI prefix: {}, {}",report.pusi_prefix_json,report.pusi_prefix_csv);
+            println!("PUSI/PES continuation: {}, {}",report.pusi_prefix_json,report.pusi_prefix_csv);
+            println!("Frame provenance: {}",report.frame_provenance_json);
             println!("Video: {}, {}",report.video_timing_json,report.video_timing_boundaries_csv);
-            println!("Audio: {}, {}",report.audio_timing_json,report.audio_timing_csv);
+            println!("Audio timing summary: {}",report.audio_timing_json);
+            if !report.audio_timing_csv.is_empty() { println!("Full audio timing CSV: {}",report.audio_timing_csv); }
             println!("TrueHD branch: {}, {}",report.truehd_branch_timing_json,report.truehd_branch_timing_csv);
-            println!("TrueHD internal clocks: {}, {}, {}",report.truehd_internal_timing_json,report.truehd_internal_timing_csv,report.truehd_internal_boundaries_csv);
+            if include_truehd_internal_timing {
+                println!("TrueHD internal clocks: {}, {}, {}",report.truehd_internal_timing_json,report.truehd_internal_timing_csv,report.truehd_internal_boundaries_csv);
+                if full_truehd_internal_timing { println!("Full per-AU TrueHD internal timing enabled."); }
+            } else {
+                println!("TrueHD internal-clock reports: omitted (use --truehd-internal-timing or --full-truehd-internal-timing).");
+            }
+            if !full_audio_timing { println!("Full audio timing CSV: omitted (use --full-audio-timing)."); }
             println!("TrueHD PCM boundaries: {}",report.truehd_pcm_boundary_json);
             if !report.ac3_pcm_boundary_json.is_empty() { println!("AC-3 PCM boundaries: {}",report.ac3_pcm_boundary_json); }
             if !report.ac3_branch_timing_json.is_empty() { println!("AC-3 branch timing: {}, {}",report.ac3_branch_timing_json,report.ac3_branch_timing_csv); }
@@ -130,8 +207,13 @@ mod tests {
     use super::*;
     #[test] fn only_two_commands_are_exposed(){
         let help=Cli::try_parse_from(["bd-thd-branch","--help"]).unwrap_err().to_string();
-        for word in ["process","diagnose"] {assert!(help.contains(word));}
+        for word in ["process","diagnose","extract-fragment"] {assert!(help.contains(word));}
         for word in ["analyse","split-clip","inspect","demux","validate-plan"] {assert!(!help.contains(word));}
+    }
+    #[test] fn extract_fragment_requires_play_item_and_output(){
+        let parsed=Cli::try_parse_from(["bd-thd-branch","extract-fragment","/disc","00945","--play-item","1","--output","fragment.zip"]).unwrap();
+        assert!(matches!(parsed.command,Command::ExtractFragment{play_item:1,..}));
+        assert!(Cli::try_parse_from(["bd-thd-branch","extract-fragment","/disc","00945","--output","fragment.zip"]).is_err());
     }
     #[test] fn process_requires_audio_layout(){
         let e=Cli::try_parse_from(["bd-thd-branch","process","/disc","00800","--output-dir","out"]).unwrap_err().to_string();
@@ -153,6 +235,42 @@ mod tests {
     #[test] fn diagnose_command_replaces_generate_timings(){
         let c=Cli::try_parse_from(["bd-thd-branch","diagnose","/disc","00800","--output-dir","diagnostics"]).unwrap();
         assert!(matches!(c.command,Command::Diagnose{..}));
+        let decoder = Cli::try_parse_from(["bd-thd-branch","diagnose","/disc","00800","--output-dir","diagnostics","--decoder-video-validation"]).unwrap();
+        assert!(matches!(decoder.command,Command::Diagnose{decoder_video_validation:true,..}));
         assert!(Cli::try_parse_from(["bd-thd-branch","generate-timings","/disc","00800","--output-dir","diagnostics"]).is_err());
     }
+    #[test]
+    fn expensive_diagnostic_reports_are_opt_in() {
+        let default = Cli::try_parse_from([
+            "bd-thd-branch", "diagnose", "/disc", "00800", "--output-dir", "diagnostics",
+        ]).unwrap();
+        match default.command {
+            Command::Diagnose {
+                truehd_internal_timing,
+                full_truehd_internal_timing,
+                full_audio_timing,
+                ..
+            } => {
+                assert!(!truehd_internal_timing);
+                assert!(!full_truehd_internal_timing);
+                assert!(!full_audio_timing);
+            }
+            _ => panic!("expected diagnose command"),
+        }
+
+        let compact = Cli::try_parse_from([
+            "bd-thd-branch", "diagnose", "/disc", "00800", "--output-dir", "diagnostics",
+            "--truehd-internal-timing",
+        ]).unwrap();
+        assert!(matches!(compact.command, Command::Diagnose { truehd_internal_timing: true, .. }));
+
+        let full = Cli::try_parse_from([
+            "bd-thd-branch", "diagnose", "/disc", "00800", "--output-dir", "diagnostics",
+            "--full-truehd-internal-timing", "--full-audio-timing",
+        ]).unwrap();
+        assert!(matches!(full.command, Command::Diagnose {
+            full_truehd_internal_timing: true, full_audio_timing: true, ..
+        }));
+    }
+
 }

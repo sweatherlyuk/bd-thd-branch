@@ -2,7 +2,7 @@
 
 Reconstruct playlist-level TrueHD and AC-3 audio from an explicitly selected playlist in an accessible, extracted Blu-ray BDMV folder.
 
-The tool does not decrypt discs or circumvent DRM. It preserves compressed audio payloads, removes repeated TrueHD and AC-3 boundary audio when confirmed by decoded PCM, and repairs dependent TrueHD integrity fields when required.
+The tool does not decrypt discs or circumvent DRM. It preserves compressed audio payloads, removes repeated TrueHD and AC-3 boundary audio only when presentation timing and decoded PCM confirm the same content, and repairs dependent TrueHD integrity fields when required.
 
 ## Commands
 
@@ -28,11 +28,43 @@ Processing uses temporary working files internally, which are removed automatica
 bd-thd-branch diagnose /media/mydisc 00800 --output-dir timing-output
 ```
 
-This command analyses the selected playlist without assembling audio output tracks. It generates diagnostic reports only: video picture/PES timing, TrueHD and AC-3 frame timing, TrueHD and AC-3 branch-boundary timing reports, TrueHD decoded PCM reports, AC-3 boundary PCM/CRC reports, TrueHD internal 16-bit clock reports, and combined audio/video boundary reports. It does not create audio streams or Matroska v2 timecode sidecars. The same PCM duplicate-removal decisions are used by `process` and reported here.
+The expensive, high-volume reports are opt-in:
 
+- `--truehd-internal-timing` writes compact TrueHD internal-clock reports containing the first two and final two trimmed AUs from each PlayItem, plus the join calculations. This is the four-AU window used by the PCM and branch-timing boundary reports.
+- `--full-truehd-internal-timing` writes every TrueHD AU's internal-clock metadata. This is a very large and slow diagnostic mode.
+- `--full-audio-timing` writes `audio-timing.csv`, with one row for every trimmed TrueHD AU and AC-3 frame. It can contain millions of rows.
+- `--decoder-video-validation` runs an independent FFmpeg decode for each selected primary-video PID and counts decoded output frames only inside that PlayItem's MPLS IN/OUT interval. This is intentionally opt-in because it performs a second video read/decode and can be slow. FFmpeg is not required for the normal native diagnostics.
+
+The TrueHD internal timing CSV now writes one row per AU. Restart-header details are retained as JSON arrays in dedicated columns, so a major-sync AU with multiple restart headers is no longer rendered as several apparently duplicate rows. These options affect diagnostic output only; they do not affect AU selection or rewrite TrueHD timing fields.
+
+This command analyses the selected playlist without assembling audio output tracks. It generates the existing compact reports: video picture/PES timing, per-PlayItem audio timing summaries, TrueHD and AC-3 branch-boundary timing reports, TrueHD decoded PCM reports, AC-3 boundary PCM/CRC reports, and combined audio/video boundary reports. It does not create audio streams or Matroska v2 timecode sidecars.
+
+Audio diagnostics now run through the same playlist-wide reader, demux, stateful AC-3 scanner, TrueHD extractor/parser/decoder, PTS mapper, IN/OUT trimming, and boundary selector used by `process`. `diagnose` attaches discard sinks and synchronous observers; it does not create per-PlayItem `.source.es`, `.truehd.es`, or `.ac3.es` spools or an audio demux cache. The observer receives the actual keep/drop decisions from the shared selector, rather than recalculating PCM matches in a separate diagnostic implementation. It retains only compact timing metadata and the first/last two trimmed PCM frames per PlayItem. Per-codec diagnostic frame metadata is capped at 500,000 records; the command fails explicitly rather than allowing playlist duration to grow memory use without bound.
+
+Exact PES anchors remain attached to live frame provenance for PTS reconstruction and boundary diagnostics, but are not duplicated into a separate `audio-source-provenance.jsonl` report. Actual dropped-frame decisions remain available from the shared selector and are reflected in the boundary reports. Leading unanchored/PUSI payload accounting is aggregated per PlayItem in the dedicated prefix report. Full per-frame timing remains an explicit opt-in via `--full-audio-timing`, and full TrueHD internal-clock output remains opt-in via `--full-truehd-internal-timing`. `truehd-extractor-errors.json` retains bounded extractor error events and incomplete EOF-tail events, mapping the last complete AU back to its PlayItem/source end when possible. These offsets describe the input frontier and last complete AU, not an asserted exact failing byte. The optional `--full-audio-timing` CSV is assembled from timing rows streamed to a disk-backed metadata scratch file as frames arrive; selection flags are filled from the shared selector decisions. Optional TrueHD internal-clock metadata is streamed to a separate temporary metadata file and only boundary records are retained in memory unless full internal timing is explicitly requested. Both scratch files are automatically removed after processing.
+
+Video timing remains a separate codec-specific analysis, but `diagnose` observes selected primary-video PID packets during the same playlist-wide segmented transport read used for audio. A bounded in-memory packet channel feeds the incremental TS/PES and AVC/HEVC/MPEG-2 picture scanner; it does not create per-PlayItem video transport spools or require a second M2TS read for native timing. The report distinguishes coded-picture access units from confirmed complete video frames. AVC frame structure is established from `frame_mbs_only_flag`; HEVC uses the SPS VUI `field_seq_flag` (and records `frame_field_info_present_flag`) to distinguish frame pictures from field pictures. An interlaced-capable AVC SPS is conservatively left unconfirmed unless the parser can establish the per-picture field structure. The top-level `video_frame_count` is populated only when every PlayItem has complete picture-level PTS coverage and confirmed frame structure. The CLI labels that count as native-parser-derived. With `--decoder-video-validation`, FFmpeg independently decodes each source clip's selected PID and applies a half-open timestamp filter `[IN, OUT)`; per-PlayItem decoded counts and the aggregate match/mismatch status are included in `video-timing.json` and command output. `process` remains audio-only. TrueHD and its AC-3 core are still separated together by the stateful scanner: only complete AC-3 frames passing both CRC regions are removed, while invalid or incomplete candidates remain in the filtered payload for normal TrueHD AU accounting and fail-closed checks. The same PCM duplicate-removal decisions are used by `process` and reported here.
+
+### Extract a targeted TrueHD fragment
+
+When a playlist diagnostic fails and a small source sample is needed, extract only the relevant PlayItem's selected TrueHD PID:
+
+```sh
+bd-thd-branch extract-fragment /media/mydisc 00945 --play-item 1 --output fragment-debug.zip
+```
+
+The command resolves the selected PlayItem's clip and requires exactly one TrueHD PID corroborated between its MPLS audio STN and CLPI ProgramInfo. It demultiplexes that PID directly from the source M2TS (no FFmpeg required) and writes a ZIP containing:
+
+- The first 64 KiB and final 256 KiB of the raw, unmodified elementary-stream payload.
+- The final 351 raw elementary-stream bytes as a separate convenience sample.
+- A separate copy of any leading unanchored payload (also included in the first-64-KiB fragment), plus per-packet source M2TS byte offsets, payload offsets/lengths and elementary-stream coordinate ranges.
+- PES payload boundaries and associated PTS values in elementary-stream byte coordinates.
+- The complete demux report and metadata identifying the playlist, PlayItem, clip, PID, source file, and transport counters.
+
+The command uses a temporary spool and retains only the bounded fragments and metadata in memory. It does not change the diagnose command, create reports during ordinary runs, decode or filter the audio, or modify source files. The final 351 raw bytes are **not** assumed to be identical to the 351 trailing/unclassified bytes reported after AC-3 removal by the mixed splitter; the larger tail fragment and PES map provide the context needed to correlate them. PES offsets are elementary-stream offsets, not source M2TS packet offsets.
 ## TrueHD duplicate-removal strategy
 
-At each supported seamless PlayItem boundary, the processor compares the complete decoded PCM samples of the outgoing final TrueHD AU with the incoming first AU.
+At each supported seamless PlayItem boundary, the processor compares the outgoing final TrueHD AU with the incoming first AU. If their playlist-mapped PTS and durations are equal, they are two views of the same presentation unit; PCM must still match before one view is omitted from assembly. For distinct presentation timestamps, the PCM comparison continues to identify repeated content across the splice.
 
 A pair is considered duplicate content only when PCM is available for both AUs, sample rates and channel layouts agree, sample counts match, relative RMS error is below 0.1%, and correlation is above 0.999.
 
@@ -45,7 +77,7 @@ Retained AU payloads and embedded timing fields are not retimed or rewritten by 
 
 ## AC-3 duplicate-removal strategy
 
-AC-3 frames start selected. At each CC=5 seamless boundary, the processor independently decodes the outgoing final frame and incoming first frame with the native AC-3 decoder, then applies the same PCM comparison thresholds as TrueHD: relative RMS error below 0.1% and Pearson correlation above 0.999. A confirmed duplicate causes the outgoing frame to be dropped and the incoming frame retained. AC-3 has no TrueHD major-sync restriction. CC=6 joins are left unchanged; unsupported/non-seamless connection conditions fail closed.
+AC-3 frames start selected. At each supported CC=5 or CC=6 seamless boundary, the processor independently decodes the outgoing final frame and incoming first frame with the native AC-3 decoder, then applies the same PCM comparison thresholds as TrueHD: relative RMS error below 0.1% and Pearson correlation above 0.999. When mapped PTS and duration identify the same presentation unit, a PCM match causes the outgoing view to be dropped so that the unit is emitted once; for distinct presentation timestamps, a confirmed duplicate also causes the outgoing frame to be dropped and the incoming frame retained. AC-3 has no TrueHD major-sync restriction. Unsupported/non-seamless connection conditions fail closed.
 
 Each AC-3 boundary frame is decoded with a fresh decoder instance. This deliberately removes dependency on the preceding frame's IMDCT overlap history, so the comparison tests the PCM represented by the frame itself. It is not the same as the continuous decoder output around the splice; final assembled AC-3 output is still decoded sequentially for integrity validation.
 
