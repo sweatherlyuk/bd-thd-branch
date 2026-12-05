@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
-use bd_thd_branch::{build_playlist_candidates, build_playlist_timing_diagnostics_with_report_options, extract_truehd_fragment};
+use bd_thd_branch::{build_playlist_candidates, build_playlist_timing_diagnostics_with_decoder_validation, extract_truehd_fragment};
 
 #[derive(Debug, Parser)]
 #[command(name="bd-thd-branch", version, about="Reconstruct TrueHD and AC-3 audio from Blu-ray seamless-branch playlists")]
@@ -44,6 +44,10 @@ enum Command {
         /// Write the all-frame audio-timing.csv (millions of rows on long playlists).
         #[arg(long)]
         full_audio_timing: bool,
+        /// Independently decode each selected primary-video PID with FFmpeg and count
+        /// displayed frames inside the exact MPLS IN/OUT interval (can be slow).
+        #[arg(long)]
+        decoder_video_validation: bool,
     },
     /// Extract small raw fragments and PES timing metadata for one selected TrueHD PlayItem.
     ExtractFragment {
@@ -122,18 +126,25 @@ fn run()->Result<()> {
             println!("Continuity errors: {}; transport errors: {}",report.continuity_errors,report.transport_errors);
             println!("Fragment archive: {}",report.output_zip);
         }
-        Command::Diagnose{disc_root,playlist,output_dir,truehd_internal_timing,full_truehd_internal_timing,full_audio_timing}=>{
+        Command::Diagnose{disc_root,playlist,output_dir,truehd_internal_timing,full_truehd_internal_timing,full_audio_timing,decoder_video_validation}=>{
             let playlist=resolve_playlist_argument(&disc_root,&playlist);
             let include_truehd_internal_timing = truehd_internal_timing || full_truehd_internal_timing;
-            let report=build_playlist_timing_diagnostics_with_report_options(
+            let report=build_playlist_timing_diagnostics_with_decoder_validation(
                 &disc_root,&playlist,&output_dir,include_truehd_internal_timing,
-                full_truehd_internal_timing,full_audio_timing,
+                full_truehd_internal_timing,full_audio_timing,decoder_video_validation,
             ).with_context(||format!("diagnosing playlist {}",playlist.display()))?;
             println!("Playlist: {}",playlist.display());
             println!("PlayItems: {}",report.play_item_count);
             match report.video_frame_count {
-                Some(count) => println!("Video frames retained after MPLS IN/OUT trimming: {count}"),
-                None => println!("Video frames retained after MPLS IN/OUT trimming: unavailable (incomplete picture timing); {} timestamp-anchored pictures counted", report.video_timestamp_anchored_picture_count),
+                Some(count) => println!("Video frames retained after MPLS IN/OUT trimming (native parser): {count}"),
+                None => println!("Video frames retained after MPLS IN/OUT trimming (native parser): unavailable (incomplete picture timing); {} timestamp-anchored coded pictures counted", report.video_timestamp_anchored_picture_count),
+            }
+            match (report.video_decoder_frame_count, report.video_decoder_validation_status.as_str()) {
+                (Some(count), "match") => println!("FFmpeg decoder cross-check: {count} selected frames (matches native parser)"),
+                (Some(count), "mismatch") => println!("WARNING: FFmpeg decoder counted {count} selected frames; this differs from the native parser count"),
+                (Some(count), _) => println!("FFmpeg decoder counted {count} selected frames; native parser count is incomplete"),
+                (None, "not_requested") => println!("FFmpeg decoder cross-check: not run (use --decoder-video-validation)"),
+                (None, status) => println!("FFmpeg decoder cross-check: unavailable ({status})"),
             }
             println!("TrueHD access units extracted before MPLS IN/OUT trimming: {}",report.truehd_access_unit_count);
             println!("TrueHD access units retained after MPLS IN/OUT trimming: {}",report.truehd_trimmed_access_unit_count);
@@ -224,6 +235,8 @@ mod tests {
     #[test] fn diagnose_command_replaces_generate_timings(){
         let c=Cli::try_parse_from(["bd-thd-branch","diagnose","/disc","00800","--output-dir","diagnostics"]).unwrap();
         assert!(matches!(c.command,Command::Diagnose{..}));
+        let decoder = Cli::try_parse_from(["bd-thd-branch","diagnose","/disc","00800","--output-dir","diagnostics","--decoder-video-validation"]).unwrap();
+        assert!(matches!(decoder.command,Command::Diagnose{decoder_video_validation:true,..}));
         assert!(Cli::try_parse_from(["bd-thd-branch","generate-timings","/disc","00800","--output-dir","diagnostics"]).is_err());
     }
     #[test]
