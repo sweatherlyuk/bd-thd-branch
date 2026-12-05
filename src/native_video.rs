@@ -159,7 +159,8 @@ fn avc_vui_timing(bits: &mut Bits) -> Option<CodecTiming> {
     if !fixed { return Some(CodecTiming { provenance: Some("AVC_VUI_timing_non_fixed_cadence".into()), ..CodecTiming::default() }); }
     let (rate, duration) = ratio_timing(num_units, time_scale, 2)?;
     Some(CodecTiming { frame_rate: Some(rate), frame_duration_90khz_subticks: Some(duration),
-        provenance: Some("AVC_SPS_VUI_fixed_frame_rate".into()), fixed_cadence: true, picture_units_are_frames: Some(true) })
+        provenance: Some("AVC_SPS_VUI_fixed_frame_rate".into()), fixed_cadence: true,
+        picture_units_are_frames: Some(true), ..CodecTiming::default() })
 }
 fn avc_sps_timing(data: &[u8], nal: Nal) -> Option<CodecTiming> {
     let mut b = Bits::from_ebsp(&data[nal.payload + 1..nal.end]);
@@ -242,7 +243,8 @@ fn mpeg2_timing(data: &[u8], nals: &[Nal]) -> Option<CodecTiming> {
     let rate_gcd = gcd(u64::from(num), u64::from(den));
     let duration = (90_000i128 * i128::from(den) * 1_568 + i128::from(num)/2) / i128::from(num);
     Some(CodecTiming { frame_rate: Some(format!("{}/{}",u64::from(num)/rate_gcd,u64::from(den)/rate_gcd)),
-        frame_duration_90khz_subticks: i64::try_from(duration).ok(), provenance: Some("MPEG2_sequence_header_and_extension_frame_rate".into()), fixed_cadence: true, picture_units_are_frames: Some(true) })
+        frame_duration_90khz_subticks: i64::try_from(duration).ok(), provenance: Some("MPEG2_sequence_header_and_extension_frame_rate".into()), fixed_cadence: true,
+        picture_units_are_frames: Some(true), ..CodecTiming::default() })
 }
 
 fn hevc_skip_profile_tier_level(b: &mut Bits, max_sub_layers: usize) -> Option<()> {
