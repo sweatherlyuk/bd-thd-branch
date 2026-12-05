@@ -201,7 +201,13 @@ impl PlaylistDiagnosticCapture {
             active_pes_start_items: HashMap::new(),
             truehd_frame_provenance: FrameProvenanceSummary::default(),
             ac3_frame_provenance: FrameProvenanceSummary::default(),
-            item_captures: (0..count).map(|_| PlaylistDiagnosticItemCapture::default()).collect(),
+            item_captures: (0..count).map(|_| PlaylistDiagnosticItemCapture {
+                truehd_extracted_duration: Some(0),
+                ac3_extracted_duration: Some(0),
+                truehd_trimmed_duration: Some(0),
+                ac3_trimmed_duration: Some(0),
+                ..PlaylistDiagnosticItemCapture::default()
+            }).collect(),
             decisions: Vec::new(),
             truehd_decision_count: 0,
             ac3_decision_count: 0,
@@ -3556,6 +3562,7 @@ mod streamed_audio_timing_tests {
             source_offset: 116,
             disposition: FrameDisposition::Dropped,
             major_sync: Some(false),
+            duration_90khz_subticks: Some(100),
             reason: "dropped_outgoing_pcm_duplicate",
         }];
         write_audio_timing_csv_from_stream(&output, &streamed, &decisions).unwrap();
