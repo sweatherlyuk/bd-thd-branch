@@ -1,11 +1,12 @@
 //! Video-frame timing diagnostics for each MPLS PlayItem.
 //!
 //! Native Rust TS/PES demux and AVC/HEVC/MPEG-2 access-unit timing diagnostics.
-//! PES timestamps are kept distinct from picture timestamps; no FFmpeg tools are invoked.
+//! PES timestamps are kept distinct from picture timestamps. An opt-in FFmpeg decoder pass
+//! independently counts displayed frames inside each PlayItem's exact MPLS IN/OUT interval.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{cmp::Reverse, collections::BinaryHeap, io::{BufReader, Read, Write}, path::Path};
+use std::{cmp::Reverse, collections::BinaryHeap, io::{BufReader, Read, Write}, path::Path, process::Command};
 
 const PTS_WRAP_SUBTICKS: i128 = (1i128 << 33) * 1_568;
 
@@ -37,6 +38,8 @@ struct ClipVideoProbe {
     first_selected_picture: Option<TimedVideoUnit>,
     last_selected_picture: Option<TimedVideoUnit>,
     last_source_picture_pts: Option<i64>,
+    decoder_selected_frame_count: Option<u64>,
+    decoder_validation_status: Option<String>,
 }
 
 
@@ -375,6 +378,11 @@ pub struct VideoPlayItemDiagnostic {
     pub selected_timestamp_anchored_access_unit_count: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selected_picture_count: Option<usize>,
+    /// Optional independent decoder output-frame count for this exact MPLS interval.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decoder_selected_frame_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decoder_validation_status: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub first_picture_pts_clip_90khz_subticks: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -438,6 +446,7 @@ pub struct VideoBoundaryDiagnostic {
 pub struct VideoTimingReport {
     pub note: String,
     pub probe: String,
+    pub decoder_validation_requested: bool,
     pub play_items: Vec<VideoPlayItemDiagnostic>,
     pub boundaries: Vec<VideoBoundaryDiagnostic>,
 }
@@ -544,6 +553,51 @@ fn write_access_unit_row(
         au.is_pes_timestamp_anchor)
 }
 
+/// Count frames emitted by FFmpeg for the selected video PID and exact MPLS
+/// interval. FFmpeg normalizes the source's initial timestamp to zero, matching
+/// the clip-relative IN/OUT time domain used by MPLS. This is deliberately opt-in:
+/// a full independent decode can be expensive on long playlists.
+fn decode_selected_video_frames(
+    source_path: &Path,
+    pid: u16,
+    in_time_45khz: u64,
+    out_time_45khz: u64,
+) -> (Option<u64>, Option<String>) {
+    let start = in_time_45khz as f64 / 45_000.0;
+    let end = out_time_45khz as f64 / 45_000.0;
+    if end <= start {
+        return (None, Some("invalid_mpls_interval".to_owned()));
+    }
+    let filter = format!("select=gte(t\\,{start:.9})*lt(t\\,{end:.9})");
+    let map = format!("0:i:0x{pid:04x}");
+    let output = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-xerror", "-nostats",
+            "-progress", "pipe:1", "-i"])
+        .arg(source_path)
+        .args(["-map", &map, "-vf", &filter, "-fps_mode", "passthrough",
+            "-an", "-sn", "-dn", "-f", "null", "-"])
+        .output();
+    let output = match output {
+        Ok(output) => output,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound =>
+            return (None, Some("ffmpeg_not_installed".to_owned())),
+        Err(error) => return (None, Some(format!("ffmpeg_launch_failed: {error}"))),
+    };
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        let detail = detail.trim().chars().take(500).collect::<String>();
+        return (None, Some(format!("ffmpeg_decode_failed: {detail}")));
+    }
+    let count = String::from_utf8_lossy(&output.stdout).lines()
+        .filter_map(|line| line.strip_prefix("frame="))
+        .filter_map(|value| value.trim().parse::<u64>().ok())
+        .last();
+    match count {
+        Some(count) => (Some(count), Some("ffmpeg_decoded_selected_mpls_interval".to_owned())),
+        None => (None, Some("ffmpeg_frame_count_missing".to_owned())),
+    }
+}
+
 fn probe_clip_reader<R: Read>(
     reader: &mut R,
     source_path: &Path,
@@ -551,6 +605,7 @@ fn probe_clip_reader<R: Read>(
     pid: u16,
     coding_type: u8,
     writers: &mut VideoCsvWriters,
+    decoder_video_validation: bool,
 ) -> Result<ClipVideoProbe> {
     use crate::native_video::{StreamingAccessUnitScanner, VideoCodec};
     let codec = match coding_type {
@@ -685,6 +740,11 @@ fn probe_clip_reader<R: Read>(
     let frame_rate = if picture_timing_complete { timeline.frame_rate.clone() } else { None };
     let median_interval = if picture_timing_complete { timeline.median_interval_estimate } else { None };
     let inferred_final_picture_duration = timeline.final_picture_duration_inferred;
+    let (decoder_selected_frame_count, decoder_validation_status) = if decoder_video_validation {
+        decode_selected_video_frames(source_path, pid, item.in_time_45khz, item.out_time_45khz)
+    } else {
+        (None, Some("not_requested".to_owned()))
+    };
 
     Ok(ClipVideoProbe {
         codec_name: Some(match codec {
@@ -713,6 +773,8 @@ fn probe_clip_reader<R: Read>(
         first_selected_picture: timeline.first_selected_picture,
         last_selected_picture: timeline.last_selected_picture,
         last_source_picture_pts: timeline.last_source_picture_pts,
+        decoder_selected_frame_count,
+        decoder_validation_status,
     })
 }
 
@@ -726,7 +788,7 @@ fn probe_clip(
     let file = std::fs::File::open(path)
         .with_context(|| format!("opening video clip {}", path.display()))?;
     let mut reader = BufReader::with_capacity(1024 * 1024, file);
-    probe_clip_reader(&mut reader, path, item, pid, coding_type, writers)
+    probe_clip_reader(&mut reader, path, item, pid, coding_type, writers, false)
 }
 
 fn empty_item(item: &crate::DiscPlayItemReport, pid: Option<u16>, status: &str,
@@ -756,6 +818,8 @@ fn empty_item(item: &crate::DiscPlayItemReport, pid: Option<u16>, status: &str,
         selected_timestamped_video_pes_count: None,
         selected_timestamp_anchored_access_unit_count: None,
         selected_picture_count: None,
+        decoder_selected_frame_count: None,
+        decoder_validation_status: None,
         first_picture_pts_clip_90khz_subticks: None,
         last_picture_pts_clip_90khz_subticks: None,
         first_picture_start_playlist_90khz_subticks: None,
@@ -850,6 +914,8 @@ fn diagnostic_for_item(item: &crate::DiscPlayItemReport, pid: u16, probe: &ClipV
         selected_timestamped_video_pes_count: Some(probe.selected_timestamped_pes_count),
         selected_timestamp_anchored_access_unit_count: Some(probe.selected_picture_count),
         selected_picture_count: if probe.picture_timing_complete { Some(probe.selected_picture_count) } else { None },
+        decoder_selected_frame_count: probe.decoder_selected_frame_count,
+        decoder_validation_status: probe.decoder_validation_status.clone(),
         first_picture_pts_clip_90khz_subticks: first.map(|frame| frame.pts_subticks),
         last_picture_pts_clip_90khz_subticks: last.map(|frame| frame.pts_subticks),
         first_picture_start_playlist_90khz_subticks: first_playlist,
@@ -974,6 +1040,7 @@ pub fn collect_with_csv(
         probe: "streaming native Rust TS/PES demux + incremental AVC/HEVC/MPEG-2 picture-boundary parser; adjacent-picture PTS duration inference".to_owned(),
         play_items: diagnostics,
         boundaries,
+        decoder_validation_requested: false,
     })
 }
 
@@ -1001,6 +1068,7 @@ impl VideoTimingPacketStream {
         items: &[crate::DiscPlayItemReport],
         pes_csv: Option<&Path>,
         access_units_csv: Option<&Path>,
+        decoder_video_validation: bool,
     ) -> Result<Self> {
         let (sender, receiver) = std::sync::mpsc::sync_channel(128);
         let items = items.to_vec();
@@ -1008,7 +1076,7 @@ impl VideoTimingPacketStream {
         let access_units_csv = access_units_csv.map(Path::to_path_buf);
         let worker = std::thread::Builder::new()
             .name("video-timing-stream".to_owned())
-            .spawn(move || collect_from_packet_channel(items, receiver, pes_csv.as_deref(), access_units_csv.as_deref()))
+            .spawn(move || collect_from_packet_channel(items, receiver, pes_csv.as_deref(), access_units_csv.as_deref(), decoder_video_validation))
             .context("starting incremental video timing worker")?;
         Ok(Self { sender, worker })
     }
@@ -1109,6 +1177,7 @@ fn collect_from_packet_channel(
     receiver: std::sync::mpsc::Receiver<VideoPacketMessage>,
     pes_csv: Option<&Path>,
     access_units_csv: Option<&Path>,
+    decoder_video_validation: bool,
 ) -> Result<VideoTimingReport> {
     let mut reader = VideoPacketChannelReader::new(receiver);
     let mut writers = VideoCsvWriters::default();
@@ -1142,7 +1211,7 @@ fn collect_from_packet_channel(
         } else {
             let pid = pids[0];
             let coding_type = coding_types[0];
-            match probe_clip_reader(&mut reader, Path::new(&item.stream_path), item, pid, coding_type, &mut writers) {
+            match probe_clip_reader(&mut reader, Path::new(&item.stream_path), item, pid, coding_type, &mut writers, decoder_video_validation) {
                 Ok(probe) => diagnostic_for_item(item, pid, &probe, playlist_start),
                 Err(error) => {
                     reader.discard_item()?;
@@ -1166,6 +1235,7 @@ fn collect_from_packet_channel(
         probe: "shared-pass selected-video-PID routing + bounded packet channel + incremental TS/PES demux + streaming AVC/HEVC/MPEG-2 picture-boundary parser; adjacent-picture PTS duration inference".to_owned(),
         play_items: diagnostics,
         boundaries,
+        decoder_validation_requested: decoder_video_validation,
     })
 }
 
