@@ -615,6 +615,18 @@ mod tests {
         }
         out
     }
+    fn hex_bytes(hex: &str) -> Vec<u8> {
+        hex.as_bytes().chunks_exact(2).map(|pair| {
+            let digit = |byte: u8| match byte {
+                b'0'..=b'9' => byte - b'0',
+                b'a'..=b'f' => byte - b'a' + 10,
+                b'A'..=b'F' => byte - b'A' + 10,
+                _ => panic!("invalid hex fixture"),
+            };
+            (digit(pair[0]) << 4) | digit(pair[1])
+        }).collect()
+    }
+
     #[test]
     fn bit_reader_skip_supports_fields_wider_than_u64() {
         let mut bits = Bits::from_ebsp(&[0xff; 12].into_iter().chain([0xa5]).collect::<Vec<_>>());
@@ -624,6 +636,52 @@ mod tests {
         let mut bits = Bits::from_ebsp(&[0xff; 11].into_iter().chain([0x5a]).collect::<Vec<_>>());
         bits.skip(88).unwrap();
         assert_eq!(bits.read(8), Some(0x5a));
+    }
+
+    #[test]
+    fn parses_extracted_hevc_disc_sps_variants_as_complete_progressive_frames() {
+        // Actual SPS NALs extracted from the five-PlayItem HEVC regression disc.
+        // PID 0x1015 is 1080p; PID 0x1011 is 2160p.
+        let fixtures = [
+            "00000001420101222000000300900000030000030099a003c08010e4d8d35924f841470f1c0903b0e18361a0842f081210088401006e1a306c341085ca0a021044170b02a0ac28035407080e007d02b4180a8200b858150561401aa038407003e8158a10d35e9e860d7430341b1b8c0d0703a1b1b181a0e432130c8602418101f1f1c1e307426120e0c04304038108200940ff0869af21720482659024120984f09048381d0984e1209072190985c2c120c080f8f8e0f183a130907060218201c0841004a07f286894d082c838e52181702f2c80b80dc06b05f82e03503a06606b06306006a0640e00b20730660c80e405803900ab07707402a81c7ffc12434498e6182620c7290c0b81796405c06e03582fc1701a81d03303583183003503207005903983306407202c01c805583b83a01540e3ffe090a10e9af4f4306ba181a0d8dc6068381d0d8d8c0d072190986430120c080f8f8e0f183a130907060218201c0841004a07f843a6bc85c81209964090482613c24120e0742613848241c86426170b04830203e3e383c60e84c241c1808608070210401281fca1a929a1059071ca4302e05e5901701b80d60bf05c06a0740cc0d60c60c00d40c81c01640e60cc1901c80b007201560ee0e8055038fff82486a498e6182620c7290c0b81796405c06e03582fc1701a81d03303583183003503207005903983306407202c01c805583b83a01540e3ffe090a10e9af4f4306ba181a0d8dc6068381d0d8d8c0d072190986430120c080f8f8e0f183a130907060218201c0841004a07f86a498e6182620c7290c0b81796405c06e03582fc1701a81d03303583183003503207005903983306407202c01c805583b83a01540e3ffe091115c96a5de02d4244026d94000138d0001d4c03e24b909c0004c4b80009897000098970001312e8b8402080",
+            "00000001420101222000000300900000030000030099a001e020021c4d8d35924f841470f1c0903b0e18361a0842f081210088401006e1a306c341085ca0a021044170b02a0ac28035407080e007d02b4180a8200b858150561401aa038407003e8158a10d35e9e860d7430341b1b8c0d0703a1b1b181a0e432130c8602418101f1f1c1e307426120e0c04304038108200940ff0869af21720482659024120984f09048381d0984e1209072190985c2c120c080f8f8e0f183a130907060218201c0841004a07f286894d082c838e52181702f2c80b80dc06b05f82e03503a06606b06306006a0640e00b20730660c80e405803900ab07707402a81c7ffc12434498e6182620c7290c0b81796405c06e03582fc1701a81d03303583183003503207005903983306407202c01c805583b83a01540e3ffe090a10e9af4f4306ba181a0d8dc6068381d0d8d8c0d072190986430120c080f8f8e0f183a130907060218201c0841004a07f843a6bc85c81209964090482613c24120e0742613848241c86426170b04830203e3e383c60e84c241c1808608070210401281fca1a929a1059071ca4302e05e5901701b80d60bf05c06a0740cc0d60c60c00d40c81c01640e60cc1901c80b007201560ee0e8055038fff82486a498e6182620c7290c0b81796405c06e03582fc1701a81d03303583183003503207005903983306407202c01c805583b83a01540e3ffe090a10e9af4f4306ba181a0d8dc6068381d0d8d8c0d072190986430120c080f8f8e0f183a130907060218201c0841004a07f86a498e6182620c7290c0b81796405c06e03582fc1701a81d03303583183003503207005903983306407202c01c805583b83a01540e3ffe091115c96a5de02d4244026d94000138d0001d4c03e028109c00002887fa00001443fd00000510ff400002887fa8b840208",
+        ];
+        for fixture in fixtures {
+            let timing = codec_timing(&hex_bytes(fixture), VideoCodec::Hevc);
+            assert_eq!(timing.frame_rate.as_deref(), Some("24000/1001"));
+            assert_eq!(timing.picture_units_are_frames, Some(true));
+            assert!(timing.picture_structure_provenance.as_deref().unwrap().contains("field_seq_flag=0"));
+            assert!(timing.fixed_cadence);
+        }
+    }
+
+    #[test]
+    fn parses_extracted_avc_disc_sps_as_complete_progressive_frames() {
+        let fixture = "0000000167640029ac1b1a501e0089f9701100000303e90000bb80e260000f05300001c9c3a312e3130000782980000e4e1d18970f8e1852c0";
+        let timing = codec_timing(&hex_bytes(fixture), VideoCodec::Avc);
+        assert_eq!(timing.frame_rate.as_deref(), Some("24000/1001"));
+        assert_eq!(timing.picture_units_are_frames, Some(true));
+        assert_eq!(timing.picture_structure_provenance.as_deref(), Some("AVC_SPS_frame_mbs_only_flag=1_frame_pictures"));
+        assert!(timing.fixed_cadence);
+    }
+
+    #[test]
+    fn hevc_field_sequence_is_explicitly_classified_as_field_pictures() {
+        let mut w = BitWriter::default();
+        w.write(0, 1); // aspect ratio
+        w.write(0, 1); // overscan
+        w.write(0, 1); // video signal
+        w.write(0, 1); // chroma location
+        w.write(0, 1); // neutral chroma
+        w.write(1, 1); // field_seq_flag: field pictures
+        w.write(1, 1); // frame_field_info_present_flag
+        w.write(0, 1); // default display window
+        w.write(0, 1); // vui_timing_info_present_flag
+        let mut bits = Bits::from_ebsp(&w.finish());
+        let timing = hevc_vui_timing(&mut bits).unwrap();
+        assert_eq!(timing.picture_units_are_frames, Some(false));
+        assert_eq!(timing.picture_structure_provenance.as_deref(),
+            Some("HEVC_SPS_VUI_field_seq_flag=1;frame_field_info_present_flag=1"));
     }
 
     #[test]
