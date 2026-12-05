@@ -18,6 +18,15 @@ Diagnostics must scale with the number of PlayItems and meaningful boundary/erro
 
 Detailed all-frame timing is available only when explicitly requested with `--full-audio-timing`. Full TrueHD internal-clock metadata is available only when explicitly requested with `--full-truehd-internal-timing`. These modes may produce large outputs and must not be enabled implicitly by ordinary diagnostics.
 
+## Video frame counts and independent decoder validation
+
+- `video-timing.json` distinguishes whole-clip coded-picture access-unit counts, timestamp-anchored picture counts, and the selected complete-frame count for each PlayItem.
+- A PlayItem's `selected_video_frame_count` is populated only when every detected picture access unit has a valid PES PTS anchor in the analysed clip, the PTS sequence is strictly increasing within the bounded reorder window, and SPS syntax confirms that each coded picture is a complete frame.
+- AVC frame structure is established from SPS `frame_mbs_only_flag`. When that flag is zero, the sequence may contain frame or field pictures; this implementation does not guess from the SPS alone and leaves complete-frame counts unavailable.
+- HEVC frame/field structure is established from SPS VUI `field_seq_flag`; `frame_field_info_present_flag` is also recorded as supporting syntax provenance. A field sequence is explicitly classified as field pictures, not silently counted as full frames. An absent VUI leaves structure unconfirmed.
+- The playlist-level `video_frame_count` is the sum of confirmed selected frames and is absent if any PlayItem is incomplete or unconfirmed. The CLI reports the number of timestamp-anchored coded pictures separately when a complete frame count cannot be established.
+- `--decoder-video-validation` optionally invokes FFmpeg for each PlayItem's primary-video PID and counts decoded output frames whose clip-relative presentation timestamps fall in the exact half-open MPLS interval `[IN, OUT)`. The per-PlayItem decoder count and status are stored in `video-timing.json`; the playlist report and CLI show the aggregate count and whether it matches the native parser. This performs an additional source read and decode, so it is opt-in. FFmpeg is not required for normal diagnostics.
+
 ## Guardrails
 
 - The shared streaming selector remains authoritative. Diagnostics must consume its decisions and must never run an independent keep/drop algorithm.
@@ -34,7 +43,7 @@ Detailed all-frame timing is available only when explicitly requested with `--fu
 - These counts come from the frame's actual source spans, not from PTS/duration overlap with an MPLS IN/OUT boundary. The latter remains a separate timing concept.
 - `pusi-prefix.json` distinguishes leading unanchored payload (no active PES in the current PlayItem) from payload belonging to a PES that began in an earlier PlayItem. A zero leading-prefix count does not mean that no PES or codec frame crosses a PlayItem boundary.
 - Video access-unit records do not yet carry complete physical source spans, so `frame-provenance.json` explicitly marks video cross-boundary frame counts as not measured rather than inferring them from per-PlayItem timing.
-- The console summary labels extracted frame counts separately from counts that survive MPLS IN/OUT trimming.
+- The console summary labels the native-parser confirmed video-frame count after MPLS IN/OUT trimming separately from timestamp-anchored coded-picture access units. When decoder validation is requested, it also reports the FFmpeg decoded-frame count and match/mismatch status.
 
 ## Streaming continuity accounting
 
