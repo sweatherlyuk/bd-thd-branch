@@ -2669,8 +2669,12 @@ pub struct PlaylistTimingReport {
     pub pusi_prefix_json: String,
     pub pusi_prefix_csv: String,
     pub frame_provenance_json: String,
-    /// Complete MPLS-trimmed video frame count; absent if any PlayItem lacks complete picture timing.
+    /// Complete MPLS-trimmed native-parser frame count; absent if picture timing is incomplete.
     pub video_frame_count: Option<usize>,
+    /// Optional independent FFmpeg decoder count across the selected MPLS intervals.
+    pub video_decoder_frame_count: Option<usize>,
+    /// not_requested, match, mismatch, ffmpeg_not_installed, or decoder_validation_incomplete.
+    pub video_decoder_validation_status: String,
     /// Coded-picture access units with exact PES PTS anchors inside MPLS IN/OUT ranges.
     pub video_timestamp_anchored_picture_count: usize,
     pub video_timing_json: String,
@@ -2726,6 +2730,23 @@ pub fn build_playlist_timing_diagnostics_with_report_options(
     include_truehd_internal_timing: bool,
     full_truehd_internal_timing: bool,
     full_audio_timing: bool,
+) -> Result<PlaylistTimingReport> {
+    build_playlist_timing_diagnostics_with_decoder_validation(
+        disc_root, playlist, output_dir, include_truehd_internal_timing,
+        full_truehd_internal_timing, full_audio_timing, false,
+    )
+}
+
+/// Collect diagnostics with optional independent FFmpeg decoding of each
+/// selected primary-video PID over its exact MPLS IN/OUT interval.
+pub fn build_playlist_timing_diagnostics_with_decoder_validation(
+    disc_root: &Path,
+    playlist: &Path,
+    output_dir: &Path,
+    include_truehd_internal_timing: bool,
+    full_truehd_internal_timing: bool,
+    full_audio_timing: bool,
+    decoder_video_validation: bool,
 ) -> Result<PlaylistTimingReport> {
     let scan = scan_disc_folder(disc_root, playlist)?;
     fs::create_dir_all(output_dir)
