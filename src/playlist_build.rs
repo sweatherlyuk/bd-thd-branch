@@ -1097,11 +1097,11 @@ mod playlist_diagnostic_capture_tests {
     #[test]
     fn boundary_capture_starts_at_latest_outgoing_major_sync_and_caps_incoming_to_four_aus() {
         let mut capture = TrueHdBoundaryRawCapture::new(2, 3);
-        capture.observe_outgoing_context(&boundary_test_frame(2, false, 1), 0, 0, 0, 500, 1_000).unwrap();
-        capture.observe_outgoing_context(&boundary_test_frame(2, true, 2), 1, 10, 100, 500, 1_000).unwrap();
-        capture.observe_outgoing_context(&boundary_test_frame(2, false, 3), 2, 20, 200, 500, 1_000).unwrap();
-        capture.observe_outgoing_context(&boundary_test_frame(2, true, 4), 3, 30, 400, 500, 1_000).unwrap();
-        capture.observe_outgoing_context(&boundary_test_frame(2, false, 5), 4, 40, 600, 500, 1_000).unwrap();
+        capture.observe_outgoing_context(&boundary_test_frame(2, false, 1), 0, 0, 100_000, 200, 1_000).unwrap();
+        capture.observe_outgoing_context(&boundary_test_frame(2, true, 2), 1, 10, 200_000, 200, 1_000).unwrap();
+        capture.observe_outgoing_context(&boundary_test_frame(2, false, 3), 2, 20, 300_000, 200, 1_000).unwrap();
+        capture.observe_outgoing_context(&boundary_test_frame(2, true, 4), 3, 30, 400_000, 200, 1_000).unwrap();
+        capture.observe_outgoing_context(&boundary_test_frame(2, false, 5), 4, 40, 600_000, 200, 1_000).unwrap();
         for byte in 6..=10 {
             capture.observe_incoming_trimmed(&boundary_test_frame(3, false, byte),
                 usize::from(byte), usize::from(byte) * 10, i64::from(byte) * 100).unwrap();
