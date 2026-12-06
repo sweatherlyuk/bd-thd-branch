@@ -782,8 +782,13 @@ mod tests {
             index: 1, clip_id: "00001".to_owned(), in_time_45khz: 100,
             out_time_45khz: 500, connection_condition: 5,
             stream_path: String::new(), stream_exists: true, stream_bytes: None,
-            clpi_path: String::new(), clpi_exists: true, matched_truehd_pids: vec![],
-            playlist_primary_video_pids: vec![], playlist_primary_video_coding_types: vec![],
+            clpi_path: String::new(), clpi_exists: true, clpi_bytes: None,
+            clpi_program_count: None, playlist_truehd_pids: vec![], clpi_truehd_pids: vec![],
+            matched_truehd_pids: vec![], playlist_primary_video_pids: vec![],
+            playlist_primary_video_coding_types: vec![], atc_start_spn: None,
+            stc_start_spn: None, stc_end_spn: None, stc_presentation_range_45khz: None,
+            ep_map_pids: vec![], ep_map_streams: vec![], truehd_ep_lookups: vec![],
+            ep_map_error: None, clpi_error: None,
         };
         let scale = 2 * crate::PTS_SUBTICKS_PER_TICK;
         let mut capture = TrueHdInternalTimingCapture::new(1);
