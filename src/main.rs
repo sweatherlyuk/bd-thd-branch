@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
-use bd_thd_branch::{build_playlist_candidates, build_playlist_timing_diagnostics_with_decoder_validation, extract_truehd_fragment};
+use bd_thd_branch::{build_playlist_candidates, build_playlist_timing_diagnostics_with_boundary_capture, extract_truehd_fragment};
 
 #[derive(Debug, Parser)]
 #[command(name="bd-thd-branch", version, about="Reconstruct TrueHD and AC-3 audio from Blu-ray seamless-branch playlists")]
@@ -48,6 +48,9 @@ enum Command {
         /// displayed frames inside the exact MPLS IN/OUT interval (can be slow).
         #[arg(long)]
         decoder_video_validation: bool,
+        /// Export AU-aligned raw TrueHD data for one join (outgoing PlayItem number).
+        #[arg(long)]
+        truehd_boundary_capture: Option<usize>,
     },
     /// Extract small raw fragments and PES timing metadata for one selected TrueHD PlayItem.
     ExtractFragment {
@@ -146,12 +149,12 @@ fn run()->Result<()> {
             println!("Continuity errors: {}; transport errors: {}",report.continuity_errors,report.transport_errors);
             println!("Fragment archive: {}",report.output_zip);
         }
-        Command::Diagnose{disc_root,playlist,output_dir,truehd_internal_timing,full_truehd_internal_timing,full_audio_timing,decoder_video_validation}=>{
+        Command::Diagnose{disc_root,playlist,output_dir,truehd_internal_timing,full_truehd_internal_timing,full_audio_timing,decoder_video_validation,truehd_boundary_capture}=>{
             let playlist=resolve_playlist_argument(&disc_root,&playlist);
             let include_truehd_internal_timing = truehd_internal_timing || full_truehd_internal_timing;
-            let report=build_playlist_timing_diagnostics_with_decoder_validation(
+            let report=build_playlist_timing_diagnostics_with_boundary_capture(
                 &disc_root,&playlist,&output_dir,include_truehd_internal_timing,
-                full_truehd_internal_timing,full_audio_timing,decoder_video_validation,
+                full_truehd_internal_timing,full_audio_timing,decoder_video_validation,truehd_boundary_capture,
             ).with_context(||format!("diagnosing playlist {}",playlist.display()))?;
             println!("Playlist: {}",playlist.display());
             println!("PlayItems: {}",report.play_item_count);
