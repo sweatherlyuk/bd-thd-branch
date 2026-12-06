@@ -1,0 +1,971 @@
+//! Bounded, playlist-order boundary selection for live compressed frames.
+//!
+//! One frame per codec is retained: the latest frame from the current PlayItem.
+//! When the next PlayItem's first frame arrives, the pair is evaluated and the
+//! outgoing frame is either emitted or dropped. PTS is diagnostic/timeline
+//! metadata only; it is not a prerequisite for PCM-confirmed boundary removal.
+
+use anyhow::{ensure, Context, Result};
+use std::{collections::HashMap, io::Write};
+
+use crate::{
+    Ac3Candidate, FrameProvenance, TrueHdAccessUnit,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamCodec {
+    TrueHd,
+    Ac3,
+}
+
+/// Interleaved sample-major PCM used only for the boundary comparison. The
+/// vector is compact frame evidence, not a retained decoder history.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PcmFrame {
+    pub sample_rate_hz: u32,
+    pub channel_count: usize,
+    pub samples: Vec<f64>,
+}
+
+impl PcmFrame {
+    pub fn from_truehd(
+        samples: &[[i32; 16]],
+        sample_rate_hz: u32,
+        channel_count: usize,
+    ) -> Result<Self> {
+        ensure!(channel_count > 0 && channel_count <= 16,
+            "TrueHD PCM channel count must be in 1..=16");
+        let mut output = Vec::with_capacity(samples.len() * channel_count);
+        for sample in samples {
+            output.extend(sample[..channel_count].iter().map(|value| *value as f64));
+        }
+        Ok(Self { sample_rate_hz, channel_count, samples: output })
+    }
+
+    pub fn from_planar_f32(
+        channels: &[Vec<f32>],
+        sample_rate_hz: u32,
+    ) -> Result<Self> {
+        ensure!(!channels.is_empty(), "PCM frame has no channels");
+        let sample_count = channels[0].len();
+        ensure!(sample_count > 0 && channels.iter().all(|channel| channel.len() == sample_count),
+            "PCM channels must have equal, nonzero sample counts");
+        let mut samples = Vec::with_capacity(sample_count * channels.len());
+        for sample_index in 0..sample_count {
+            for channel in channels {
+                samples.push(channel[sample_index] as f64);
+            }
+        }
+        Ok(Self { sample_rate_hz, channel_count: channels.len(), samples })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StreamFrame {
+    pub codec: StreamCodec,
+    pub play_item_index: usize,
+    pub clip_id: String,
+    /// Connection condition belonging to this frame's PlayItem.
+    pub connection_condition: Option<u8>,
+    pub source_offset: u64,
+    pub pts_90khz_subticks: Option<i64>,
+    pub duration_90khz_subticks: Option<i64>,
+    /// TrueHD only. Unknown remains None and therefore cannot authorise a drop.
+    /// TrueHD AU input clock copied from the parsed syntax; absent for AC-3.
+    pub truehd_filtered_offset: Option<usize>,
+    pub truehd_initial_timestamp_prefix: bool,
+    pub truehd_input_timing_16: Option<u16>,
+    pub truehd_restart_output_timings: Vec<crate::audio_split::TrueHdRestartTiming>,
+    pub parser_branch_advance_samples: Option<usize>,
+    pub parser_branch_valid: Option<bool>,
+    pub parser_branch_failed_conditions: Vec<String>,
+    pub ac3_header: Option<crate::audio_split::Ac3FrameHeader>,
+    pub ac3_frame_complete: Option<bool>,
+    pub ac3_crc1_valid: Option<bool>,
+    pub ac3_crc2_valid: Option<bool>,
+    pub major_sync: Option<bool>,
+    pub pcm: Option<PcmFrame>,
+    pub pcm_decode_error: Option<String>,
+    pub provenance: FrameProvenance,
+    /// Copied only for the one pending boundary frame; emitted bytes are released.
+    pub compressed_bytes: Vec<u8>,
+}
+
+fn validate_frame_provenance(provenance: &FrameProvenance, byte_len: usize, play_item_index: usize) -> Result<()> {
+    ensure!(
+        provenance.elementary_end.checked_sub(provenance.elementary_start) == Some(byte_len as u64),
+        "frame provenance byte range does not match compressed payload length"
+    );
+    if let Some(source_item) = provenance.physical_sources.first()
+        .and_then(|span| span.play_item_index)
+    {
+        ensure!(source_item == play_item_index,
+            "frame PlayItem identity does not match its first physical source span");
+    }
+    if !provenance.physical_sources.is_empty() {
+        let mut covered_until = provenance.elementary_start;
+        for span in &provenance.physical_sources {
+            ensure!(span.elementary_start == covered_until,
+                "physical frame provenance has a gap or overlap at byte {covered_until}");
+            ensure!(span.elementary_end > span.elementary_start
+                && span.source_byte_end.checked_sub(span.source_byte_start)
+                    == Some(span.elementary_end - span.elementary_start),
+                "physical frame provenance has an invalid byte range");
+            covered_until = span.elementary_end;
+        }
+        ensure!(covered_until == provenance.elementary_end,
+            "physical frame provenance does not cover the complete compressed frame");
+    }
+    Ok(())
+}
+
+impl StreamFrame {
+    pub fn from_truehd(
+        au: TrueHdAccessUnit<'_>,
+        provenance: FrameProvenance,
+        play_item_index: usize,
+        clip_id: impl Into<String>,
+        connection_condition: Option<u8>,
+        pts_90khz_subticks: Option<i64>,
+    ) -> Result<Self> {
+        validate_frame_provenance(&provenance, au.bytes.len(), play_item_index)?;
+        let pcm = match (au.pcm_samples, au.sample_rate_hz, au.channel_count) {
+            (Some(samples), Some(rate), Some(channels)) =>
+                Some(PcmFrame::from_truehd(samples, rate, channels)?),
+            _ => None,
+        };
+        let duration = match (au.decoded_samples, au.sample_rate_hz) {
+            (Some(samples), Some(rate)) =>
+                Some(crate::frame_duration_90khz_subticks(samples as u32, rate)?),
+            _ => None,
+        };
+        Ok(Self {
+            codec: StreamCodec::TrueHd,
+            play_item_index,
+            clip_id: clip_id.into(),
+            connection_condition,
+            source_offset: provenance.elementary_start,
+            pts_90khz_subticks,
+            duration_90khz_subticks: duration,
+            truehd_filtered_offset: Some(au.offset),
+            truehd_initial_timestamp_prefix: au.initial_timestamp_prefix,
+            truehd_input_timing_16: au.input_timing_16,
+            truehd_restart_output_timings: au.restart_output_timings,
+            parser_branch_advance_samples: au.parser_branch_advance_samples,
+            parser_branch_valid: au.parser_branch_valid,
+            parser_branch_failed_conditions: au.parser_branch_failed_conditions,
+            ac3_header: None,
+            ac3_frame_complete: None,
+            ac3_crc1_valid: None,
+            ac3_crc2_valid: None,
+            major_sync: Some(au.major_sync),
+            pcm,
+            pcm_decode_error: None,
+            provenance,
+            compressed_bytes: au.bytes.to_vec(),
+        })
+    }
+
+    pub fn from_ac3(
+        candidate: &Ac3Candidate,
+        bytes: &[u8],
+        provenance: FrameProvenance,
+        play_item_index: usize,
+        clip_id: impl Into<String>,
+        connection_condition: Option<u8>,
+        pts_90khz_subticks: Option<i64>,
+        pcm: Option<PcmFrame>,
+    ) -> Result<Self> {
+        validate_frame_provenance(&provenance, bytes.len(), play_item_index)?;
+        ensure!(candidate.crc_valid(), "cannot queue an AC-3 frame without both valid CRC regions");
+        ensure!(candidate.header.frame_size_bytes == bytes.len(),
+            "AC-3 frame byte count does not match its parsed syncframe size");
+        let duration = crate::frame_duration_90khz_subticks(
+            candidate.header.samples_per_frame as u32,
+            candidate.header.sample_rate_hz,
+        )?;
+        Ok(Self {
+            codec: StreamCodec::Ac3,
+            play_item_index,
+            clip_id: clip_id.into(),
+            connection_condition,
+            source_offset: provenance.elementary_start,
+            pts_90khz_subticks,
+            duration_90khz_subticks: Some(duration),
+            truehd_filtered_offset: None,
+            truehd_initial_timestamp_prefix: false,
+            truehd_input_timing_16: None,
+            truehd_restart_output_timings: Vec::new(),
+            parser_branch_advance_samples: None,
+            parser_branch_valid: None,
+            parser_branch_failed_conditions: Vec::new(),
+            ac3_header: Some(candidate.header),
+            ac3_frame_complete: Some(candidate.complete),
+            ac3_crc1_valid: candidate.crc1_valid,
+            ac3_crc2_valid: candidate.crc2_valid,
+            major_sync: None,
+            pcm,
+            pcm_decode_error: None,
+            provenance,
+            compressed_bytes: bytes.to_vec(),
+        })
+    }
+
+    /// Decode this CRC-valid frame with a fresh decoder, matching the existing
+    /// boundary-analysis semantics. Decode failures remain diagnostic evidence
+    /// and disable duplicate removal for this frame rather than aborting output.
+    pub fn from_ac3_with_native_pcm(
+        candidate: &Ac3Candidate,
+        bytes: &[u8],
+        provenance: FrameProvenance,
+        play_item_index: usize,
+        clip_id: impl Into<String>,
+        connection_condition: Option<u8>,
+        pts_90khz_subticks: Option<i64>,
+    ) -> Result<Self> {
+        let (pcm, decode_error) = match filmcraft_ac3::Decoder::new().decode(bytes) {
+            Ok(decoded) => match PcmFrame::from_planar_f32(
+                &decoded.channels, candidate.header.sample_rate_hz,
+            ) {
+                Ok(pcm) => (Some(pcm), None),
+                Err(error) => (None, Some(error.to_string())),
+            },
+            Err(error) => (None, Some(error.to_string())),
+        };
+        let mut frame = Self::from_ac3(
+            candidate, bytes, provenance, play_item_index, clip_id,
+            connection_condition, pts_90khz_subticks, pcm,
+        )?;
+        frame.pcm_decode_error = decode_error;
+        Ok(frame)
+    }
+}
+
+/// MPLS timing information for one PlayItem. Indices use the same identity
+/// carried by SegmentedSource/FrameProvenance (normally one-based MPLS indices).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlayItemTiming {
+    pub play_item_index: usize,
+    pub in_time_45khz: u64,
+    pub out_time_45khz: u64,
+}
+
+/// Converts exact clip-local PES PTS anchors into concatenated playlist time and
+/// propagates frame durations only while the timing chain remains trustworthy.
+pub struct PlaylistPtsMapper {
+    timings: Vec<PlayItemTiming>,
+    playlist_bases: Vec<i128>,
+    positions: HashMap<usize, usize>,
+    next_playlist_pts: Option<i64>,
+    last_play_item: Option<usize>,
+}
+
+impl PlaylistPtsMapper {
+    pub fn new(timings: Vec<PlayItemTiming>) -> Result<Self> {
+        ensure!(!timings.is_empty(), "playlist PTS mapper needs at least one PlayItem");
+        let mut playlist_bases = Vec::with_capacity(timings.len());
+        let mut positions = HashMap::with_capacity(timings.len());
+        let mut base = 0i128;
+        let mut previous_index = None;
+        let scale = i128::from(crate::PTS_SUBTICKS_PER_TICK);
+        for timing in &timings {
+            ensure!(timing.out_time_45khz > timing.in_time_45khz,
+                "PlayItem {} has a non-positive IN/OUT duration", timing.play_item_index);
+            if let Some(previous) = previous_index {
+                ensure!(timing.play_item_index > previous,
+                    "playlist timing PlayItem indices must be strictly increasing");
+            }
+            positions.insert(timing.play_item_index, playlist_bases.len());
+            playlist_bases.push(base);
+            base += i128::from(timing.out_time_45khz - timing.in_time_45khz) * 2 * scale;
+            previous_index = Some(timing.play_item_index);
+        }
+        Ok(Self {
+            timings,
+            playlist_bases,
+            positions,
+            next_playlist_pts: None,
+            last_play_item: None,
+        })
+    }
+
+    pub fn map_frame(
+        &mut self,
+        play_item_index: usize,
+        duration_90khz_subticks: Option<i64>,
+        provenance: &FrameProvenance,
+    ) -> Result<Option<i64>> {
+        self.map_frame_with_initial_prefix(
+            play_item_index, duration_90khz_subticks, provenance, false,
+        )
+    }
+
+    pub fn map_frame_with_initial_prefix(
+        &mut self,
+        play_item_index: usize,
+        duration_90khz_subticks: Option<i64>,
+        provenance: &FrameProvenance,
+        initial_timestamp_prefix: bool,
+    ) -> Result<Option<i64>> {
+        let position = *self.positions.get(&play_item_index)
+            .context("frame references a PlayItem absent from the playlist timing map")?;
+        if let Some(previous) = self.last_play_item {
+            ensure!(play_item_index >= previous,
+                "playlist PTS mapping moved backwards from PlayItem {previous} to {play_item_index}");
+            if play_item_index > previous + 1 {
+                self.next_playlist_pts = None;
+            }
+        }
+
+        let timing = self.timings[position];
+        let scale = i128::from(crate::PTS_SUBTICKS_PER_TICK);
+        let prefix_anchor = initial_timestamp_prefix.then(|| {
+            provenance.initial_timestamp_prefix_anchor.as_ref()
+                .and_then(|anchor| anchor.pts_unwrapped_90khz)
+        }).flatten();
+        let exact_anchor = prefix_anchor.or_else(|| provenance.exact_pes_start_anchor()
+            .and_then(|anchor| anchor.pts_unwrapped_90khz));
+        let mapped = if let Some(clip_pts_90khz) = exact_anchor {
+            let clip_pts = i128::from(clip_pts_90khz) * scale;
+            let in_pts = i128::from(timing.in_time_45khz) * 2 * scale;
+            let playlist_pts = self.playlist_bases[position] + clip_pts - in_pts;
+            Some(i64::try_from(playlist_pts)
+                .context("exact PES anchor mapped outside playlist PTS range")?)
+        } else {
+            self.next_playlist_pts
+        };
+
+        self.next_playlist_pts = match (mapped, duration_90khz_subticks) {
+            (Some(pts), Some(duration)) => {
+                ensure!(duration > 0, "frame duration must be positive for PTS propagation");
+                Some(pts.checked_add(duration)
+                    .context("propagated playlist PTS overflow")?)
+            }
+            _ => None,
+        };
+        self.last_play_item = Some(play_item_index);
+        Ok(mapped)
+    }
+
+    pub fn reset(&mut self) {
+        self.next_playlist_pts = None;
+        self.last_play_item = None;
+    }
+}
+
+impl StreamFrame {
+    /// Assign playlist-relative PTS from an exact PES-start anchor or the
+    /// immediately preceding frame's known duration. Missing evidence remains
+    /// None and therefore cannot trigger boundary duplicate removal.
+    pub fn assign_playlist_pts(&mut self, mapper: &mut PlaylistPtsMapper) -> Result<()> {
+        self.pts_90khz_subticks = mapper.map_frame_with_initial_prefix(
+            self.play_item_index,
+            self.duration_90khz_subticks,
+            &self.provenance,
+            self.truehd_initial_timestamp_prefix,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameDisposition {
+    Kept,
+    Dropped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct FrameSelectionDecision {
+    pub codec: StreamCodec,
+    pub play_item_index: usize,
+    pub source_offset: u64,
+    pub disposition: FrameDisposition,
+    /// TrueHD sync classification used as a removal-safety gate; absent for AC-3.
+    pub major_sync: Option<bool>,
+    pub duration_90khz_subticks: Option<i64>,
+    pub reason: &'static str,
+}
+
+fn pcm_duplicate_match(a: &PcmFrame, b: &PcmFrame) -> bool {
+    if a.sample_rate_hz != b.sample_rate_hz
+        || a.channel_count == 0
+        || a.channel_count != b.channel_count
+        || a.samples.is_empty()
+        || a.samples.len() != b.samples.len()
+        || a.samples.len() % a.channel_count != 0
+    {
+        return false;
+    }
+    let n = a.samples.len() as f64;
+    let mean_a = a.samples.iter().sum::<f64>() / n;
+    let mean_b = b.samples.iter().sum::<f64>() / n;
+    let mut diff_sq = 0.0;
+    let mut energy_a = 0.0;
+    let mut covariance = 0.0;
+    let mut variance_a = 0.0;
+    let mut variance_b = 0.0;
+    for (&left, &right) in a.samples.iter().zip(&b.samples) {
+        let difference = left - right;
+        let centred_a = left - mean_a;
+        let centred_b = right - mean_b;
+        diff_sq += difference * difference;
+        energy_a += left * left;
+        covariance += centred_a * centred_b;
+        variance_a += centred_a * centred_a;
+        variance_b += centred_b * centred_b;
+    }
+    if energy_a == 0.0 || variance_a == 0.0 || variance_b == 0.0 {
+        return false;
+    }
+    let relative_rms = (diff_sq / n).sqrt() / (energy_a / n).sqrt();
+    let correlation = covariance / (variance_a * variance_b).sqrt();
+    relative_rms.is_finite() && correlation.is_finite()
+        && relative_rms < 0.001 && correlation > 0.999
+}
+
+/// One-frame look-behind selector. Feed frames in existing PlayItem/frame order;
+/// it never sorts by PTS. The emit callback receives selected compressed frames
+/// in exactly that order.
+pub struct BoundaryFrameQueue {
+    codec: StreamCodec,
+    current_play_item: Option<usize>,
+    pending: Option<StreamFrame>,
+    max_pending_frames: usize,
+}
+
+impl BoundaryFrameQueue {
+    pub fn new(codec: StreamCodec) -> Self {
+        Self { codec, current_play_item: None, pending: None, max_pending_frames: 0 }
+    }
+
+    pub fn pending_frame_count(&self) -> usize {
+        usize::from(self.pending.is_some())
+    }
+
+    pub fn pending_payload_bytes(&self) -> usize {
+        self.pending.as_ref().map(|frame| frame.compressed_bytes.len()).unwrap_or(0)
+    }
+
+    pub fn max_pending_frames_observed(&self) -> usize {
+        self.max_pending_frames
+    }
+
+    /// Feed one completed frame. Any frame that is no longer a boundary
+    /// candidate is emitted immediately. At a PlayItem transition, compare only
+    /// the outgoing final frame with the incoming first frame.
+    pub fn push<F>(
+        &mut self,
+        frame: StreamFrame,
+        mut emit: F,
+    ) -> Result<Vec<FrameSelectionDecision>>
+    where
+        F: FnMut(StreamFrame) -> Result<()>,
+    {
+        ensure!(frame.codec == self.codec, "frame codec does not match boundary queue");
+        let mut decisions = Vec::new();
+
+        match self.current_play_item {
+            None => {
+                self.current_play_item = Some(frame.play_item_index);
+                self.pending = Some(frame);
+            }
+            Some(current) if frame.play_item_index == current => {
+                if let Some(previous) = self.pending.take() {
+                    decisions.push(decision(&previous, FrameDisposition::Kept, "not_the_outgoing_boundary_frame"));
+                    emit(previous)?;
+                }
+                self.pending = Some(frame);
+            }
+            Some(current) => {
+                let incoming_item = frame.play_item_index;
+                ensure!(incoming_item > current,
+                    "streamed PlayItem order moved backwards from {current} to {incoming_item}");
+                let adjacent = incoming_item == current + 1;
+                if let Some(outgoing) = self.pending.take() {
+                    // The legacy playlist builder applied PCM duplicate
+                    // selection only for MPLS connection condition 5. PTS and
+                    // duration are deliberately not gates: the compared frames
+                    // are already constrained to the outgoing last frame and
+                    // incoming first frame of adjacent PlayItems.
+                    let boundary_condition = frame.connection_condition == Some(5);
+                    let duplicate = adjacent && boundary_condition
+                        && outgoing.pcm.as_ref().zip(frame.pcm.as_ref())
+                            .is_some_and(|(a, b)| pcm_duplicate_match(a, b));
+
+                    let (drop_outgoing, drop_incoming, reason) = if !adjacent {
+                        (false, false, "non_adjacent_playitem_boundary")
+                    } else if !boundary_condition {
+                        (false, false, "unsupported_or_unknown_connection_condition")
+                    } else if !duplicate {
+                        (false, false, "pcm_duplicate_not_confirmed")
+                    } else {
+                        match self.codec {
+                            StreamCodec::Ac3 => (true, false, "dropped_outgoing_pcm_duplicate"),
+                            StreamCodec::TrueHd => match (outgoing.major_sync, frame.major_sync) {
+                                (Some(false), _) => (true, false, "dropped_outgoing_pcm_duplicate"),
+                                (Some(true), Some(false)) => (false, true, "dropped_incoming_pcm_duplicate"),
+                                _ => (false, false, "retain_both_major_sync_or_unknown"),
+                            },
+                        }
+                    };
+
+                    if drop_outgoing {
+                        decisions.push(decision(&outgoing, FrameDisposition::Dropped, reason));
+                    } else {
+                        decisions.push(decision(&outgoing, FrameDisposition::Kept, reason));
+                        emit(outgoing)?;
+                    }
+                    if drop_incoming {
+                        decisions.push(decision(&frame, FrameDisposition::Dropped, reason));
+                    } else {
+                        self.pending = Some(frame);
+                    }
+                } else {
+                    self.pending = Some(frame);
+                }
+                self.current_play_item = Some(incoming_item);
+            }
+        }
+        self.max_pending_frames = self.max_pending_frames.max(self.pending_frame_count());
+        ensure!(self.pending_frame_count() <= 1, "boundary queue exceeded its one-frame bound");
+        Ok(decisions)
+    }
+
+    /// Flush the final undecided frame at logical playlist EOF.
+    pub fn finish<F>(&mut self, mut emit: F) -> Result<Option<FrameSelectionDecision>>
+    where
+        F: FnMut(StreamFrame) -> Result<()>,
+    {
+        if let Some(frame) = self.pending.take() {
+            let result = decision(&frame, FrameDisposition::Kept, "logical_eof_no_incoming_boundary");
+            emit(frame)?;
+            Ok(Some(result))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StreamSelectionReport {
+    pub selected_frame_count: usize,
+    pub dropped_frame_count: usize,
+    pub output_bytes: u64,
+    pub max_pending_frames: usize,
+    pub pcm_decode_failure_count: usize,
+}
+
+/// Connects the bounded boundary queue directly to a writer. Selected
+/// compressed bytes are written unchanged as soon as the next frame proves
+/// that they are no longer a boundary candidate.
+pub struct StreamSelectionWriter<W: Write> {
+    queue: BoundaryFrameQueue,
+    writer: W,
+    report: StreamSelectionReport,
+    finished: bool,
+}
+
+impl<W: Write> StreamSelectionWriter<W> {
+    pub fn new(codec: StreamCodec, writer: W) -> Self {
+        Self {
+            queue: BoundaryFrameQueue::new(codec),
+            writer,
+            report: StreamSelectionReport::default(),
+            finished: false,
+        }
+    }
+
+    pub fn push_frame(&mut self, frame: StreamFrame) -> Result<Vec<FrameSelectionDecision>> {
+        ensure!(!self.finished, "cannot add frames after selection writer EOF");
+        if frame.pcm_decode_error.is_some() {
+            self.report.pcm_decode_failure_count =
+                self.report.pcm_decode_failure_count.saturating_add(1);
+        }
+        let writer = &mut self.writer;
+        let report = &mut self.report;
+        let decisions = self.queue.push(frame, |frame| {
+            writer.write_all(&frame.compressed_bytes)
+                .context("writing selected streamed compressed frame")?;
+            report.selected_frame_count = report.selected_frame_count.saturating_add(1);
+            report.output_bytes = report.output_bytes
+                .checked_add(frame.compressed_bytes.len() as u64)
+                .context("streamed selected output byte count overflow")?;
+            Ok(())
+        })?;
+        for decision in &decisions {
+            if decision.disposition == FrameDisposition::Dropped {
+                self.report.dropped_frame_count = self.report.dropped_frame_count.saturating_add(1);
+            }
+        }
+        self.report.max_pending_frames = self.report.max_pending_frames
+            .max(self.queue.max_pending_frames_observed());
+        Ok(decisions)
+    }
+
+    pub fn finish(&mut self) -> Result<StreamSelectionReport> {
+        ensure!(!self.finished, "selection writer was already finalised");
+        self.finished = true;
+        let writer = &mut self.writer;
+        let report = &mut self.report;
+        let final_decision = self.queue.finish(|frame| {
+            writer.write_all(&frame.compressed_bytes)
+                .context("writing final selected streamed frame")?;
+            report.selected_frame_count = report.selected_frame_count.saturating_add(1);
+            report.output_bytes = report.output_bytes
+                .checked_add(frame.compressed_bytes.len() as u64)
+                .context("streamed selected output byte count overflow")?;
+            Ok(())
+        })?;
+        if final_decision.is_some_and(|decision|
+            decision.disposition == FrameDisposition::Dropped)
+        {
+            self.report.dropped_frame_count = self.report.dropped_frame_count.saturating_add(1);
+        }
+        self.report.max_pending_frames = self.report.max_pending_frames
+            .max(self.queue.max_pending_frames_observed());
+        Ok(self.report.clone())
+    }
+
+    pub fn report(&self) -> &StreamSelectionReport {
+        &self.report
+    }
+
+    pub fn into_inner(self) -> Result<W> {
+        ensure!(self.finished, "finish the selection writer before retrieving its output");
+        ensure!(self.queue.pending_frame_count() == 0,
+            "selection writer still has an undecided pending frame");
+        Ok(self.writer)
+    }
+}
+
+fn decision(
+    frame: &StreamFrame,
+    disposition: FrameDisposition,
+    reason: &'static str,
+) -> FrameSelectionDecision {
+    FrameSelectionDecision {
+        codec: frame.codec,
+        play_item_index: frame.play_item_index,
+        source_offset: frame.source_offset,
+        disposition,
+        major_sync: frame.major_sync,
+        duration_90khz_subticks: frame.duration_90khz_subticks,
+        reason,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pcm(samples: &[f64]) -> PcmFrame {
+        PcmFrame { sample_rate_hz: 48_000, channel_count: 1, samples: samples.to_vec() }
+    }
+
+    fn frame(
+        codec: StreamCodec,
+        item: usize,
+        source_offset: u64,
+        pts: i64,
+        major_sync: Option<bool>,
+        samples: &[f64],
+    ) -> StreamFrame {
+        StreamFrame {
+            codec,
+            play_item_index: item,
+            clip_id: format!("clip-{item}"),
+            connection_condition: Some(5),
+            source_offset,
+            pts_90khz_subticks: Some(pts),
+            duration_90khz_subticks: Some(1),
+            truehd_filtered_offset: None,
+            truehd_initial_timestamp_prefix: false,
+            truehd_input_timing_16: None,
+            truehd_restart_output_timings: Vec::new(),
+            parser_branch_advance_samples: None,
+            parser_branch_valid: None,
+            parser_branch_failed_conditions: Vec::new(),
+            ac3_header: None,
+            ac3_frame_complete: None,
+            ac3_crc1_valid: None,
+            ac3_crc2_valid: None,
+            major_sync,
+            pcm: Some(pcm(samples)),
+            pcm_decode_error: None,
+            provenance: FrameProvenance {
+                elementary_start: source_offset,
+                elementary_end: source_offset + 4,
+                ..FrameProvenance::default()
+            },
+            compressed_bytes: vec![source_offset as u8; 4],
+        }
+    }
+
+    fn anchored_provenance(source_start: u64, pts: i64) -> FrameProvenance {
+        FrameProvenance {
+            elementary_start: source_start,
+            elementary_end: source_start + 4,
+            pes_anchors: vec![crate::PesFrameAnchor {
+                index: source_start,
+                elementary_start: source_start,
+                pts_90khz: Some(pts as u64),
+                pts_unwrapped_90khz: Some(pts),
+            }],
+            initial_timestamp_prefix_anchor: None,
+            physical_sources: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn planar_ac3_pcm_is_converted_to_interleaved_sample_major_values() {
+        let pcm = PcmFrame::from_planar_f32(
+            &[vec![1.0, 2.0], vec![10.0, 20.0]],
+            48_000,
+        ).unwrap();
+        assert_eq!(pcm.channel_count, 2);
+        assert_eq!(pcm.samples, vec![1.0, 10.0, 2.0, 20.0]);
+    }
+
+    #[test]
+    fn playlist_pts_mapper_uses_exact_pes_anchor_then_propagates_duration() {
+        let mut mapper = PlaylistPtsMapper::new(vec![
+            PlayItemTiming { play_item_index: 1, in_time_45khz: 100, out_time_45khz: 200 },
+            PlayItemTiming { play_item_index: 2, in_time_45khz: 50, out_time_45khz: 100 },
+        ]).unwrap();
+        let first = mapper.map_frame(1, Some(100), &anchored_provenance(0, 200)).unwrap();
+        let second = mapper.map_frame(1, Some(100), &FrameProvenance {
+            elementary_start: 4, elementary_end: 8, ..FrameProvenance::default()
+        }).unwrap();
+        assert_eq!(first, Some(0));
+        assert_eq!(second, Some(100));
+    }
+
+    #[test]
+    fn playlist_pts_mapper_maps_later_playitem_into_concatenated_timeline() {
+        let mut mapper = PlaylistPtsMapper::new(vec![
+            PlayItemTiming { play_item_index: 1, in_time_45khz: 100, out_time_45khz: 200 },
+            PlayItemTiming { play_item_index: 2, in_time_45khz: 50, out_time_45khz: 100 },
+        ]).unwrap();
+        let first = mapper.map_frame(1, Some(100), &anchored_provenance(0, 200)).unwrap();
+        let second = mapper.map_frame(2, Some(100), &anchored_provenance(4, 100)).unwrap();
+        assert_eq!(first, Some(0));
+        assert_eq!(second, Some(100 * 2 * crate::PTS_SUBTICKS_PER_TICK as i64));
+    }
+
+    #[test]
+    fn playlist_pts_mapper_uses_each_playitems_initial_timestamp_prefix_anchor() {
+        let timings = vec![
+            PlayItemTiming { play_item_index: 1, in_time_45khz: 100, out_time_45khz: 200 },
+            PlayItemTiming { play_item_index: 2, in_time_45khz: 50, out_time_45khz: 100 },
+        ];
+        let provenance = FrameProvenance {
+            elementary_start: 1_016,
+            elementary_end: 1_020,
+            pes_anchors: vec![crate::PesFrameAnchor {
+                index: 3,
+                elementary_start: 1_016,
+                pts_90khz: Some(200),
+                pts_unwrapped_90khz: Some(200),
+            }],
+            initial_timestamp_prefix_anchor: Some(crate::PesFrameAnchor {
+                index: 2,
+                elementary_start: 900,
+                pts_90khz: Some(110),
+                pts_unwrapped_90khz: Some(110),
+            }),
+            physical_sources: Vec::new(),
+        };
+        let mut mapper = PlaylistPtsMapper::new(timings.clone()).unwrap();
+        assert_eq!(
+            mapper.map_frame_with_initial_prefix(2, Some(100), &provenance, true).unwrap(),
+            Some(210 * crate::PTS_SUBTICKS_PER_TICK as i64),
+        );
+        let mut unmarked = PlaylistPtsMapper::new(timings).unwrap();
+        assert_eq!(
+            unmarked.map_frame(2, Some(100), &provenance).unwrap(),
+            Some(300 * crate::PTS_SUBTICKS_PER_TICK as i64),
+        );
+    }
+
+    #[test]
+    fn playlist_pts_mapper_does_not_guess_without_anchor_or_continuous_clock() {
+        let mut mapper = PlaylistPtsMapper::new(vec![
+            PlayItemTiming { play_item_index: 1, in_time_45khz: 100, out_time_45khz: 200 },
+            PlayItemTiming { play_item_index: 2, in_time_45khz: 50, out_time_45khz: 100 },
+            PlayItemTiming { play_item_index: 3, in_time_45khz: 0, out_time_45khz: 100 },
+        ]).unwrap();
+        let no_anchor = FrameProvenance {
+            elementary_start: 0, elementary_end: 4, ..FrameProvenance::default()
+        };
+        assert_eq!(mapper.map_frame(1, Some(100), &no_anchor).unwrap(), None);
+        assert_eq!(mapper.map_frame(2, Some(100), &no_anchor).unwrap(), None);
+        assert_eq!(mapper.map_frame(3, Some(100), &no_anchor).unwrap(), None);
+    }
+
+    #[test]
+    fn queue_retains_only_one_frame_and_emits_in_playlist_order() {
+        let mut queue = BoundaryFrameQueue::new(StreamCodec::TrueHd);
+        let mut emitted = Vec::new();
+        queue.push(frame(StreamCodec::TrueHd, 0, 0, 0, Some(false), &[1.0, 2.0]), |f| {
+            emitted.push(f.source_offset); Ok(())
+        }).unwrap();
+        queue.push(frame(StreamCodec::TrueHd, 0, 4, 1, Some(false), &[3.0, 4.0]), |f| {
+            emitted.push(f.source_offset); Ok(())
+        }).unwrap();
+        assert_eq!(emitted, vec![0]);
+        assert_eq!(queue.pending_frame_count(), 1);
+        assert_eq!(queue.pending_payload_bytes(), 4);
+        assert_eq!(queue.max_pending_frames_observed(), 1);
+        queue.finish(|f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
+        assert_eq!(emitted, vec![0, 4]);
+    }
+
+    #[test]
+    fn truehd_drops_outgoing_minor_copy_with_pcm_match_and_different_pts() {
+        let mut queue = BoundaryFrameQueue::new(StreamCodec::TrueHd);
+        let mut emitted = Vec::new();
+        queue.push(frame(StreamCodec::TrueHd, 0, 0, 10, Some(false), &[1.0, 2.0]), |_| Ok(())).unwrap();
+        let decisions = queue.push(frame(StreamCodec::TrueHd, 1, 4, 20, Some(true), &[1.0, 2.0]), |f| {
+            emitted.push(f.source_offset); Ok(())
+        }).unwrap();
+        assert_eq!(decisions[0].disposition, FrameDisposition::Dropped);
+        assert_eq!(decisions[0].reason, "dropped_outgoing_pcm_duplicate");
+        assert_eq!(decisions[0].major_sync, Some(false));
+        assert!(emitted.is_empty());
+        assert_eq!(queue.pending_frame_count(), 1);
+        queue.finish(|f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
+        assert_eq!(emitted, vec![4]);
+    }
+
+    #[test]
+    fn truehd_keeps_outgoing_major_and_drops_incoming_minor_duplicate() {
+        let mut queue = BoundaryFrameQueue::new(StreamCodec::TrueHd);
+        let mut emitted = Vec::new();
+        queue.push(frame(StreamCodec::TrueHd, 0, 0, 10, Some(true), &[1.0, 2.0]), |_| Ok(())).unwrap();
+        let decisions = queue.push(frame(StreamCodec::TrueHd, 1, 4, 20, Some(false), &[1.0, 2.0]), |f| {
+            emitted.push(f.source_offset); Ok(())
+        }).unwrap();
+        assert_eq!(decisions[0].disposition, FrameDisposition::Kept);
+        assert_eq!(decisions[1].disposition, FrameDisposition::Dropped);
+        assert_eq!(decisions[1].reason, "dropped_incoming_pcm_duplicate");
+        assert_eq!(decisions[1].major_sync, Some(false));
+        assert_eq!(emitted, vec![0]);
+        assert_eq!(queue.pending_frame_count(), 0);
+    }
+
+    #[test]
+    fn unknown_major_sync_retains_both_matching_copies() {
+        let mut queue = BoundaryFrameQueue::new(StreamCodec::TrueHd);
+        let mut emitted = Vec::new();
+        queue.push(frame(StreamCodec::TrueHd, 0, 0, 10, None, &[1.0, 2.0]), |_| Ok(())).unwrap();
+        let decisions = queue.push(frame(StreamCodec::TrueHd, 1, 4, 20, Some(false), &[1.0, 2.0]), |f| {
+            emitted.push(f.source_offset); Ok(())
+        }).unwrap();
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].disposition, FrameDisposition::Kept);
+        assert_eq!(queue.pending_frame_count(), 1);
+        assert_eq!(emitted, vec![0]);
+        queue.finish(|f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
+        assert_eq!(emitted, vec![0, 4]);
+    }
+
+    #[test]
+    fn same_pts_and_duration_do_not_block_pcm_confirmed_boundary_removal() {
+        let mut queue = BoundaryFrameQueue::new(StreamCodec::TrueHd);
+        let mut emitted = Vec::new();
+        queue.push(frame(StreamCodec::TrueHd, 0, 0, 10, Some(false), &[1.0, 2.0]), |_| Ok(())).unwrap();
+        let decisions = queue.push(frame(StreamCodec::TrueHd, 1, 4, 10, Some(true), &[1.0, 2.0]), |f| {
+            emitted.push(f.source_offset); Ok(())
+        }).unwrap();
+        assert_eq!(decisions[0].disposition, FrameDisposition::Dropped);
+        assert_eq!(decisions[0].reason, "dropped_outgoing_pcm_duplicate");
+        queue.finish(|f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
+        assert_eq!(emitted, vec![4]);
+    }
+
+    #[test]
+    fn same_pts_with_different_duration_still_allows_pcm_confirmed_removal() {
+        let mut queue = BoundaryFrameQueue::new(StreamCodec::TrueHd);
+        let mut outgoing = frame(StreamCodec::TrueHd, 0, 0, 10, Some(false), &[1.0, 2.0]);
+        outgoing.duration_90khz_subticks = Some(2);
+        queue.push(outgoing, |_| Ok(())).unwrap();
+        let mut incoming = frame(StreamCodec::TrueHd, 1, 4, 10, Some(true), &[1.0, 2.0]);
+        incoming.duration_90khz_subticks = Some(3);
+        let decisions = queue.push(incoming, |_| Ok(())).unwrap();
+        assert_eq!(decisions[0].disposition, FrameDisposition::Dropped);
+        assert_eq!(decisions[0].reason, "dropped_outgoing_pcm_duplicate");
+    }
+
+    #[test]
+    fn missing_pts_does_not_block_pcm_confirmed_boundary_removal() {
+        let mut queue = BoundaryFrameQueue::new(StreamCodec::Ac3);
+        let mut outgoing = frame(StreamCodec::Ac3, 0, 0, 10, None, &[1.0, 2.0]);
+        outgoing.pts_90khz_subticks = None;
+        outgoing.duration_90khz_subticks = None;
+        queue.push(outgoing, |_| Ok(())).unwrap();
+        let mut incoming = frame(StreamCodec::Ac3, 1, 4, 20, None, &[1.0, 2.0]);
+        incoming.pts_90khz_subticks = None;
+        incoming.duration_90khz_subticks = None;
+        let decisions = queue.push(incoming, |_| Ok(())).unwrap();
+        assert_eq!(decisions[0].disposition, FrameDisposition::Dropped);
+        assert_eq!(decisions[0].reason, "dropped_outgoing_pcm_duplicate");
+    }
+
+    #[test]
+    fn connection_condition_six_does_not_authorise_boundary_duplicate_removal() {
+        let mut queue = BoundaryFrameQueue::new(StreamCodec::Ac3);
+        queue.push(frame(StreamCodec::Ac3, 0, 0, 10, None, &[1.0, 2.0]), |_| Ok(())).unwrap();
+        let mut incoming = frame(StreamCodec::Ac3, 1, 4, 20, None, &[1.0, 2.0]);
+        incoming.connection_condition = Some(6);
+        let decisions = queue.push(incoming, |_| Ok(())).unwrap();
+        assert_eq!(decisions[0].disposition, FrameDisposition::Kept);
+        assert_eq!(decisions[0].reason, "unsupported_or_unknown_connection_condition");
+    }
+
+    #[test]
+    fn ac3_drops_outgoing_duplicate_without_major_sync_restriction() {
+        let mut queue = BoundaryFrameQueue::new(StreamCodec::Ac3);
+        let mut emitted = Vec::new();
+        queue.push(frame(StreamCodec::Ac3, 0, 0, 10, None, &[1.0, 2.0]), |_| Ok(())).unwrap();
+        let decisions = queue.push(frame(StreamCodec::Ac3, 1, 4, 20, None, &[1.0, 2.0]), |f| {
+            emitted.push(f.source_offset); Ok(())
+        }).unwrap();
+        assert_eq!(decisions[0].disposition, FrameDisposition::Dropped);
+        assert_eq!(decisions[0].reason, "dropped_outgoing_pcm_duplicate");
+        queue.finish(|f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
+        assert_eq!(emitted, vec![4]);
+    }
+
+    #[test]
+    fn selection_writer_emits_unchanged_selected_bytes_and_reports_drops() {
+        let mut writer = StreamSelectionWriter::new(StreamCodec::Ac3, Vec::new());
+        writer.push_frame(frame(StreamCodec::Ac3, 0, 0, 10, None, &[1.0, 2.0])).unwrap();
+        writer.push_frame(frame(StreamCodec::Ac3, 0, 4, 12, None, &[3.0, 4.0])).unwrap();
+        let decisions = writer.push_frame(frame(StreamCodec::Ac3, 1, 8, 20, None, &[3.0, 4.0])).unwrap();
+        assert_eq!(decisions[0].disposition, FrameDisposition::Dropped);
+        let report = writer.finish().unwrap();
+        assert_eq!(report.selected_frame_count, 2);
+        assert_eq!(report.dropped_frame_count, 1);
+        assert_eq!(report.output_bytes, 8);
+        assert_eq!(report.max_pending_frames, 1);
+        assert_eq!(report.pcm_decode_failure_count, 0);
+        assert_eq!(writer.into_inner().unwrap(), vec![0, 0, 0, 0, 8, 8, 8, 8]);
+    }
+
+    #[test]
+    fn pcm_mismatch_retains_both_frames() {
+        let mut queue = BoundaryFrameQueue::new(StreamCodec::Ac3);
+        let mut emitted = Vec::new();
+        queue.push(frame(StreamCodec::Ac3, 0, 0, 10, None, &[1.0, 2.0]), |_| Ok(())).unwrap();
+        let decisions = queue.push(frame(StreamCodec::Ac3, 1, 4, 20, None, &[8.0, 9.0]), |f| {
+            emitted.push(f.source_offset); Ok(())
+        }).unwrap();
+        assert_eq!(decisions[0].disposition, FrameDisposition::Kept);
+        assert_eq!(decisions[0].reason, "pcm_duplicate_not_confirmed");
+        queue.finish(|f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
+        assert_eq!(emitted, vec![0, 4]);
+    }
+}

@@ -1,0 +1,416 @@
+//! Incremental TrueHD access-unit extraction, parsing and decoding.
+//!
+//! This processor owns the codec state across arbitrary input chunks. It never
+//! stores a completed compressed AU: each AU is exposed to the caller during the
+//! callback and can be written, compared, or released before the next AU is read.
+//! Only the extractor's incomplete-AU/sync-search tail and codec state persist.
+
+use anyhow::{ensure, Context, Result};
+use std::collections::HashSet;
+
+const MAX_UNCONSUMED_TRUEHD_BYTES: usize = 16 * 1024 * 1024;
+use truehd::process::{
+    decode::Decoder,
+    extract::Extractor,
+    parse::Parser,
+};
+use truehd::utils::errors::ExtractError;
+
+/// A borrowed view of one complete TrueHD access unit.
+///
+/// The byte and PCM slices are valid only for the duration of the callback. A
+/// consumer that needs to defer a boundary decision must copy that AU into its
+/// own explicitly bounded pending-frame queue.
+pub struct TrueHdAccessUnit<'a> {
+    pub offset: usize,
+    pub bytes: &'a [u8],
+    pub major_sync: bool,
+    pub input_timing_16: Option<u16>,
+    pub initial_timestamp_prefix: bool,
+    pub restart_output_timings: Vec<crate::audio_split::TrueHdRestartTiming>,
+    pub parser_branch_advance_samples: Option<usize>,
+    pub parser_branch_valid: Option<bool>,
+    pub parser_branch_failed_conditions: Vec<String>,
+    pub decoded_samples: Option<usize>,
+    pub sample_rate_hz: Option<u32>,
+    pub channel_count: Option<usize>,
+    /// Valid sample range only; the decoder buffer's unused capacity is excluded.
+    pub pcm_samples: Option<&'a [[i32; 16]]>,
+}
+
+/// Counters and byte-frontier information for a completed logical stream.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrueHdStreamSummary {
+    pub input_bytes: usize,
+    pub access_units: usize,
+    pub extractor_errors: usize,
+    pub parse_errors: usize,
+    pub decode_errors: usize,
+    pub last_complete_au_end_offset: usize,
+    pub extractor_error_events: Vec<crate::mixed_split::TrueHdExtractorErrorEvent>,
+    pub extractor_error_events_omitted: usize,
+}
+
+/// Stateful, forward-only TrueHD processor.
+///
+/// Feed it arbitrary chunks with `push_bytes`. The extractor, parser and decoder
+/// remain alive between calls. Call `finish` exactly once at the actual logical
+/// EOF; physical M2TS, PES and PlayItem boundaries must not call it.
+pub struct TrueHdStreamProcessor {
+    extractor: Extractor,
+    parser: Parser,
+    decoder: Decoder,
+    summary: TrueHdStreamSummary,
+    finished: bool,
+    prefix_probe: Vec<u8>,
+    allow_unclassified_gaps: bool,
+    allowed_timestamp_prefix_ends: HashSet<usize>,
+}
+
+impl Default for TrueHdStreamProcessor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TrueHdStreamProcessor {
+    pub fn new() -> Self {
+        Self {
+            extractor: Extractor::default(),
+            parser: Parser::default(),
+            decoder: Decoder::default(),
+            summary: TrueHdStreamSummary::default(),
+            finished: false,
+            prefix_probe: Vec::with_capacity(16),
+            allow_unclassified_gaps: false,
+            allowed_timestamp_prefix_ends: HashSet::new(),
+        }
+    }
+
+    pub fn new_diagnostic() -> Self {
+        let mut processor = Self::new();
+        processor.allow_unclassified_gaps = true;
+        processor
+    }
+
+    /// Mark the filtered-stream end offset of a verified per-PlayItem 16-byte
+    /// timestamp prefix. The prefix remains in the byte stream, but is not an AU.
+    pub fn allow_timestamp_prefix_end(&mut self, filtered_end_offset: usize) {
+        self.allowed_timestamp_prefix_ends.insert(filtered_end_offset);
+    }
+
+    /// Supply another input chunk and synchronously deliver every complete AU
+    /// now available. The callback runs before the processor advances to the
+    /// next AU, so the completed compressed bytes need not accumulate.
+    pub fn push_bytes<F>(&mut self, bytes: &[u8], mut on_access_unit: F) -> Result<()>
+    where
+        F: FnMut(TrueHdAccessUnit<'_>) -> Result<()>,
+    {
+        ensure!(!self.finished, "cannot feed TrueHD data after logical EOF");
+        self.summary.input_bytes = self.summary.input_bytes
+            .checked_add(bytes.len())
+            .context("TrueHD input byte count overflow")?;
+        if self.prefix_probe.len() < 16 {
+            let take = (16 - self.prefix_probe.len()).min(bytes.len());
+            self.prefix_probe.extend_from_slice(&bytes[..take]);
+        }
+        self.extractor.push_bytes(bytes);
+        self.drain_available(&mut on_access_unit)?;
+        let unconsumed = self.summary.input_bytes
+            .saturating_sub(self.summary.last_complete_au_end_offset);
+        ensure!(unconsumed <= MAX_UNCONSUMED_TRUEHD_BYTES,
+            "TrueHD extractor retained more than {} MiB without completing an access unit",
+            MAX_UNCONSUMED_TRUEHD_BYTES / (1024 * 1024));
+        Ok(())
+    }
+
+    /// Finalise only at logical playlist EOF. A partial AU or unclassified tail
+    /// is an error; an incomplete intermediate chunk is simply retained by the
+    /// extractor until a later call to `push_bytes`.
+    pub fn finish<F>(&mut self, mut on_access_unit: F) -> Result<TrueHdStreamSummary>
+    where
+        F: FnMut(TrueHdAccessUnit<'_>) -> Result<()>,
+    {
+        ensure!(!self.finished, "TrueHD stream processor was already finalised");
+        self.drain_available(&mut on_access_unit)?;
+        self.finished = true;
+
+        ensure!(self.summary.access_units > 0, "no TrueHD access units were extracted");
+        ensure!(
+            self.summary.last_complete_au_end_offset == self.summary.input_bytes,
+            "unclassified or incomplete TrueHD tail at logical EOF: last complete AU ends at {}, input ends at {} ({} bytes remain)",
+            self.summary.last_complete_au_end_offset,
+            self.summary.input_bytes,
+            self.summary.input_bytes.saturating_sub(self.summary.last_complete_au_end_offset)
+        );
+        Ok(self.summary.clone())
+    }
+
+    /// Diagnostic finalisation records an incomplete tail instead of failing
+    /// the observer run. Production/output finalisation remains strict via finish().
+    pub fn finish_diagnostic<F>(&mut self, mut on_access_unit: F) -> Result<TrueHdStreamSummary>
+    where
+        F: FnMut(TrueHdAccessUnit<'_>) -> Result<()>,
+    {
+        ensure!(!self.finished, "TrueHD stream processor was already finalised");
+        self.drain_available(&mut on_access_unit)?;
+        self.finished = true;
+        ensure!(self.summary.access_units > 0, "no TrueHD access units were extracted");
+        if self.summary.last_complete_au_end_offset != self.summary.input_bytes {
+            self.summary.extractor_errors = self.summary.extractor_errors.saturating_add(1);
+            if self.summary.extractor_error_events.len() < 64 {
+                self.summary.extractor_error_events.push(
+                    crate::mixed_split::TrueHdExtractorErrorEvent {
+                        error_debug: "incomplete or unclassified TrueHD tail at logical EOF".to_owned(),
+                        filtered_input_end_offset: self.summary.input_bytes,
+                        last_complete_au_end_offset: self.summary.last_complete_au_end_offset,
+                        unconsumed_filtered_bytes: self.summary.input_bytes
+                            .saturating_sub(self.summary.last_complete_au_end_offset),
+                        last_complete_source_end_offset: None,
+                        unconsumed_source_start_offset: None,
+                        at_logical_eof: true,
+                    }
+                );
+            } else {
+                self.summary.extractor_error_events_omitted =
+                    self.summary.extractor_error_events_omitted.saturating_add(1);
+            }
+        }
+        Ok(self.summary.clone())
+    }
+
+    pub fn summary(&self) -> TrueHdStreamSummary {
+        self.summary.clone()
+    }
+
+    fn drain_available<F>(&mut self, on_access_unit: &mut F) -> Result<()>
+    where
+        F: FnMut(TrueHdAccessUnit<'_>) -> Result<()>,
+    {
+        loop {
+            let frame = match self.extractor.next() {
+                Some(Ok(frame)) => frame,
+                Some(Err(ExtractError::InsufficientData)) | None => break,
+                Some(Err(error)) => {
+                    self.summary.extractor_errors = self.summary.extractor_errors.saturating_add(1);
+                    if self.summary.extractor_error_events.len() < 64 {
+                        self.summary.extractor_error_events.push(
+                            crate::mixed_split::TrueHdExtractorErrorEvent {
+                                error_debug: format!("{error:?}"),
+                                filtered_input_end_offset: self.summary.input_bytes,
+                                last_complete_au_end_offset: self.summary.last_complete_au_end_offset,
+                                unconsumed_filtered_bytes: self.summary.input_bytes
+                                    .saturating_sub(self.summary.last_complete_au_end_offset),
+                                last_complete_source_end_offset: None,
+                                unconsumed_source_start_offset: None,
+                                at_logical_eof: false,
+                            }
+                        );
+                    } else {
+                        self.summary.extractor_error_events_omitted =
+                            self.summary.extractor_error_events_omitted.saturating_add(1);
+                    }
+                    continue;
+                }
+            };
+
+            let frame_start = frame.offset as usize;
+            let frame_end = frame_start.checked_add(frame.data.len())
+                .context("TrueHD access-unit end offset overflow")?;
+            ensure!(
+                frame_end <= self.summary.input_bytes,
+                "TrueHD extractor returned AU ending beyond supplied input"
+            );
+            let initial_timestamp_prefix = frame_start == 16
+                && self.prefix_probe.as_slice().get(0) == Some(&0x01)
+                && self.prefix_probe.as_slice().get(1) == Some(&0x10)
+                && self.prefix_probe.as_slice().get(14) == Some(&0x80)
+                && self.prefix_probe.as_slice().get(15) == Some(&0x00);
+            if self.summary.access_units == 0 && frame_start > 0 && !initial_timestamp_prefix {
+                if self.allow_unclassified_gaps {
+                    self.summary.extractor_errors = self.summary.extractor_errors.saturating_add(1);
+                    if self.summary.extractor_error_events.len() < 64 {
+                        self.summary.extractor_error_events.push(
+                            crate::mixed_split::TrueHdExtractorErrorEvent {
+                                error_debug: "unclassified bytes before the first TrueHD access unit".to_owned(),
+                                filtered_input_end_offset: frame_start,
+                                last_complete_au_end_offset: 0,
+                                unconsumed_filtered_bytes: frame_start,
+                                last_complete_source_end_offset: None,
+                                unconsumed_source_start_offset: None,
+                                at_logical_eof: false,
+                            }
+                        );
+                    } else {
+                        self.summary.extractor_error_events_omitted =
+                            self.summary.extractor_error_events_omitted.saturating_add(1);
+                    }
+                } else {
+                    ensure!(initial_timestamp_prefix,
+                        "unclassified bytes before first TrueHD access unit at offset {frame_start}");
+                }
+            }
+            if self.summary.access_units > 0 && frame_start != self.summary.last_complete_au_end_offset
+                && !self.allowed_timestamp_prefix_ends.remove(&frame_start)
+            {
+                if self.allow_unclassified_gaps && frame_start > self.summary.last_complete_au_end_offset {
+                    let previous_end = self.summary.last_complete_au_end_offset;
+                    if !self.summary.extractor_error_events.iter().any(|event|
+                        event.last_complete_au_end_offset == previous_end
+                    ) {
+                        self.summary.extractor_errors = self.summary.extractor_errors.saturating_add(1);
+                        if self.summary.extractor_error_events.len() < 64 {
+                            self.summary.extractor_error_events.push(
+                                crate::mixed_split::TrueHdExtractorErrorEvent {
+                                    error_debug: "unclassified bytes between complete TrueHD access units".to_owned(),
+                                    filtered_input_end_offset: frame_start,
+                                    last_complete_au_end_offset: previous_end,
+                                    unconsumed_filtered_bytes: frame_start.saturating_sub(previous_end),
+                                    last_complete_source_end_offset: None,
+                                    unconsumed_source_start_offset: None,
+                                    at_logical_eof: false,
+                                }
+                            );
+                        } else {
+                            self.summary.extractor_error_events_omitted =
+                                self.summary.extractor_error_events_omitted.saturating_add(1);
+                        }
+                    }
+                } else {
+                    ensure!(
+                        frame_start == self.summary.last_complete_au_end_offset,
+                        "unclassified bytes between TrueHD access units: previous AU ends at {}, next AU starts at {}",
+                        self.summary.last_complete_au_end_offset,
+                        frame_start
+                    );
+                }
+            }
+
+            let parsed = self.parser.parse_recovering(&frame);
+            let mut restart_output_timings = Vec::new();
+            let mut parser_branch_advance_samples = None;
+            let mut parser_branch_valid = None;
+            let mut parser_branch_failed_conditions = Vec::new();
+            let (input_timing_16, decoded) = if let Some(access_unit) = parsed.as_ref() {
+                let timing = Some(access_unit.input_timing);
+                if let Some(branch) = self.parser.branches().last()
+                    .filter(|branch| branch.byte_offset == frame.offset)
+                {
+                    parser_branch_advance_samples = Some(branch.advance);
+                    parser_branch_valid = Some(
+                        branch.conditions.advance_step
+                            && branch.conditions.fifo_duration
+                            && branch.conditions.within_75ms
+                            && branch.conditions.data_rate,
+                    );
+                    parser_branch_failed_conditions = [
+                        (!branch.conditions.advance_step).then_some("advance step"),
+                        (!branch.conditions.fifo_duration).then_some("FIFO duration"),
+                        (!branch.conditions.within_75ms).then_some("75 ms limit"),
+                        (!branch.conditions.data_rate).then_some("peak data rate"),
+                    ].into_iter().flatten().map(str::to_owned).collect();
+                }
+                for (presentation_index, segment) in access_unit.substream_segment.iter().enumerate() {
+                    for (block_index, block) in segment.block.iter().enumerate() {
+                        if let Some(header) = &block.restart_header {
+                            restart_output_timings.push(crate::audio_split::TrueHdRestartTiming {
+                                presentation_index,
+                                block_index,
+                                restart_sync_word: u16::from(header.restart_sync_word),
+                                output_timing_16: header.output_timing,
+                            });
+                        }
+                    }
+                }
+                match self.decoder.decode_presentation(access_unit, 0) {
+                    Ok(decoded) => (timing, Some(decoded)),
+                    Err(_) => {
+                        self.summary.decode_errors = self.summary.decode_errors.saturating_add(1);
+                        (timing, None)
+                    }
+                }
+            } else {
+                self.summary.parse_errors = self.summary.parse_errors.saturating_add(1);
+                self.decoder.reset_for_next_major_sync();
+                (frame.data.get(2..4).map(|b| u16::from_be_bytes([b[0], b[1]])), None)
+            };
+
+            if let Some(decoded) = decoded.as_ref() {
+                ensure!(
+                    decoded.sample_length <= decoded.pcm_data.len(),
+                    "TrueHD decoded sample length exceeds PCM buffer capacity"
+                );
+            }
+            let view = TrueHdAccessUnit {
+                offset: frame_start,
+                bytes: &frame.data,
+                major_sync: frame.is_major_sync(),
+                input_timing_16,
+                initial_timestamp_prefix,
+                restart_output_timings,
+                parser_branch_advance_samples,
+                parser_branch_valid,
+                parser_branch_failed_conditions,
+                decoded_samples: decoded.as_ref().map(|value| value.sample_length),
+                sample_rate_hz: decoded.as_ref().map(|value| value.sampling_frequency),
+                channel_count: decoded.as_ref().map(|value| value.channel_count),
+                pcm_samples: decoded.as_ref().map(|value| &value.pcm_data[..value.sample_length]),
+            };
+            on_access_unit(view)?;
+
+            self.summary.access_units = self.summary.access_units.saturating_add(1);
+            self.summary.last_complete_au_end_offset = frame_end;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagnostic_finish_reports_unclassified_leading_bytes() {
+        let mut data = vec![0xaa; 16];
+        data.extend_from_slice(truehd::process::EXAMPLE_DATA);
+        let mut processor = TrueHdStreamProcessor::new_diagnostic();
+        processor.push_bytes(&data, |_| Ok(())).unwrap();
+        let summary = processor.finish_diagnostic(|_| Ok(())).unwrap();
+        assert!(summary.access_units > 0);
+        assert!(summary.extractor_error_events.iter().any(|event|
+            event.error_debug.contains("unclassified bytes before the first")
+        ));
+    }
+
+    #[test]
+    fn diagnostic_finish_reports_incomplete_eof_tail_without_hiding_complete_aus() {
+        let data = &truehd::process::EXAMPLE_DATA[..truehd::process::EXAMPLE_DATA.len() - 1];
+        let mut processor = TrueHdStreamProcessor::new();
+        processor.push_bytes(data, |_| Ok(())).unwrap();
+        let summary = processor.finish_diagnostic(|_| Ok(())).unwrap();
+        assert!(summary.access_units > 0);
+        assert_eq!(summary.extractor_errors, 1);
+        assert_eq!(summary.extractor_error_events.len(), 1);
+        let event = &summary.extractor_error_events[0];
+        assert!(event.at_logical_eof);
+        assert!(event.unconsumed_filtered_bytes > 0);
+    }
+
+    #[test]
+    fn processor_rejects_input_after_logical_eof() {
+        let mut processor = TrueHdStreamProcessor::new();
+        let result = processor.finish(|_| Ok(()));
+        assert!(result.is_err());
+        assert!(processor.push_bytes(&[], |_| Ok(())).is_err());
+    }
+
+    #[test]
+    fn processor_does_not_treat_an_intermediate_short_chunk_as_eof() {
+        let mut processor = TrueHdStreamProcessor::new();
+        processor.push_bytes(&[0x00, 0x00, 0x00], |_| Ok(())).unwrap();
+        assert_eq!(processor.summary().input_bytes, 3);
+        assert_eq!(processor.summary().access_units, 0);
+        // The short input is not finalised until finish() is explicitly called.
+        assert!(processor.finish(|_| Ok(())).is_err());
+    }
+}
