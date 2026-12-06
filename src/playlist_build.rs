@@ -134,6 +134,8 @@ impl PlaylistDiagnosticItemCapture {
 
 const MAX_BOUNDARY_CAPTURE_OUTGOING_BYTES: usize = 64 * 1024 * 1024;
 const MAX_BOUNDARY_CAPTURE_INCOMING_BYTES: usize = 8 * 1024 * 1024;
+// All requested boundary windows share this aggregate in-memory budget.
+const MAX_BOUNDARY_CAPTURE_TOTAL_BYTES: usize = 512 * 1024 * 1024;
 const BOUNDARY_CAPTURE_INCOMING_AUS: usize = 4;
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -352,7 +354,7 @@ struct PlaylistDiagnosticCapture {
     truehd_internal_item_ranges: Vec<Option<(u64, u64)>>,
     truehd_internal_spool_offset: u64,
     audio_timing_writer: Option<BufWriter<fs::File>>,
-    truehd_boundary_capture: Option<TrueHdBoundaryRawCapture>,
+    truehd_boundary_captures: Vec<TrueHdBoundaryRawCapture>,
 }
 
 impl PlaylistDiagnosticCapture {
@@ -361,7 +363,7 @@ impl PlaylistDiagnosticCapture {
         audio_timing_writer: Option<BufWriter<fs::File>>,
         include_truehd_internal_timing: bool,
         truehd_internal_timing_spool: Option<tempfile::NamedTempFile>,
-        truehd_boundary_capture: Option<(usize, usize)>,
+        boundary_capture_outgoing: &[usize],
     ) -> Result<Self> {
         let mut source_ranges = Vec::with_capacity(items.len());
         let mut playlist_bases = Vec::with_capacity(items.len());
@@ -438,8 +440,22 @@ impl PlaylistDiagnosticCapture {
             truehd_internal_item_ranges: vec![None; count],
             truehd_internal_spool_offset: 0,
             audio_timing_writer,
-            truehd_boundary_capture: truehd_boundary_capture.map(|(outgoing, incoming)| TrueHdBoundaryRawCapture::new(outgoing, incoming)),
+            truehd_boundary_captures: boundary_capture_outgoing.iter()
+                .map(|&outgoing| TrueHdBoundaryRawCapture::new(outgoing, outgoing + 1))
+                .collect(),
         })
+    }
+
+    fn ensure_boundary_capture_memory_limit(&self) -> Result<()> {
+        let total = self.truehd_boundary_captures.iter().try_fold(0usize, |total, capture| {
+            total.checked_add(capture.outgoing.bytes.len())
+                .and_then(|value| value.checked_add(capture.incoming.bytes.len()))
+                .context("aggregate TrueHD boundary capture byte count overflow")
+        })?;
+        ensure!(total <= MAX_BOUNDARY_CAPTURE_TOTAL_BYTES,
+            "requested TrueHD boundary captures exceeded the aggregate {} MiB in-memory safety limit; no partial archive set was written",
+            MAX_BOUNDARY_CAPTURE_TOTAL_BYTES / (1024 * 1024));
+        Ok(())
     }
 
     fn item_for_packet(&self, packet_offset: u64) -> Option<usize> {
@@ -746,13 +762,14 @@ impl PlaylistDiagnosticCapture {
             let pcm = frame.pcm.as_ref();
             let containing = frame.provenance.pes_anchors.first();
             let local_pts = self.local_pts(item_index, frame)?;
-            if let Some(capture) = self.truehd_boundary_capture.as_mut() {
+            for capture in &mut self.truehd_boundary_captures {
                 capture.observe_outgoing_context(
                     frame, self.item_captures[item_index].truehd_all_frames,
                     local_offset, local_pts, self.items[item_index].in_time_45khz,
                     self.items[item_index].out_time_45khz,
                 )?;
             }
+            self.ensure_boundary_capture_memory_limit()?;
             if let Some(filtered_offset) = frame.truehd_filtered_offset {
                 let recent = &mut self.truehd_recent_filtered_items[item_index];
                 if recent.len() == 2 { recent.pop_front(); }
@@ -850,9 +867,10 @@ impl PlaylistDiagnosticCapture {
         let (pts_provenance, anchor_pes_index, anchor_offset, anchor_unwrapped, anchor_delta) =
             self.anchor_fields(item_index, all_frame_index, frame);
         let local_pts = self.local_pts(item_index, frame)?;
-        if let Some(capture) = self.truehd_boundary_capture.as_mut() {
+        for capture in &mut self.truehd_boundary_captures {
             capture.observe_incoming_trimmed(frame, frame_index, local_offset, local_pts)?;
         }
+        self.ensure_boundary_capture_memory_limit()?;
         let duration = frame.duration_90khz_subticks
             .context("trimmed diagnostic frame has no decoded/header-derived duration")?;
         let containing = frame.provenance.pes_anchors.first();
@@ -1265,7 +1283,7 @@ mod playlist_diagnostic_capture_tests {
             diagnostic_item(1, &first_path),
             diagnostic_item(2, &second_path),
         ];
-        let mut capture = PlaylistDiagnosticCapture::new(&items, None, false, None, None).unwrap();
+        let mut capture = PlaylistDiagnosticCapture::new(&items, None, false, None, &[]).unwrap();
         let source = |packet_index, packet_byte_offset| crate::PesSourcePosition {
             packet_index,
             packet_byte_offset,
@@ -3144,7 +3162,7 @@ pub fn build_playlist_timing_diagnostics_with_decoder_validation(
     )
 }
 
-/// Collect diagnostics and optionally export an AU-aligned capture for one adjacent join.
+/// Backwards-compatible single-boundary capture wrapper.
 pub fn build_playlist_timing_diagnostics_with_boundary_capture(
     disc_root: &Path,
     playlist: &Path,
@@ -3155,10 +3173,32 @@ pub fn build_playlist_timing_diagnostics_with_boundary_capture(
     decoder_video_validation: bool,
     boundary_capture_outgoing: Option<usize>,
 ) -> Result<PlaylistTimingReport> {
+    let boundaries = boundary_capture_outgoing.into_iter().collect::<Vec<_>>();
+    build_playlist_timing_diagnostics_with_boundary_captures(
+        disc_root, playlist, output_dir, include_truehd_internal_timing,
+        full_truehd_internal_timing, full_audio_timing, decoder_video_validation, &boundaries,
+    )
+}
+
+/// Collect diagnostics and optionally export AU-aligned captures for multiple adjacent joins.
+/// All requested joins are captured during the same playlist source pass.
+pub fn build_playlist_timing_diagnostics_with_boundary_captures(
+    disc_root: &Path,
+    playlist: &Path,
+    output_dir: &Path,
+    include_truehd_internal_timing: bool,
+    full_truehd_internal_timing: bool,
+    full_audio_timing: bool,
+    decoder_video_validation: bool,
+    boundary_capture_outgoing: &[usize],
+) -> Result<PlaylistTimingReport> {
     let scan = scan_disc_folder(disc_root, playlist)?;
-    if let Some(outgoing) = boundary_capture_outgoing {
+    let mut boundary_capture_outgoing = boundary_capture_outgoing.to_vec();
+    boundary_capture_outgoing.sort_unstable();
+    boundary_capture_outgoing.dedup();
+    for &outgoing in &boundary_capture_outgoing {
         anyhow::ensure!(outgoing > 0 && outgoing < scan.items.len(),
-            "TrueHD boundary capture outgoing PlayItem must be between 1 and {} (a following PlayItem is required)",
+            "TrueHD boundary capture outgoing PlayItem must be between 1 and {} (a following PlayItem is required); got {outgoing}",
             scan.items.len().saturating_sub(1));
         anyhow::ensure!(matches!(scan.items[outgoing - 1].connection_condition, 5 | 6),
             "TrueHD boundary capture requires a supported seamless connection after PlayItem {outgoing}");
@@ -3224,7 +3264,7 @@ pub fn build_playlist_timing_diagnostics_with_boundary_capture(
         PlaylistDiagnosticCapture::new(
             &scan.items, audio_timing_writer,
             include_truehd_internal_timing, truehd_internal_timing_spool,
-            boundary_capture_outgoing.map(|outgoing| (outgoing, outgoing + 1)),
+            &boundary_capture_outgoing,
         )?
     ));
     let stream_items = scan.items.iter().map(|item| {
@@ -3319,7 +3359,8 @@ pub fn build_playlist_timing_diagnostics_with_boundary_capture(
         "playlist audio PID schedule has {} transport error indicators",
         stream_report.demux.transport_errors);
     capture.borrow_mut().finish()?;
-    if let Some(boundary_capture) = capture.borrow_mut().truehd_boundary_capture.take() {
+    let boundary_captures = std::mem::take(&mut capture.borrow_mut().truehd_boundary_captures);
+    for boundary_capture in boundary_captures {
         let archive = boundary_capture.write_archive(&scan.items, output_dir, playlist)?;
         println!("TrueHD boundary capture: {}", archive.display());
     }
