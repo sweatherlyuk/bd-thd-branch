@@ -151,7 +151,9 @@ struct TrueHdBoundaryCaptureSourceSpan {
 struct TrueHdBoundaryCaptureAu {
     play_item_index: usize,
     clip_id: String,
-    trimmed_au_index: usize,
+    access_unit_index: usize,
+    local_pts_90khz_subticks: i64,
+    within_mpls_in_out_window: bool,
     source_elementary_offset: usize,
     global_elementary_offset: u64,
     filtered_truehd_offset: Option<usize>,
@@ -196,6 +198,8 @@ impl TrueHdBoundaryRawCapture {
         frame: &StreamFrame,
         access_unit_index: usize,
         local_offset: usize,
+        local_pts: i64,
+        within_mpls_in_out_window: bool,
         limit: usize,
     ) -> Result<()> {
         let next_len = side.bytes.len().checked_add(frame.compressed_bytes.len())
@@ -214,7 +218,8 @@ impl TrueHdBoundaryRawCapture {
             }).collect();
         side.access_units.push(TrueHdBoundaryCaptureAu {
             play_item_index: frame.play_item_index, clip_id: frame.clip_id.clone(),
-            trimmed_au_index: access_unit_index, source_elementary_offset: local_offset,
+            access_unit_index, local_pts_90khz_subticks: local_pts,
+            within_mpls_in_out_window, source_elementary_offset: local_offset,
             global_elementary_offset: frame.source_offset,
             filtered_truehd_offset: frame.truehd_filtered_offset,
             payload_offset, payload_length: frame.compressed_bytes.len(),
@@ -239,6 +244,7 @@ impl TrueHdBoundaryRawCapture {
         access_unit_index: usize,
         local_offset: usize,
         local_pts: i64,
+        in_time_45khz: u64,
         out_time_45khz: u64,
     ) -> Result<()> {
         if frame.codec != StreamCodec::TrueHd || frame.play_item_index != self.outgoing_play_item {
@@ -246,13 +252,15 @@ impl TrueHdBoundaryRawCapture {
         }
         let out_pts = i128::from(out_time_45khz) * 2 * i128::from(PTS_SUBTICKS_PER_TICK);
         if i128::from(local_pts) > out_pts { return Ok(()); }
+        let in_pts = i128::from(in_time_45khz) * 2 * i128::from(PTS_SUBTICKS_PER_TICK);
+        let within_window = i128::from(local_pts) >= in_pts;
         if frame.major_sync == Some(true) {
             self.outgoing = TrueHdBoundarySideCapture::default();
             self.outgoing_started = true;
         }
         if self.outgoing_started {
             Self::push_au(&mut self.outgoing, frame, access_unit_index, local_offset,
-                MAX_BOUNDARY_CAPTURE_OUTGOING_BYTES)?;
+                local_pts, within_window, MAX_BOUNDARY_CAPTURE_OUTGOING_BYTES)?;
         }
         Ok(())
     }
@@ -264,13 +272,14 @@ impl TrueHdBoundaryRawCapture {
         frame: &StreamFrame,
         trimmed_au_index: usize,
         local_offset: usize,
+        local_pts: i64,
     ) -> Result<()> {
         if frame.codec != StreamCodec::TrueHd || frame.play_item_index != self.incoming_play_item
             || self.incoming.access_units.len() >= BOUNDARY_CAPTURE_INCOMING_AUS {
             return Ok(());
         }
         Self::push_au(&mut self.incoming, frame, trimmed_au_index, local_offset,
-            MAX_BOUNDARY_CAPTURE_INCOMING_BYTES)
+            local_pts, true, MAX_BOUNDARY_CAPTURE_INCOMING_BYTES)
     }
 
     fn write_archive(self, items: &[DiscPlayItemReport], output_dir: &Path, playlist_path: &Path) -> Result<PathBuf> {
@@ -740,7 +749,8 @@ impl PlaylistDiagnosticCapture {
             if let Some(capture) = self.truehd_boundary_capture.as_mut() {
                 capture.observe_outgoing_context(
                     frame, self.item_captures[item_index].truehd_all_frames,
-                    local_offset, local_pts, self.items[item_index].out_time_45khz,
+                    local_offset, local_pts, self.items[item_index].in_time_45khz,
+                    self.items[item_index].out_time_45khz,
                 )?;
             }
             if let Some(filtered_offset) = frame.truehd_filtered_offset {
@@ -825,7 +835,8 @@ impl PlaylistDiagnosticCapture {
         let frame_index = self.item_captures[item_index]
             .next_trimmed_frame_index(frame.codec);
         if let Some(capture) = self.truehd_boundary_capture.as_mut() {
-            capture.observe_incoming_trimmed(frame, frame_index, local_offset)?;
+            let local_pts = self.local_pts(item_index, frame)?;
+            capture.observe_incoming_trimmed(frame, frame_index, local_offset, local_pts)?;
         }
         let duration_total = match frame.codec {
             StreamCodec::TrueHd => &mut self.item_captures[item_index].truehd_trimmed_duration,
@@ -1094,7 +1105,7 @@ mod playlist_diagnostic_capture_tests {
         capture.observe_outgoing_context(&boundary_test_frame(2, false, 5), 4, 40, 400, 1_000).unwrap();
         for byte in 6..=10 {
             capture.observe_incoming_trimmed(&boundary_test_frame(3, false, byte),
-                usize::from(byte), usize::from(byte) * 10).unwrap();
+                usize::from(byte), usize::from(byte) * 10, i64::from(byte) * 100).unwrap();
         }
 
         assert!(capture.outgoing_started);
