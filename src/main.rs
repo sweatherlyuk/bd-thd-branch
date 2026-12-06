@@ -116,13 +116,6 @@ fn run()->Result<()> {
                 println!("AC-3 decode validation: {}",check.status);
                 if let Some(detail)=&check.detail {println!("{detail}");}
             }
-            println!("TrueHD timeline: {} frames, {} gaps, {} overlaps",
-                report.truehd_timeline_continuity.frame_count,
-                report.truehd_timeline_continuity.gap_count,
-                report.truehd_timeline_continuity.overlap_count);
-            if let Some(check)=&report.ac3_timeline_continuity {
-                println!("AC-3 timeline: {} frames, {} gaps, {} overlaps",check.frame_count,check.gap_count,check.overlap_count);
-            }
             match report.final_video_frame_count {
                 Some(count) => println!("Final video stream size: {count} frames (length {})",
                     format_stream_length(report.final_video_duration_90khz_subticks)),
