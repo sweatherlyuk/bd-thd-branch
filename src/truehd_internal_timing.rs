@@ -610,8 +610,6 @@ impl TrueHdInternalTimingWriter {
         Ok(())
     }
 
-    /// Consume the JSONL diagnostic spool one AU at a time, retaining only the
-    /// first two and final two trimmed AUs for boundary reporting.
     /// Write the bounded set of already-calculated compact-mode edge records.
     pub fn write_item_from_records(
         &mut self,
@@ -641,7 +639,7 @@ impl TrueHdInternalTimingWriter {
                 || incoming_second_offset == Some(source_offset);
             if self.full_report || is_boundary_au {
                 if records_written > 0 { write!(self.json, ",")?; }
-                write!(self.json, "\\n      ")?;
+                write!(self.json, "\n      ")?;
                 serde_json::to_writer(&mut self.json, &record)?;
                 write_au_csv_row(&mut self.csv, &record)?;
                 records_written += 1;
@@ -654,6 +652,8 @@ impl TrueHdInternalTimingWriter {
         Ok(())
     }
 
+    /// Consume the full-report JSONL spool one AU at a time, retaining only
+    /// boundary records for the cross-PlayItem comparison.
     pub fn write_item_from_reader<R: BufRead>(
         &mut self,
         item: &DiscPlayItemReport,
