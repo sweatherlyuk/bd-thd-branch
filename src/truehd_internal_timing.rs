@@ -614,7 +614,7 @@ impl TrueHdInternalTimingWriter {
     pub fn write_item_from_records(
         &mut self,
         item: &DiscPlayItemReport,
-        records: Vec<TrueHdInternalAuTiming>,
+        write!(self.json, "\n    {{\"play_item_index\":{},\"clip_id\":{},\"access_units\":[",
         timeline: &PlayItemAudioTimeline,
     ) -> Result<()> {
         if self.items_written > 0 { write!(self.json, ",")?; }
