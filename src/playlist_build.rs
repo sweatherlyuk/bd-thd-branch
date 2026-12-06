@@ -297,7 +297,7 @@ impl TrueHdBoundaryRawCapture {
             "outgoing": {
                 "play_item_index": outgoing.index, "clip_id": outgoing.clip_id,
                 "m2ts": outgoing.stream_path, "truehd_pid": outgoing.matched_truehd_pids.first().copied(),
-                "trimmed_au_count_captured": self.outgoing.access_units.len(),
+                "access_unit_count_captured": self.outgoing.access_units.len(),
                 "payload_bytes": self.outgoing.bytes.len(), "context_status": context_status,
                 "context_definition": "Most recent major-sync AU at or before the outgoing PlayItem's final IN/OUT-eligible AU, including any preceding AUs before MPLS IN, followed by all AUs through that final AU. No AUs after MPLS OUT are included. If no major sync is found, outgoing.thd is empty."
             },
@@ -1101,7 +1101,7 @@ mod playlist_diagnostic_capture_tests {
         capture.observe_outgoing_context(&boundary_test_frame(2, true, 2), 1, 10, 200_000, 200, 1_000).unwrap();
         capture.observe_outgoing_context(&boundary_test_frame(2, false, 3), 2, 20, 300_000, 200, 1_000).unwrap();
         capture.observe_outgoing_context(&boundary_test_frame(2, true, 4), 3, 30, 400_000, 200, 1_000).unwrap();
-        capture.observe_outgoing_context(&boundary_test_frame(2, false, 5), 4, 40, 600_000, 200, 1_000).unwrap();
+        capture.observe_outgoing_context(&boundary_test_frame(2, false, 5), 4, 40, 700_000, 200, 1_000).unwrap();
         for byte in 6..=10 {
             capture.observe_incoming_trimmed(&boundary_test_frame(3, false, byte),
                 usize::from(byte), usize::from(byte) * 10, i64::from(byte) * 100).unwrap();
