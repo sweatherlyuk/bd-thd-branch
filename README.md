@@ -120,6 +120,21 @@ By default, `process` parses and decodes the assembled TrueHD stream, checks its
 
 Use `--skip-output-file-validation` only to skip the final TrueHD parser/decoder audit, lossless-check repair, and post-repair validation. Transport checks, frame parsing, AC-3 CRC checks, timeline construction and branch selection still run.
 
+
+## Batch TrueHD boundary captures
+
+`diagnose` can export raw TrueHD context for multiple adjacent PlayItem joins in one playlist pass. Supply a comma-separated list of one-based outgoing PlayItem numbers:
+
+```sh
+bd-thd-branch diagnose /path/to/disc 00800 \
+  --output-dir timing-output \
+  --truehd-boundary-capture 3,7,12,131
+```
+
+Each requested join produces its own archive named `truehd-boundary-capture-NNN-to-NNN.zip` (for example, `truehd-boundary-capture-003-to-004.zip`). The archive contents and per-AU provenance are the same as for a single-boundary capture. A single number remains valid for backwards compatibility. Duplicate boundary numbers are collapsed; every boundary is validated as a supported CC=5/CC=6 connection before the source pass begins.
+
+Captures are retained in memory until the shared source pass completes. The existing 64 MiB outgoing and 8 MiB incoming limits apply to each boundary, with an additional 512 MiB aggregate payload limit across the batch. If the aggregate limit is exceeded, the diagnostic run fails without writing a partial set of boundary archives. Capture does not alter AU selection or the source stream.
+
 ## Build and test
 
 Requires Rust 1.88 or later.
