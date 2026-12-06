@@ -1100,6 +1100,7 @@ mod playlist_diagnostic_capture_tests {
             parser_branch_advance_samples: None,
             parser_branch_valid: None,
             parser_branch_failed_conditions: Vec::new(),
+            truehd_decoder_duplicate: None,
             ac3_header: None,
             ac3_frame_complete: None,
             ac3_crc1_valid: None,
@@ -3989,6 +3990,7 @@ mod streamed_audio_timing_tests {
             source_offset: 116,
             disposition: FrameDisposition::Dropped,
             major_sync: Some(false),
+            truehd_decoder_duplicate: None,
             duration_90khz_subticks: Some(100),
             reason: "dropped_outgoing_pcm_duplicate",
         }];
