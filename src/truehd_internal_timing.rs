@@ -5,7 +5,7 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{io::{BufRead, BufWriter, Write}, path::Path};
+use std::{collections::VecDeque, io::{BufRead, BufWriter, Write}, path::Path};
 
 use crate::{audio_split::TrueHdRange, DiscPlayItemReport, PlayItemAudioTimeline, PlaylistFrameSelectionPlan};
 
@@ -81,6 +81,101 @@ struct ClockState {
     previous_samples: Option<usize>,
     major_sync_output: Option<u16>,
     samples_since_major_sync: Option<u64>,
+}
+
+/// Streaming compact-mode capture. Clock progression sees every extracted AU,
+/// while only the first/last two AUs that survive the exact IN/OUT window are
+/// retained for the boundary report. This replaces the per-AU scratch spool
+/// used by the normal --truehd-internal-timing mode.
+#[derive(Default)]
+struct ItemEdgeCapture {
+    start_candidate: Option<TrueHdInternalAuTiming>,
+    started: bool,
+    ended: bool,
+    first: Vec<TrueHdInternalAuTiming>,
+    last: VecDeque<TrueHdInternalAuTiming>,
+}
+
+impl ItemEdgeCapture {
+    fn push_eligible(&mut self, record: TrueHdInternalAuTiming) {
+        if self.first.len() < 2 { self.first.push(record.clone()); }
+        if self.last.len() == 2 { self.last.pop_front(); }
+        self.last.push_back(record);
+    }
+
+    fn into_records(self) -> Vec<TrueHdInternalAuTiming> {
+        let mut records = self.first;
+        for record in self.last {
+            if !records.iter().any(|existing| existing.access_unit_index == record.access_unit_index) {
+                records.push(record);
+            }
+        }
+        records.sort_by_key(|record| record.access_unit_index);
+        records
+    }
+}
+
+pub struct TrueHdInternalTimingCapture {
+    states: Vec<ClockState>,
+    items: Vec<ItemEdgeCapture>,
+}
+
+impl TrueHdInternalTimingCapture {
+    pub fn new(item_count: usize) -> Self {
+        Self {
+            states: (0..item_count).map(|_| ClockState::default()).collect(),
+            items: (0..item_count).map(|_| ItemEdgeCapture::default()).collect(),
+        }
+    }
+
+    /// Observe every AU in extraction order. local_pts uses the same PlayItem-
+    /// local clock as the playlist writer's IN/OUT window, allowing the capture
+    /// to mirror its start-candidate and end-of-window rules without retaining
+    /// the untrimmed prefix/suffix metadata.
+    pub fn observe(
+        &mut self,
+        item: &DiscPlayItemReport,
+        au_index: usize,
+        au: TrueHdRange,
+        local_pts: i64,
+    ) -> Result<()> {
+        let slot = item.index.checked_sub(1).context("invalid one-based PlayItem index for TrueHD timing capture")?;
+        let state = self.states.get_mut(slot).context("TrueHD timing capture PlayItem is out of range")?;
+        let edges = self.items.get_mut(slot).context("TrueHD timing edge capture PlayItem is out of range")?;
+        let record = build_au_timing(item, au_index, au, state);
+        let in_pts = i128::from(item.in_time_45khz) * 2 * i128::from(crate::PTS_SUBTICKS_PER_TICK);
+        let out_pts = i128::from(item.out_time_45khz) * 2 * i128::from(crate::PTS_SUBTICKS_PER_TICK);
+        let pts = i128::from(local_pts);
+
+        if !edges.started {
+            if pts <= in_pts {
+                // The playlist writer replaces this candidate with each later
+                // frame at/before IN; only the final such AU is retained.
+                edges.start_candidate = Some(record);
+            } else {
+                edges.started = true;
+                if let Some(candidate) = edges.start_candidate.take() {
+                    edges.push_eligible(candidate);
+                }
+                if pts <= out_pts {
+                    edges.push_eligible(record);
+                } else {
+                    edges.ended = true;
+                }
+            }
+        } else if !edges.ended {
+            if pts <= out_pts {
+                edges.push_eligible(record);
+            } else {
+                edges.ended = true;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn into_edge_records(self) -> Vec<Vec<TrueHdInternalAuTiming>> {
+        self.items.into_iter().map(ItemEdgeCapture::into_records).collect()
+    }
 }
 
 fn build_au_timing(
@@ -410,6 +505,48 @@ impl TrueHdInternalTimingWriter {
             if is_boundary_au {
                 boundary_item.access_units.push(record);
             }
+        }
+        write!(self.json, "]}}")?;
+        self.boundary_items.push(boundary_item);
+        self.items_written += 1;
+        Ok(())
+    }
+
+    /// Write the bounded set of already-calculated compact-mode edge records.
+    pub fn write_item_from_records(
+        &mut self,
+        item: &DiscPlayItemReport,
+        records: Vec<TrueHdInternalAuTiming>,
+        timeline: &PlayItemAudioTimeline,
+    ) -> Result<()> {
+        if self.items_written > 0 { write!(self.json, ",")?; }
+        write!(self.json, "\n    {{\"play_item_index\":{},\"clip_id\":{},\"access_units\":[",
+            item.index, serde_json::to_string(&item.clip_id)?)?;
+        let outgoing_previous_offset = timeline.frames.len().checked_sub(2)
+            .and_then(|index| timeline.frames.get(index)).map(|frame| frame.source_offset);
+        let outgoing_last_offset = timeline.frames.last().map(|frame| frame.source_offset);
+        let incoming_first_offset = timeline.frames.first().map(|frame| frame.source_offset);
+        let incoming_second_offset = timeline.frames.get(1).map(|frame| frame.source_offset);
+        let mut boundary_item = TrueHdInternalPlayItemTiming {
+            play_item_index: item.index,
+            clip_id: item.clip_id.clone(),
+            access_units: Vec::with_capacity(4),
+        };
+        let mut records_written = 0usize;
+        for record in records {
+            let source_offset = record.source_offset as u64;
+            let is_boundary_au = outgoing_previous_offset == Some(source_offset)
+                || outgoing_last_offset == Some(source_offset)
+                || incoming_first_offset == Some(source_offset)
+                || incoming_second_offset == Some(source_offset);
+            if self.full_report || is_boundary_au {
+                if records_written > 0 { write!(self.json, ",")?; }
+                write!(self.json, "\n      ")?;
+                serde_json::to_writer(&mut self.json, &record)?;
+                write_au_csv_row(&mut self.csv, &record)?;
+                records_written += 1;
+            }
+            if is_boundary_au { boundary_item.access_units.push(record); }
         }
         write!(self.json, "]}}")?;
         self.boundary_items.push(boundary_item);
