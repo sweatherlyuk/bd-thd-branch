@@ -1015,6 +1015,62 @@ impl PlaylistFrameObserver for PlaylistDiagnosticObserver {
 mod playlist_diagnostic_capture_tests {
     use super::*;
 
+    fn boundary_test_frame(play_item_index: usize, major_sync: bool, byte: u8) -> StreamFrame {
+        StreamFrame {
+            codec: StreamCodec::TrueHd,
+            play_item_index,
+            clip_id: format!("{play_item_index:05}"),
+            connection_condition: Some(5),
+            source_offset: u64::from(byte),
+            pts_90khz_subticks: Some(i64::from(byte) * 100),
+            duration_90khz_subticks: Some(100),
+            truehd_filtered_offset: Some(usize::from(byte)),
+            truehd_initial_timestamp_prefix: false,
+            truehd_input_timing_16: Some(u16::from(byte) * 40),
+            truehd_restart_output_timings: Vec::new(),
+            parser_branch_advance_samples: None,
+            parser_branch_valid: None,
+            parser_branch_failed_conditions: Vec::new(),
+            ac3_header: None,
+            ac3_frame_complete: None,
+            ac3_crc1_valid: None,
+            ac3_crc2_valid: None,
+            major_sync: Some(major_sync),
+            pcm: None,
+            pcm_decode_error: None,
+            provenance: crate::FrameProvenance::default(),
+            compressed_bytes: vec![byte],
+        }
+    }
+
+    #[test]
+    fn boundary_capture_starts_at_latest_outgoing_major_sync_and_caps_incoming_to_four_aus() {
+        let mut capture = TrueHdBoundaryRawCapture::new(2, 3);
+        capture.observe(&boundary_test_frame(2, false, 1), 0, 0).unwrap();
+        capture.observe(&boundary_test_frame(2, true, 2), 1, 10).unwrap();
+        capture.observe(&boundary_test_frame(2, false, 3), 2, 20).unwrap();
+        capture.observe(&boundary_test_frame(2, true, 4), 3, 30).unwrap();
+        capture.observe(&boundary_test_frame(2, false, 5), 4, 40).unwrap();
+        for byte in 6..=10 {
+            capture.observe(&boundary_test_frame(3, false, byte), usize::from(byte), usize::from(byte) * 10).unwrap();
+        }
+
+        assert!(capture.outgoing_started);
+        assert_eq!(capture.outgoing.bytes, vec![4, 5]);
+        assert_eq!(capture.outgoing.access_units.iter().map(|au| au.trimmed_au_index).collect::<Vec<_>>(), vec![3, 4]);
+        assert_eq!(capture.incoming.bytes, vec![6, 7, 8, 9]);
+        assert_eq!(capture.incoming.access_units.len(), BOUNDARY_CAPTURE_INCOMING_AUS);
+    }
+
+    #[test]
+    fn boundary_capture_reports_missing_outgoing_major_sync_without_inventing_context() {
+        let mut capture = TrueHdBoundaryRawCapture::new(1, 2);
+        capture.observe(&boundary_test_frame(1, false, 1), 0, 0).unwrap();
+        assert!(!capture.outgoing_started);
+        assert!(capture.outgoing.bytes.is_empty());
+        assert!(capture.outgoing.access_units.is_empty());
+    }
+
     #[test]
     fn frame_provenance_counts_playitem_and_physical_file_crossings_separately() {
         let make_span = |elementary_start, elementary_end, segment_index, play_item_index, source_byte_start| {
