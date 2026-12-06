@@ -263,6 +263,10 @@ mod tests {
         assert!(matches!(parsed.command,Command::ExtractFragment{play_item:1,..}));
         assert!(Cli::try_parse_from(["bd-thd-branch","extract-fragment","/disc","00945","--output","fragment.zip"]).is_err());
     }
+    #[test] fn truehd_boundary_capture_option_is_accepted(){
+        let parsed=Cli::try_parse_from(["bd-thd-branch","diagnose","/disc","00945","--output-dir","out","--truehd-boundary-capture","131"]).unwrap();
+        match parsed.command {Command::Diagnose{truehd_boundary_capture,..}=>assert_eq!(truehd_boundary_capture,Some(131)),_=>panic!()}
+    }
     #[test] fn process_requires_audio_layout(){
         let e=Cli::try_parse_from(["bd-thd-branch","process","/disc","00800","--output-dir","out"]).unwrap_err().to_string();
         assert!(e.contains("--audio-layout"));
