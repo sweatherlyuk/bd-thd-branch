@@ -851,7 +851,6 @@ impl PlaylistDiagnosticCapture {
             self.anchor_fields(item_index, all_frame_index, frame);
         let local_pts = self.local_pts(item_index, frame)?;
         if let Some(capture) = self.truehd_boundary_capture.as_mut() {
-            let local_pts = self.local_pts(item_index, frame)?;
             capture.observe_incoming_trimmed(frame, frame_index, local_offset, local_pts)?;
         }
         let duration = frame.duration_90khz_subticks
