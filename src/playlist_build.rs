@@ -834,10 +834,6 @@ impl PlaylistDiagnosticCapture {
         let (item_index, local_offset) = self.local_offset(frame)?;
         let frame_index = self.item_captures[item_index]
             .next_trimmed_frame_index(frame.codec);
-        if let Some(capture) = self.truehd_boundary_capture.as_mut() {
-            let local_pts = self.local_pts(item_index, frame)?;
-            capture.observe_incoming_trimmed(frame, frame_index, local_offset, local_pts)?;
-        }
         let duration_total = match frame.codec {
             StreamCodec::TrueHd => &mut self.item_captures[item_index].truehd_trimmed_duration,
             StreamCodec::Ac3 => &mut self.item_captures[item_index].ac3_trimmed_duration,
@@ -854,6 +850,10 @@ impl PlaylistDiagnosticCapture {
         let (pts_provenance, anchor_pes_index, anchor_offset, anchor_unwrapped, anchor_delta) =
             self.anchor_fields(item_index, all_frame_index, frame);
         let local_pts = self.local_pts(item_index, frame)?;
+        if let Some(capture) = self.truehd_boundary_capture.as_mut() {
+            let local_pts = self.local_pts(item_index, frame)?;
+            capture.observe_incoming_trimmed(frame, frame_index, local_offset, local_pts)?;
+        }
         let duration = frame.duration_90khz_subticks
             .context("trimmed diagnostic frame has no decoded/header-derived duration")?;
         let containing = frame.provenance.pes_anchors.first();
