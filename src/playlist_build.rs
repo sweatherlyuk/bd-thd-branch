@@ -191,20 +191,13 @@ impl TrueHdBoundaryRawCapture {
         }
     }
 
-    fn observe(&mut self, frame: &StreamFrame, trimmed_au_index: usize, local_offset: usize) -> Result<()> {
-        if frame.codec != StreamCodec::TrueHd { return Ok(()); }
-        let outgoing = frame.play_item_index == self.outgoing_play_item;
-        let incoming = frame.play_item_index == self.incoming_play_item;
-        if !outgoing && !incoming { return Ok(()); }
-        if outgoing && frame.major_sync == Some(true) {
-            self.outgoing = TrueHdBoundarySideCapture::default();
-            self.outgoing_started = true;
-        }
-        if outgoing && !self.outgoing_started { return Ok(()); }
-        if incoming && self.incoming.access_units.len() >= BOUNDARY_CAPTURE_INCOMING_AUS { return Ok(()); }
-
-        let side = if outgoing { &mut self.outgoing } else { &mut self.incoming };
-        let limit = if outgoing { MAX_BOUNDARY_CAPTURE_OUTGOING_BYTES } else { MAX_BOUNDARY_CAPTURE_INCOMING_BYTES };
+    fn push_au(
+        side: &mut TrueHdBoundarySideCapture,
+        frame: &StreamFrame,
+        access_unit_index: usize,
+        local_offset: usize,
+        limit: usize,
+    ) -> Result<()> {
         let next_len = side.bytes.len().checked_add(frame.compressed_bytes.len())
             .context("TrueHD boundary capture byte count overflow")?;
         anyhow::ensure!(next_len <= limit,
@@ -221,7 +214,7 @@ impl TrueHdBoundaryRawCapture {
             }).collect();
         side.access_units.push(TrueHdBoundaryCaptureAu {
             play_item_index: frame.play_item_index, clip_id: frame.clip_id.clone(),
-            trimmed_au_index, source_elementary_offset: local_offset,
+            trimmed_au_index: access_unit_index, source_elementary_offset: local_offset,
             global_elementary_offset: frame.source_offset,
             filtered_truehd_offset: frame.truehd_filtered_offset,
             payload_offset, payload_length: frame.compressed_bytes.len(),
@@ -236,6 +229,48 @@ impl TrueHdBoundaryRawCapture {
             physical_sources,
         });
         Ok(())
+    }
+
+    /// Observe outgoing AUs before IN/OUT trimming. A restart header before
+    /// MPLS IN may be required to decode the final outgoing access unit.
+    fn observe_outgoing_context(
+        &mut self,
+        frame: &StreamFrame,
+        access_unit_index: usize,
+        local_offset: usize,
+        local_pts: i64,
+        out_time_45khz: u64,
+    ) -> Result<()> {
+        if frame.codec != StreamCodec::TrueHd || frame.play_item_index != self.outgoing_play_item {
+            return Ok(());
+        }
+        let out_pts = i128::from(out_time_45khz) * 2 * i128::from(PTS_SUBTICKS_PER_TICK);
+        if i128::from(local_pts) > out_pts { return Ok(()); }
+        if frame.major_sync == Some(true) {
+            self.outgoing = TrueHdBoundarySideCapture::default();
+            self.outgoing_started = true;
+        }
+        if self.outgoing_started {
+            Self::push_au(&mut self.outgoing, frame, access_unit_index, local_offset,
+                MAX_BOUNDARY_CAPTURE_OUTGOING_BYTES)?;
+        }
+        Ok(())
+    }
+
+    /// The incoming side starts at the first AU that survives exact MPLS
+    /// IN/OUT trimming, unlike the outgoing restart context above.
+    fn observe_incoming_trimmed(
+        &mut self,
+        frame: &StreamFrame,
+        trimmed_au_index: usize,
+        local_offset: usize,
+    ) -> Result<()> {
+        if frame.codec != StreamCodec::TrueHd || frame.play_item_index != self.incoming_play_item
+            || self.incoming.access_units.len() >= BOUNDARY_CAPTURE_INCOMING_AUS {
+            return Ok(());
+        }
+        Self::push_au(&mut self.incoming, frame, trimmed_au_index, local_offset,
+            MAX_BOUNDARY_CAPTURE_INCOMING_BYTES)
     }
 
     fn write_archive(self, items: &[DiscPlayItemReport], output_dir: &Path, playlist_path: &Path) -> Result<PathBuf> {
@@ -702,6 +737,12 @@ impl PlaylistDiagnosticCapture {
             let pcm = frame.pcm.as_ref();
             let containing = frame.provenance.pes_anchors.first();
             let local_pts = self.local_pts(item_index, frame)?;
+            if let Some(capture) = self.truehd_boundary_capture.as_mut() {
+                capture.observe_outgoing_context(
+                    frame, self.item_captures[item_index].truehd_all_frames,
+                    local_offset, local_pts, self.items[item_index].out_time_45khz,
+                )?;
+            }
             if let Some(filtered_offset) = frame.truehd_filtered_offset {
                 let recent = &mut self.truehd_recent_filtered_items[item_index];
                 if recent.len() == 2 { recent.pop_front(); }
@@ -784,7 +825,7 @@ impl PlaylistDiagnosticCapture {
         let frame_index = self.item_captures[item_index]
             .next_trimmed_frame_index(frame.codec);
         if let Some(capture) = self.truehd_boundary_capture.as_mut() {
-            capture.observe(frame, frame_index, local_offset)?;
+            capture.observe_incoming_trimmed(frame, frame_index, local_offset)?;
         }
         let duration_total = match frame.codec {
             StreamCodec::TrueHd => &mut self.item_captures[item_index].truehd_trimmed_duration,
@@ -1046,13 +1087,14 @@ mod playlist_diagnostic_capture_tests {
     #[test]
     fn boundary_capture_starts_at_latest_outgoing_major_sync_and_caps_incoming_to_four_aus() {
         let mut capture = TrueHdBoundaryRawCapture::new(2, 3);
-        capture.observe(&boundary_test_frame(2, false, 1), 0, 0).unwrap();
-        capture.observe(&boundary_test_frame(2, true, 2), 1, 10).unwrap();
-        capture.observe(&boundary_test_frame(2, false, 3), 2, 20).unwrap();
-        capture.observe(&boundary_test_frame(2, true, 4), 3, 30).unwrap();
-        capture.observe(&boundary_test_frame(2, false, 5), 4, 40).unwrap();
+        capture.observe_outgoing_context(&boundary_test_frame(2, false, 1), 0, 0, 0, 1_000).unwrap();
+        capture.observe_outgoing_context(&boundary_test_frame(2, true, 2), 1, 10, 100, 1_000).unwrap();
+        capture.observe_outgoing_context(&boundary_test_frame(2, false, 3), 2, 20, 200, 1_000).unwrap();
+        capture.observe_outgoing_context(&boundary_test_frame(2, true, 4), 3, 30, 300, 1_000).unwrap();
+        capture.observe_outgoing_context(&boundary_test_frame(2, false, 5), 4, 40, 400, 1_000).unwrap();
         for byte in 6..=10 {
-            capture.observe(&boundary_test_frame(3, false, byte), usize::from(byte), usize::from(byte) * 10).unwrap();
+            capture.observe_incoming_trimmed(&boundary_test_frame(3, false, byte),
+                usize::from(byte), usize::from(byte) * 10).unwrap();
         }
 
         assert!(capture.outgoing_started);
@@ -1065,7 +1107,7 @@ mod playlist_diagnostic_capture_tests {
     #[test]
     fn boundary_capture_reports_missing_outgoing_major_sync_without_inventing_context() {
         let mut capture = TrueHdBoundaryRawCapture::new(1, 2);
-        capture.observe(&boundary_test_frame(1, false, 1), 0, 0).unwrap();
+        capture.observe_outgoing_context(&boundary_test_frame(1, false, 1), 0, 0, 0, 1_000).unwrap();
         assert!(!capture.outgoing_started);
         assert!(capture.outgoing.bytes.is_empty());
         assert!(capture.outgoing.access_units.is_empty());
