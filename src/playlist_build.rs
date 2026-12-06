@@ -585,16 +585,11 @@ impl PlaylistDiagnosticCapture {
                     pcm_tail_local_delta_count: tail_count,
                     pcm_channel_count: channel_count,
                 };
-                let encoded = serde_json::to_vec(&range)
-                    .context("serializing streamed TrueHD internal-timing metadata")?;
                 let writer = self.truehd_internal_timing_writer.as_mut()
                     .context("TrueHD internal-timing scratch writer is unavailable")?;
-                writer.write_all(&encoded)
-                    .context("writing streamed TrueHD internal-timing metadata")?;
-                writer.write_all(b"\\n")
-                    .context("terminating streamed TrueHD internal-timing metadata row")?;
+                let record_len = write_truehd_internal_timing_spool_record(writer, &range)?;
                 let start = self.truehd_internal_spool_offset;
-                let end = start.checked_add(encoded.len() as u64 + 1)
+                let end = start.checked_add(record_len as u64)
                     .context("TrueHD internal-timing scratch offset overflow")?;
                 if let Some((_, item_end)) = &mut self.truehd_internal_item_ranges[item_index] {
                     *item_end = end;
@@ -3660,6 +3655,51 @@ mod streamed_audio_timing_tests {
 
 }
 
+
+/// Write one JSONL record to the full TrueHD internal-timing scratch spool.
+/// The returned length includes the terminating LF byte.
+fn write_truehd_internal_timing_spool_record<W: Write>(
+    writer: &mut W,
+    range: &crate::audio_split::TrueHdRange,
+) -> Result<usize> {
+    let encoded = serde_json::to_vec(range)
+        .context("serializing streamed TrueHD internal-timing metadata")?;
+    writer.write_all(&encoded)
+        .context("writing streamed TrueHD internal-timing metadata")?;
+    writer.write_all(b"\n")
+        .context("terminating streamed TrueHD internal-timing metadata row")?;
+    Ok(encoded.len() + 1)
+}
+
+#[cfg(test)]
+mod truehd_internal_timing_spool_tests {
+    use super::*;
+
+    #[test]
+    fn spool_records_are_separate_newline_terminated_json_lines() {
+        let mut spool = Vec::new();
+        for offset in [12usize, 345usize] {
+            let range = crate::audio_split::TrueHdRange {
+                offset,
+                length: 100,
+                major_sync: offset == 12,
+                ..crate::audio_split::TrueHdRange::default()
+            };
+            write_truehd_internal_timing_spool_record(&mut spool, &range).unwrap();
+        }
+
+        assert_eq!(spool.iter().filter(|byte| **byte == b'\n').count(), 2);
+        assert!(!spool.windows(2).any(|bytes| bytes == b"\\n"));
+
+        let decoded = BufReader::new(spool.as_slice())
+            .lines()
+            .map(|line| serde_json::from_str::<crate::audio_split::TrueHdRange>(&line.unwrap()).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].offset, 12);
+        assert_eq!(decoded[1].offset, 345);
+    }
+}
 
 #[cfg(test)]
 mod bounded_diagnostic_retention_tests {
