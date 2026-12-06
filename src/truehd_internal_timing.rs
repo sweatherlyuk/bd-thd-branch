@@ -614,11 +614,11 @@ impl TrueHdInternalTimingWriter {
     pub fn write_item_from_records(
         &mut self,
         item: &DiscPlayItemReport,
-        write!(self.json, "\n    {{\"play_item_index\":{},\"clip_id\":{},\"access_units\":[",
+        records: Vec<TrueHdInternalAuTiming>,
         timeline: &PlayItemAudioTimeline,
     ) -> Result<()> {
         if self.items_written > 0 { write!(self.json, ",")?; }
-        write!(self.json, "\\n    {{\\"play_item_index\\":{},\\"clip_id\\":{},\\"access_units\\":[",
+        write!(self.json, "\n    {{\"play_item_index\":{},\"clip_id\":{},\"access_units\":[",
             item.index, serde_json::to_string(&item.clip_id)?)?;
         let outgoing_previous_offset = timeline.frames.len().checked_sub(2)
             .and_then(|index| timeline.frames.get(index)).map(|frame| frame.source_offset);
