@@ -111,6 +111,14 @@ fn compare_output_intervals(
     else {
         return (None, None, "output_clock_unavailable".to_owned());
     };
+    let (Some(out_rate), Some(in_rate)) =
+        (outgoing.sample_rate_hz, incoming.sample_rate_hz)
+    else {
+        return (None, None, "sample_rate_unavailable".to_owned());
+    };
+    if out_rate != in_rate {
+        return (None, None, "sample_rate_mismatch".to_owned());
+    }
     let (Some(out_duration), Some(in_duration)) =
         (outgoing.decoded_samples, incoming.decoded_samples)
     else {
@@ -868,6 +876,11 @@ mod tests {
             compare_output_intervals(Some(&wrapped_outgoing), Some(&wrapped_incoming)),
             (Some(40), Some(0), "disjoint_output_intervals".to_owned()),
         );
+        let wrapped_overlap = make_au(0, 40);
+        assert_eq!(
+            compare_output_intervals(Some(&wrapped_outgoing), Some(&wrapped_overlap)),
+            (Some(16), Some(24), "partial_output_interval_overlap".to_owned()),
+        );
     }
 
     #[test]
@@ -902,6 +915,12 @@ mod tests {
         assert_eq!(
             compare_output_intervals(Some(&outgoing), Some(&half_wrap)),
             (None, None, "output_clock_delta_ambiguous_half_wrap".to_owned()),
+        );
+        let mut mismatched_rate = make_au(100, 40);
+        mismatched_rate.sample_rate_hz = Some(96_000);
+        assert_eq!(
+            compare_output_intervals(Some(&outgoing), Some(&mismatched_rate)),
+            (None, None, "sample_rate_mismatch".to_owned()),
         );
         let mut inconsistent = make_au(100, 40);
         inconsistent.restart_output_timings.push(crate::audio_split::TrueHdRestartTiming {
