@@ -86,7 +86,7 @@ fn crc32(bytes: &[u8]) -> u32 {
 
 /// Write a small ZIP32 archive using stored entries, avoiding another runtime
 /// dependency. The diagnostic payloads are deliberately small and bounded.
-fn write_zip(path: &Path, entries: Vec<(&str, Vec<u8>)>) -> Result<()> {
+pub(crate) fn write_zip(path: &Path, entries: Vec<(&str, Vec<u8>)>) -> Result<()> {
     let mut archive = Vec::new();
     let mut central = Vec::new();
     let mut count = 0usize;
