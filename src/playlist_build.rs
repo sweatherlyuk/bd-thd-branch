@@ -574,12 +574,14 @@ impl PlaylistDiagnosticCapture {
                     ..crate::audio_split::TrueHdRange::default()
                 };
                 if let Some(writer) = self.truehd_internal_timing_writer.as_mut() {
-                    serde_json::to_writer(&mut *writer, &range)
+                    let encoded = serde_json::to_vec(&range)
                         .context("serializing streamed TrueHD internal-timing metadata")?;
+                    writer.write_all(&encoded)
+                        .context("writing streamed TrueHD internal-timing metadata")?;
                     writer.write_all(b"\\n")
                         .context("terminating streamed TrueHD internal-timing metadata row")?;
                     let start = self.truehd_internal_spool_offset;
-                    let end = start.checked_add(serde_json::to_vec(&range)?.len() as u64 + 1)
+                    let end = start.checked_add(encoded.len() as u64 + 1)
                         .context("TrueHD internal-timing scratch offset overflow")?;
                     if let Some((_, item_end)) = &mut self.truehd_internal_item_ranges[item_index] {
                         *item_end = end;
