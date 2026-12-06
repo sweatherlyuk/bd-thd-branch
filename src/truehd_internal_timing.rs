@@ -679,6 +679,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compact_capture_keeps_first_and_last_two_trimmed_aus_only() {
+        let item = DiscPlayItemReport {
+            index: 1, clip_id: "00001".to_owned(), in_time_45khz: 100,
+            out_time_45khz: 500, connection_condition: 5,
+            stream_path: String::new(), stream_exists: true, stream_bytes: None,
+            clpi_path: String::new(), clpi_exists: true, clpi_bytes: None,
+            clpi_program_count: None, playlist_truehd_pids: vec![], clpi_truehd_pids: vec![],
+            matched_truehd_pids: vec![], playlist_primary_video_pids: vec![],
+            playlist_primary_video_coding_types: vec![], atc_start_spn: None,
+            stc_start_spn: None, stc_end_spn: None, stc_presentation_range_45khz: None,
+            ep_map_pids: vec![], ep_map_streams: vec![], truehd_ep_lookups: vec![],
+            ep_map_error: None, clpi_error: None,
+        };
+        let scale = 2 * crate::PTS_SUBTICKS_PER_TICK;
+        let mut capture = TrueHdInternalTimingCapture::new(1);
+        for (index, pts) in [0i64, 100, 200, 300, 400, 500, 600].into_iter().enumerate() {
+            let au = TrueHdRange {
+                offset: index * 100, length: 100, major_sync: index == 0,
+                input_timing_16: Some((index as u16) * 40), decoded_samples: Some(40),
+                sample_rate_hz: Some(48000),
+                ..TrueHdRange::default()
+            };
+            capture.observe(&item, index, au, pts * scale).unwrap();
+        }
+        let records = capture.into_edge_records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].iter().map(|record| record.access_unit_index).collect::<Vec<_>>(),
+            vec![1, 2, 4, 5]);
+    }
+
+    #[test]
     fn modular_delta_handles_16_bit_wrap_without_false_backward_jump() {
         assert_eq!(signed_modular_delta(0x0018, 0xfff0), 40);
         assert_eq!(signed_modular_delta(0xfff0, 0x0018), -40);
