@@ -56,9 +56,9 @@ bd-thd-branch diagnose /media/mydisc 00945 --output-dir timing-output --truehd-b
 
 The argument is the one-based **outgoing** PlayItem number; the incoming PlayItem is its immediate successor. The command writes `truehd-boundary-capture-NNN-to-NNN.zip` containing:
 
-- `outgoing.thd`: the most recent major-sync AU in the outgoing PlayItem's trimmed IN/OUT window, followed by every subsequent trimmed AU through its final AU.
+- `outgoing.thd`: the most recent major-sync AU at or before the outgoing PlayItem's final IN/OUT-eligible AU (including any pre-IN decoder context), followed by every AU through that final AU. No post-OUT AUs are included.
 - `incoming.thd`: the first four trimmed AUs from the incoming PlayItem.
-- `access-units.json`: per-AU payload offsets/lengths, trimmed AU index, local/global elementary-stream offsets, input/restart timing, PTS/duration, decoded sample format, and physical M2TS source spans.
+- `access-units.json`: per-AU payload offsets/lengths, AU index, local/global elementary-stream offsets, local/global PTS, whether the AU lies inside MPLS IN/OUT, input/restart timing, duration, decoded sample format, and physical M2TS source spans.
 - `capture.json`: playlist/clip/PID identity, byte counts, and whether a major-sync restart point was captured.
 
 The capture copies unchanged compressed AU payloads from the existing TrueHD extractor/observer path; it does not slice arbitrary M2TS byte ranges or change frame selection. It is bounded to 64 MiB of outgoing data and 8 MiB of incoming data. If no major-sync AU occurs in the trimmed outgoing window, `outgoing.thd` is empty and the metadata explicitly reports that the restart context is unavailable. The capture is diagnostic evidence, not a claim that it recreates all earlier decoder state.
