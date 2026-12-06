@@ -4,6 +4,13 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: Release tag to create (e.g. v0.1.0)
+        required: true
+        default: v0.1.0
+        type: string
 
 permissions:
   contents: write
@@ -21,12 +28,12 @@ jobs:
       - name: Build release binary
         run: cargo build --release
       - name: Package Linux executable
-        run: tar -czf bd-thd-branch-${{ github.ref_name }}-linux-x86_64.tar.gz -C target/release bd-thd-branch
+        run: tar -czf bd-thd-branch-${{ inputs.tag_name || github.ref_name }}-linux-x86_64.tar.gz -C target/release bd-thd-branch
       - name: Upload Linux package
         uses: actions/upload-artifact@v4
         with:
           name: linux-release
-          path: bd-thd-branch-${{ github.ref_name }}-linux-x86_64.tar.gz
+          path: bd-thd-branch-${{ inputs.tag_name || github.ref_name }}-linux-x86_64.tar.gz
           if-no-files-found: error
 
   windows:
@@ -42,12 +49,12 @@ jobs:
         run: cargo build --release
       - name: Package Windows executable
         shell: pwsh
-        run: Compress-Archive -Path target/release/bd-thd-branch.exe -DestinationPath "bd-thd-branch-${{ github.ref_name }}-windows-x86_64.zip"
+        run: Compress-Archive -Path target/release/bd-thd-branch.exe -DestinationPath "bd-thd-branch-${{ inputs.tag_name || github.ref_name }}-windows-x86_64.zip"
       - name: Upload Windows package
         uses: actions/upload-artifact@v4
         with:
           name: windows-release
-          path: bd-thd-branch-${{ github.ref_name }}-windows-x86_64.zip
+          path: bd-thd-branch-${{ inputs.tag_name || github.ref_name }}-windows-x86_64.zip
           if-no-files-found: error
 
   publish:
@@ -66,9 +73,11 @@ jobs:
       - name: Publish release assets
         uses: softprops/action-gh-release@v2
         with:
-          name: bd-thd-branch ${{ github.ref_name }}
+          name: bd-thd-branch ${{ inputs.tag_name || github.ref_name }}
+          tag_name: ${{ inputs.tag_name || github.ref_name }}
+          target_commitish: main
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |
-            dist/bd-thd-branch-${{ github.ref_name }}-linux-x86_64.tar.gz
-            dist/bd-thd-branch-${{ github.ref_name }}-windows-x86_64.zip
+            dist/bd-thd-branch-${{ inputs.tag_name || github.ref_name }}-linux-x86_64.tar.gz
+            dist/bd-thd-branch-${{ inputs.tag_name || github.ref_name }}-windows-x86_64.zip
