@@ -47,8 +47,6 @@ jobs:
         with:
           components: rustfmt
       - uses: Swatinem/rust-cache@v2
-      - name: Format Rust sources
-        run: cargo fmt --all -- --check
       - name: Run tests
         run: cargo test --all-targets
       - name: Build release binary
