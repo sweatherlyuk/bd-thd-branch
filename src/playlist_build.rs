@@ -299,7 +299,7 @@ impl TrueHdBoundaryRawCapture {
                 "m2ts": outgoing.stream_path, "truehd_pid": outgoing.matched_truehd_pids.first().copied(),
                 "trimmed_au_count_captured": self.outgoing.access_units.len(),
                 "payload_bytes": self.outgoing.bytes.len(), "context_status": context_status,
-                "context_definition": "Most recent major-sync AU in the outgoing PlayItem's trimmed IN/OUT window, followed by all subsequent trimmed AUs through the final AU. If no major sync is found, outgoing.thd is empty."
+                "context_definition": "Most recent major-sync AU at or before the outgoing PlayItem's final IN/OUT-eligible AU, including any preceding AUs before MPLS IN, followed by all AUs through that final AU. No AUs after MPLS OUT are included. If no major sync is found, outgoing.thd is empty."
             },
             "incoming": {
                 "play_item_index": incoming.index, "clip_id": incoming.clip_id,
