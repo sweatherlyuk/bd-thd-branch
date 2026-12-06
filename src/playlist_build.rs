@@ -578,7 +578,7 @@ impl PlaylistDiagnosticCapture {
                         .context("serializing streamed TrueHD internal-timing metadata")?;
                     writer.write_all(&encoded)
                         .context("writing streamed TrueHD internal-timing metadata")?;
-                    writer.write_all(b"\\n")
+                    writer.write_all(b"\n")
                         .context("terminating streamed TrueHD internal-timing metadata row")?;
                     let start = self.truehd_internal_spool_offset;
                     let end = start.checked_add(encoded.len() as u64 + 1)
