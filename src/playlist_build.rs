@@ -1098,11 +1098,11 @@ mod playlist_diagnostic_capture_tests {
     #[test]
     fn boundary_capture_starts_at_latest_outgoing_major_sync_and_caps_incoming_to_four_aus() {
         let mut capture = TrueHdBoundaryRawCapture::new(2, 3);
-        capture.observe_outgoing_context(&boundary_test_frame(2, false, 1), 0, 0, 0, 1_000).unwrap();
-        capture.observe_outgoing_context(&boundary_test_frame(2, true, 2), 1, 10, 100, 1_000).unwrap();
-        capture.observe_outgoing_context(&boundary_test_frame(2, false, 3), 2, 20, 200, 1_000).unwrap();
-        capture.observe_outgoing_context(&boundary_test_frame(2, true, 4), 3, 30, 300, 1_000).unwrap();
-        capture.observe_outgoing_context(&boundary_test_frame(2, false, 5), 4, 40, 400, 1_000).unwrap();
+        capture.observe_outgoing_context(&boundary_test_frame(2, false, 1), 0, 0, 0, 500, 1_000).unwrap();
+        capture.observe_outgoing_context(&boundary_test_frame(2, true, 2), 1, 10, 100, 500, 1_000).unwrap();
+        capture.observe_outgoing_context(&boundary_test_frame(2, false, 3), 2, 20, 200, 500, 1_000).unwrap();
+        capture.observe_outgoing_context(&boundary_test_frame(2, true, 4), 3, 30, 400, 500, 1_000).unwrap();
+        capture.observe_outgoing_context(&boundary_test_frame(2, false, 5), 4, 40, 600, 500, 1_000).unwrap();
         for byte in 6..=10 {
             capture.observe_incoming_trimmed(&boundary_test_frame(3, false, byte),
                 usize::from(byte), usize::from(byte) * 10, i64::from(byte) * 100).unwrap();
@@ -1110,7 +1110,8 @@ mod playlist_diagnostic_capture_tests {
 
         assert!(capture.outgoing_started);
         assert_eq!(capture.outgoing.bytes, vec![4, 5]);
-        assert_eq!(capture.outgoing.access_units.iter().map(|au| au.trimmed_au_index).collect::<Vec<_>>(), vec![3, 4]);
+        assert_eq!(capture.outgoing.access_units.iter().map(|au| au.access_unit_index).collect::<Vec<_>>(), vec![3, 4]);
+        assert_eq!(capture.outgoing.access_units.iter().map(|au| au.within_mpls_in_out_window).collect::<Vec<_>>(), vec![false, true]);
         assert_eq!(capture.incoming.bytes, vec![6, 7, 8, 9]);
         assert_eq!(capture.incoming.access_units.len(), BOUNDARY_CAPTURE_INCOMING_AUS);
     }
@@ -1118,7 +1119,7 @@ mod playlist_diagnostic_capture_tests {
     #[test]
     fn boundary_capture_reports_missing_outgoing_major_sync_without_inventing_context() {
         let mut capture = TrueHdBoundaryRawCapture::new(1, 2);
-        capture.observe_outgoing_context(&boundary_test_frame(1, false, 1), 0, 0, 0, 1_000).unwrap();
+        capture.observe_outgoing_context(&boundary_test_frame(1, false, 1), 0, 0, 0, 0, 1_000).unwrap();
         assert!(!capture.outgoing_started);
         assert!(capture.outgoing.bytes.is_empty());
         assert!(capture.outgoing.access_units.is_empty());
