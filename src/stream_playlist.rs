@@ -1095,6 +1095,9 @@ mod tests {
                         samples: vec![0.25, 0.5, 0.75, 1.0],
                     });
                     candidate.major_sync = Some(item == 2);
+                    if item == 2 {
+                        candidate.truehd_decoder_duplicate = Some(true);
+                    }
                 }
                 writer.push_frame(candidate).unwrap();
             }
@@ -1112,7 +1115,7 @@ mod tests {
         assert_eq!(decisions.len(), 22, "each of the 22 in-window frames receives one selector decision");
         assert!(decisions.iter().any(|(_, disposition, reason)|
             *disposition == FrameDisposition::Dropped
-                && reason == "dropped_outgoing_pcm_duplicate"
+                && reason == "dropped_incoming_truehd_decoder_duplicate"
         ));
         assert_eq!(report.selected_frame_count, 21);
         assert_eq!(report.dropped_frame_count, 1);
