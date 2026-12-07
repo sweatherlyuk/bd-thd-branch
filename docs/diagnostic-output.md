@@ -14,6 +14,12 @@ Diagnostics must scale with the number of PlayItems and meaningful boundary/erro
 - Keep parser/extractor failures and incomplete-tail evidence in the dedicated bounded error report.
 - Use the branch-timing and PCM-boundary reports for the small before/after windows around seamless joins. `diagnose` gathers PCM and effective output-clock evidence together; `process --frame-matching output-timing` remains TrueHD-only and does not generate AC-3 matching reports.
 
+## Per-strategy potential output estimates
+
+The default `diagnose` console summary reports a separate hypothetical output count and duration for each implemented matcher: PCM TrueHD, TrueHD output timing, and PCM AC-3. Each estimate starts from the corresponding stream after MPLS PlayItem IN/OUT trimming. It subtracts only frames whose decision is `dropped` by that matcher; a duplicate candidate retained for sync safety is not subtracted. The estimate is independent per strategy and does not combine matcher results.
+
+Boundary frames are identified by PlayItem index and source offset when accumulating exclusions, so an AU/frame observed at two adjacent joins is counted only once. The potential output duration is the MPLS-trimmed duration minus the decoded/header-derived durations of those distinct excluded frames. If a required dropped-frame duration is unavailable or inconsistent, the duration is reported as unavailable rather than approximated by a fixed frame rate. These are estimates for comparison only: `diagnose` does not remove frames or create output streams.
+
 ## Explicit high-volume modes
 
 Detailed all-frame timing is available only when explicitly requested with `--full-audio-timing`. Full TrueHD internal-clock metadata is available only when explicitly requested with `--full-truehd-internal-timing`. These modes may produce large outputs and must not be enabled implicitly by ordinary diagnostics.
