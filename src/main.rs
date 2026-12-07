@@ -266,8 +266,8 @@ fn run()->Result<()> {
             println!("  {:<34} {}", "TrueHD comparisons made:", format_count(matching.pcm_truehd.boundary_comparisons));
             println!("  {:<34} {}", "TrueHD duplicate AUs identified:", format_count(matching.pcm_truehd.duplicate_candidates));
             println!("  {:<34} {}", "AC-3 comparisons made:", format_count(matching.pcm_ac3.boundary_comparisons));
-            println!();
             println!("  {:<34} {}", "AC-3 duplicate frames identified:", format_count(matching.pcm_ac3.duplicate_candidates));
+            println!();
             println!("  {:<34} {} (Duration {})", "TrueHD AUs retained after duplicate removal:",
                 format_count(report.pcm_truehd_output.output_frame_count),
                 format_stream_length(report.pcm_truehd_output.output_duration_90khz_subticks));
