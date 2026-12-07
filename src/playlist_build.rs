@@ -1,4 +1,5 @@
 //! Playlist-level TrueHD and AC-3 stream construction.
+//! Strategy estimates are accumulated from the same live selector decisions.
 //!
 //! TrueHD branch selection is based on decoded PCM duplicate detection. Retained
 //! compressed access units are copied unchanged; lossless-check repair and output
