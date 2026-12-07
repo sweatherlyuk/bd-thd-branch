@@ -1986,6 +1986,7 @@ fn record_frame_provenance(
 pub struct PlaylistBuildReport {
     pub disc_scan: DiscScanReport,
     pub audio_layout: String,
+    pub frame_matching_strategy: FrameMatchingStrategy,
     pub truehd_output: Option<String>,
     pub ac3_output: Option<String>,
     pub interleaved_output: Option<String>,
@@ -3030,6 +3031,7 @@ pub fn build_playlist_candidates_with_strategy(
     Ok(PlaylistBuildReport {
         disc_scan: scan,
         audio_layout: if output_timing_only { "truehd-only".to_string() } else { audio_layout.to_string() },
+        frame_matching_strategy,
         truehd_output,
         ac3_output,
         interleaved_output,
@@ -3081,6 +3083,11 @@ pub struct PlayItemTrueHdExtractorErrorDiagnostic {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlaylistTimingReport {
     pub play_item_count: usize,
+    pub frame_matching_strategy: FrameMatchingStrategy,
+    pub output_timing_boundary_count: usize,
+    pub output_timing_overlap_boundary_count: usize,
+    pub output_timing_exact_duplicate_boundary_count: usize,
+    pub output_timing_disjoint_boundary_count: usize,
     pub truehd_access_unit_count: usize,
     pub ac3_frame_count: usize,
     pub truehd_trimmed_access_unit_count: usize,
@@ -3239,6 +3246,26 @@ pub fn build_playlist_timing_diagnostics_with_boundary_captures(
     decoder_video_validation: bool,
     boundary_capture_outgoing: &[usize],
 ) -> Result<PlaylistTimingReport> {
+    build_playlist_timing_diagnostics_with_strategy_and_boundary_captures(
+        disc_root, playlist, output_dir, include_truehd_internal_timing,
+        full_truehd_internal_timing, full_audio_timing, decoder_video_validation,
+        FrameMatchingStrategy::Pcm, boundary_capture_outgoing,
+    )
+}
+
+/// Diagnose using the same selected matching strategy as process. The shared
+/// playlist selector remains the sole source of keep/drop decisions.
+pub fn build_playlist_timing_diagnostics_with_strategy_and_boundary_captures(
+    disc_root: &Path,
+    playlist: &Path,
+    output_dir: &Path,
+    include_truehd_internal_timing: bool,
+    full_truehd_internal_timing: bool,
+    full_audio_timing: bool,
+    decoder_video_validation: bool,
+    frame_matching_strategy: FrameMatchingStrategy,
+    boundary_capture_outgoing: &[usize],
+) -> Result<PlaylistTimingReport> {
     let scan = scan_disc_folder(disc_root, playlist)?;
     let connection_conditions = scan.items.iter()
         .map(|item| item.connection_condition)
@@ -3342,7 +3369,7 @@ pub fn build_playlist_timing_diagnostics_with_boundary_captures(
                 .then_some(item.playlist_primary_video_coding_types[0]),
         })
     }).collect::<Result<Vec<_>>>()?;
-    let stream_plan = PlaylistStreamPlan::new(stream_items)
+    let stream_plan = PlaylistStreamPlan::new_with_strategy(stream_items, frame_matching_strategy)
         .context("constructing authoritative diagnostic streaming plan")?;
 
     // Route selected primary-video packets from the same shared source pass
@@ -3779,6 +3806,11 @@ pub fn build_playlist_timing_diagnostics_with_boundary_captures(
 
     Ok(PlaylistTimingReport {
         play_item_count: scan.items.len(),
+        frame_matching_strategy,
+        output_timing_boundary_count: stream_report.truehd_writer.output_timing_boundary_count,
+        output_timing_overlap_boundary_count: stream_report.truehd_writer.output_timing_overlap_boundary_count,
+        output_timing_exact_duplicate_boundary_count: stream_report.truehd_writer.output_timing_exact_duplicate_boundary_count,
+        output_timing_disjoint_boundary_count: stream_report.truehd_writer.output_timing_disjoint_boundary_count,
         truehd_access_unit_count,
         ac3_frame_count,
         duplicate_truehd_aus_removed,
