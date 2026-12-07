@@ -2,7 +2,7 @@
 
 Reconstruct playlist-level TrueHD and AC-3 audio from an explicitly selected playlist in an accessible, extracted Blu-ray BDMV folder.
 
-The tool does not decrypt discs or circumvent DRM. It preserves compressed audio payloads, removes TrueHD boundary AUs when the stateful TrueHD decoder marks the incoming AU as a duplicate rendering of an earlier output time, removes AC-3 boundary frames only when decoded PCM confirms duplicate content, and repairs dependent TrueHD integrity fields when required.
+The tool does not decrypt discs or circumvent DRM. It preserves compressed audio payloads, applies an explicitly selected TrueHD boundary-matching strategy during processing, compares AC-3 boundary PCM where applicable, and repairs dependent TrueHD integrity fields when required. The diagnostic command evaluates all implemented matchers without choosing one.
 
 ## Commands
 
