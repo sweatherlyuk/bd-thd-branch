@@ -1129,7 +1129,16 @@ fn evaluate_matcher_boundary(
 ) -> Result<Vec<MatcherFrameDecision>> {
     let mut queue = BoundaryFrameQueue::new_with_strategy(outgoing.codec, strategy);
     queue.push(outgoing.clone(), |_| Ok(()))?;
-    let decisions = queue.push(incoming.clone(), |_| Ok(()))?;
+    let mut decisions = queue.push(incoming.clone(), |_| Ok(()))?;
+    if decisions.len() == 1 {
+        let mut incoming_decision = queue.finish(|_| Ok(()))?
+            .context("boundary matcher did not retain its incoming frame")?;
+        incoming_decision.reason = decisions[0].reason;
+        incoming_decision.output_timing_relation = decisions[0].output_timing_relation.clone();
+        incoming_decision.output_start_delta_samples_signed = decisions[0].output_start_delta_samples_signed;
+        incoming_decision.output_interval_overlap_samples = decisions[0].output_interval_overlap_samples;
+        decisions.push(incoming_decision);
+    }
     Ok(decisions.into_iter().map(|decision| MatcherFrameDecision {
         source_offset: decision.source_offset,
         disposition: match decision.disposition {
