@@ -1151,9 +1151,9 @@ impl PlaylistDiagnosticCapture {
     fn representative_frame_duration(&self, codec: StreamCodec) -> Option<i64> {
         let (histogram, expected_count) = match codec {
             StreamCodec::TrueHd => (&self.truehd_frame_duration_histogram,
-                self.item_captures.iter().map(|item| item.truehd_all_frames).sum()),
+                self.item_captures.iter().map(|item| item.truehd_all_frames).sum::<usize>()),
             StreamCodec::Ac3 => (&self.ac3_frame_duration_histogram,
-                self.item_captures.iter().map(|item| item.ac3_all_frames).sum()),
+                self.item_captures.iter().map(|item| item.ac3_all_frames).sum::<usize>()),
         };
         median_frame_duration(histogram, expected_count)
     }
@@ -3914,10 +3914,6 @@ pub fn build_playlist_timing_diagnostics_with_strategy_and_boundary_captures(
     let mut ac3_frame_count = 0usize;
     let mut truehd_trimmed_access_unit_count = 0usize;
     let mut ac3_trimmed_frame_count = 0usize;
-    let mut truehd_extracted_duration = Some(0i128);
-    let mut ac3_extracted_duration = Some(0i128);
-    let mut truehd_trimmed_duration = Some(0i128);
-    let mut ac3_trimmed_duration = Some(0i128);
     let mut truehd_frame_provenance = FrameProvenanceSummary::default();
     let mut ac3_frame_provenance = FrameProvenanceSummary::default();
     let mut pusi_prefix_play_items;
@@ -4012,16 +4008,16 @@ pub fn build_playlist_timing_diagnostics_with_strategy_and_boundary_captures(
         }
     }
 
-    truehd_extracted_duration = duration_for_frame_count(
+    let truehd_extracted_duration = duration_for_frame_count(
         truehd_access_unit_count, truehd_frame_duration_90khz_subticks,
     ).map(i128::from);
-    ac3_extracted_duration = duration_for_frame_count(
+    let ac3_extracted_duration = duration_for_frame_count(
         ac3_frame_count, ac3_frame_duration_90khz_subticks,
     ).map(i128::from);
-    truehd_trimmed_duration = duration_for_frame_count(
+    let truehd_trimmed_duration = duration_for_frame_count(
         truehd_trimmed_access_unit_count, truehd_frame_duration_90khz_subticks,
     ).map(i128::from);
-    ac3_trimmed_duration = duration_for_frame_count(
+    let ac3_trimmed_duration = duration_for_frame_count(
         ac3_trimmed_frame_count, ac3_frame_duration_90khz_subticks,
     ).map(i128::from);
 
@@ -4041,6 +4037,7 @@ pub fn build_playlist_timing_diagnostics_with_strategy_and_boundary_captures(
         total.checked_add(i128::from(duration))
     });
     let video_selected_duration = video_timing.play_items.iter().try_fold(0i128, |total, item| {
+        if item.picture_units_are_frames != Some(true) { return None; }
         let count = item.selected_video_frame_count?;
         let duration = duration_for_frame_count(count, item.median_picture_interval_90khz_subticks)?;
         total.checked_add(i128::from(duration))
@@ -4659,6 +4656,22 @@ mod frame_matcher_output_estimate_tests {
     use super::*;
 
     #[test]
+    fn median_frame_duration_uses_the_middle_duration_and_requires_complete_coverage() {
+        let odd = BTreeMap::from([(10, 1), (20, 3), (30, 1)]);
+        assert_eq!(median_frame_duration(&odd, 5), Some(20));
+        let even = BTreeMap::from([(10, 1), (20, 1), (30, 1), (40, 1)]);
+        assert_eq!(median_frame_duration(&even, 4), Some(25));
+        assert_eq!(median_frame_duration(&even, 5), None);
+    }
+
+    #[test]
+    fn frame_count_duration_uses_one_representative_frame_duration() {
+        assert_eq!(duration_for_frame_count(12, Some(3_000)), Some(36_000));
+        assert_eq!(duration_for_frame_count(0, None), Some(0));
+        assert_eq!(duration_for_frame_count(1, None), None);
+    }
+
+    #[test]
     fn matcher_output_estimate_uses_output_count_times_one_frame_duration() {
         let exclusions = MatcherExclusionSummary {
             excluded_frame_count: 2,
@@ -4671,14 +4684,14 @@ mod frame_matcher_output_estimate_tests {
     }
 
     #[test]
-    fn matcher_output_duration_is_unavailable_when_an_excluded_duration_is_unknown() {
+    fn matcher_output_duration_uses_the_representative_duration_not_drop_measurements() {
         let exclusions = MatcherExclusionSummary {
             excluded_frame_count: 1,
             excluded_duration_90khz_subticks: None,
         };
-        let estimate = estimate_matcher_output(10, Some(1_000), &exclusions).unwrap();
+        let estimate = estimate_matcher_output(10, Some(75), &exclusions).unwrap();
         assert_eq!(estimate.output_frame_count, 9);
-        assert_eq!(estimate.output_duration_90khz_subticks, None);
+        assert_eq!(estimate.output_duration_90khz_subticks, Some(675));
     }
 
     #[test]
