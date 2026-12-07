@@ -1209,7 +1209,7 @@ impl PlaylistDiagnosticCapture {
             let stream = match frame.codec { StreamCodec::TrueHd => "TRUEHD", StreamCodec::Ac3 => "AC3" };
             let duration = frame.duration_90khz_subticks.map(|value| value.to_string()).unwrap_or_default();
             let spans = format!("{:?}", frame.provenance.physical_sources);
-            writeln!(writer, "FRAME,{},{},{},{},{},{},{},{},{},{},{},{},,,,,",
+            writeln!(writer, "FRAME,{},{},{},{},{},{},{},{},{},{},{},{},,,,",
                 stream, frame.play_item_index, csv_field(&frame.clip_id), reason_text,
                 local_pts, duration, self.items[item_index].in_time_45khz,
                 self.items[item_index].out_time_45khz, csv_field(&self.items[item_index].stream_path),

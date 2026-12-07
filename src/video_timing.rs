@@ -597,7 +597,7 @@ fn write_video_mpls_trim_row(
     reason: &str,
     pts_subticks: i64,
 ) -> std::io::Result<()> {
-    writeln!(writer, "FRAME,VIDEO,{},{},{},{},{},{},{},{},{},{},{},,,,,",
+    writeln!(writer, "FRAME,VIDEO,{},{},{},{},{},{},{},{},{},{},{},,,,",
         item.index, csv_escape_video(&item.clip_id), reason, pts_subticks,
         item.in_time_45khz, item.out_time_45khz, au.access_unit_index,
         au.elementary_start, au.elementary_end, au.containing_pes_index,
