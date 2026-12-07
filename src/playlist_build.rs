@@ -4285,6 +4285,10 @@ mod streamed_audio_timing_tests {
             major_sync: Some(false),
             truehd_decoder_duplicate: None,
             duration_90khz_subticks: Some(100),
+            output_timing_relation: None,
+            output_start_delta_samples_signed: None,
+            output_interval_overlap_samples: None,
+            boundary_outgoing: false,
             reason: "dropped_outgoing_pcm_duplicate",
         }];
         write_audio_timing_csv_from_stream(&output, &streamed, &decisions).unwrap();
