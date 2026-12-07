@@ -3503,7 +3503,7 @@ pub fn build_playlist_timing_diagnostics_with_strategy_and_boundary_captures(
     full_truehd_internal_timing: bool,
     full_audio_timing: bool,
     decoder_video_validation: bool,
-    frame_matching_strategy: FrameMatchingStrategy,
+    _frame_matching_strategy: FrameMatchingStrategy,
     boundary_capture_outgoing: &[usize],
 ) -> Result<PlaylistTimingReport> {
     let scan = scan_disc_folder(disc_root, playlist)?;
@@ -3610,7 +3610,7 @@ pub fn build_playlist_timing_diagnostics_with_strategy_and_boundary_captures(
                 .then_some(item.playlist_primary_video_coding_types[0]),
         })
     }).collect::<Result<Vec<_>>>()?;
-    let stream_plan = PlaylistStreamPlan::new_with_strategy(stream_items, frame_matching_strategy)
+    let stream_plan = PlaylistStreamPlan::new_with_strategy(stream_items, FrameMatchingStrategy::Pcm)
         .context("constructing authoritative diagnostic streaming plan")?;
 
     // Route selected primary-video packets from the same shared source pass
