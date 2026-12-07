@@ -369,6 +369,11 @@ pub struct PlaylistStreamWriterReport {
     pub max_pending_frames: usize,
     pub max_pending_payload_bytes: usize,
     pub pcm_decode_failure_count: usize,
+    /// Output-timing boundary comparisons, counted once per outgoing PlayItem.
+    pub output_timing_boundary_count: usize,
+    pub output_timing_overlap_boundary_count: usize,
+    pub output_timing_exact_duplicate_boundary_count: usize,
+    pub output_timing_disjoint_boundary_count: usize,
     pub per_play_item_frame_counts: Vec<usize>,
     pub initial_offset_90khz_subticks: Option<i64>,
     pub timeline_frame_count: usize,
@@ -739,6 +744,26 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
             .saturating_add(decisions.iter().filter(|decision|
                 decision.disposition == FrameDisposition::Dropped
             ).count());
+        if self.strategy == FrameMatchingStrategy::OutputTiming {
+            for decision in decisions.iter().filter(|decision| decision.boundary_outgoing) {
+                if let Some(relation) = decision.output_timing_relation.as_deref() {
+                    self.report.output_timing_boundary_count =
+                        self.report.output_timing_boundary_count.saturating_add(1);
+                    if decision.output_interval_overlap_samples.unwrap_or(0) > 0 {
+                        self.report.output_timing_overlap_boundary_count =
+                            self.report.output_timing_overlap_boundary_count.saturating_add(1);
+                    }
+                    if relation == "same_output_interval" {
+                        self.report.output_timing_exact_duplicate_boundary_count =
+                            self.report.output_timing_exact_duplicate_boundary_count.saturating_add(1);
+                    }
+                    if relation == "disjoint_output_intervals" {
+                        self.report.output_timing_disjoint_boundary_count =
+                            self.report.output_timing_disjoint_boundary_count.saturating_add(1);
+                    }
+                }
+            }
+        }
         Ok(decisions)
     }
 
