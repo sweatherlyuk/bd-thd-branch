@@ -335,6 +335,19 @@ mod tests {
         let parsed=Cli::try_parse_from(["bd-thd-branch","diagnose","/disc","00945","--output-dir","out","--frame-matching","pcm","--truehd-boundary-capture","3,7,131"]).unwrap();
         match parsed.command {Command::Diagnose{truehd_boundary_capture,..}=>assert_eq!(truehd_boundary_capture,vec![3,7,131]),_=>panic!()}
     }
+    #[test]
+    fn frame_matching_strategy_is_mandatory_for_process_and_diagnose() {
+        let process = Cli::try_parse_from([
+            "bd-thd-branch", "process", "/disc", "00800", "--output-dir", "out",
+            "--audio-layout", "separate",
+        ]);
+        assert!(process.is_err());
+        let diagnose = Cli::try_parse_from([
+            "bd-thd-branch", "diagnose", "/disc", "00800", "--output-dir", "out",
+        ]);
+        assert!(diagnose.is_err());
+    }
+
     #[test] fn process_requires_audio_layout(){
         let e=Cli::try_parse_from(["bd-thd-branch","process","/disc","00800","--output-dir","out","--frame-matching","pcm"]).unwrap_err().to_string();
         assert!(e.contains("--audio-layout"));
