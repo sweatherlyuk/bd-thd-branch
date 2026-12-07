@@ -278,8 +278,6 @@ fn run()->Result<()> {
                 None => println!("Final video stream size: unavailable (length {})",
                     format_stream_length(report.video_selected_duration_90khz_subticks)),
             }
-            let output_timing_removed = report.frame_matching_diagnostics.output_timing_truehd
-                .removed_outgoing_frames + report.frame_matching_diagnostics.output_timing_truehd.removed_incoming_frames;
             println!("Potential output after PCM / TrueHD matching:");
             println!("  Access units: {} ({} would be excluded)",
                 report.pcm_truehd_output.output_frame_count,
