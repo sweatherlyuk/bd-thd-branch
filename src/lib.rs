@@ -1907,7 +1907,7 @@ mod lossless_audit_tests {
             sampling_frequency: 48000,
             sample_length: 16,
             channel_count: 1,
-            pcm_data: pcm,
+            pcm_data: pcm.to_vec(),
             channel_labels: Vec::new(),
             oamd: Vec::new(),
             is_duplicate: false,
