@@ -1097,6 +1097,7 @@ mod playlist_diagnostic_capture_tests {
             truehd_initial_timestamp_prefix: false,
             truehd_input_timing_16: Some(u16::from(byte) * 40),
             truehd_restart_output_timings: Vec::new(),
+            truehd_effective_output_timing_16: None,
             parser_branch_advance_samples: None,
             parser_branch_valid: None,
             parser_branch_failed_conditions: Vec::new(),
