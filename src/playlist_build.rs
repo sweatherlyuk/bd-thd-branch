@@ -1141,13 +1141,26 @@ fn evaluate_matcher_boundary(
         output_timing_relation: decision.output_timing_relation,
         output_start_delta_samples_signed: decision.output_start_delta_samples_signed,
         output_interval_overlap_samples: decision.output_interval_overlap_samples,
-        effective_output_timing_source: (decision.codec == StreamCodec::TrueHd).then(|| {
-            if decision.major_sync == Some(false) {
-                "inferred_from_preceding_major_sync".to_owned()
+        effective_output_timing_16: if decision.codec == StreamCodec::TrueHd {
+            if decision.source_offset == outgoing.source_offset {
+                outgoing.truehd_effective_output_timing_16
             } else {
-                "explicit_restart_header".to_owned()
+                incoming.truehd_effective_output_timing_16
             }
-        }),
+        } else { None },
+        effective_output_timing_source: if decision.codec != StreamCodec::TrueHd {
+            None
+        } else {
+            let source = if decision.source_offset == outgoing.source_offset { outgoing } else { incoming };
+            if !source.truehd_restart_output_timings.is_empty() {
+                Some("explicit_restart_header".to_owned())
+            } else if source.major_sync == Some(false) {
+                Some("inferred_from_preceding_major_sync".to_owned())
+            } else {
+                None
+            }
+        },
+        pcm_available: outgoing.pcm.is_some() && incoming.pcm.is_some(),
     }).collect())
 }
 
@@ -1179,13 +1192,19 @@ fn accumulate_matcher_summary(
             _ => summary.inconclusive_comparisons = summary.inconclusive_comparisons.saturating_add(1),
         }
     } else if reason == "pcm_duplicate_not_confirmed" {
-        summary.non_matches = summary.non_matches.saturating_add(1);
+        if decisions.iter().any(|decision| !decision.pcm_available) {
+            summary.inconclusive_comparisons = summary.inconclusive_comparisons.saturating_add(1);
+        } else {
+            summary.non_matches = summary.non_matches.saturating_add(1);
+        }
     } else if reason == "non_adjacent_playitem_boundary"
         || reason == "unsupported_or_unknown_connection_condition"
     {
         summary.inconclusive_comparisons = summary.inconclusive_comparisons.saturating_add(1);
     }
-    if reason.contains("sync_safety") || reason.contains("major_sync_or_unknown") {
+    if (reason.contains("sync_safety") || reason.contains("major_sync_or_unknown"))
+        && !decisions.iter().any(|decision| decision.disposition == "dropped")
+    {
         summary.retained_for_sync_safety = summary.retained_for_sync_safety.saturating_add(1);
     }
     for (index, decision) in decisions.iter().enumerate() {
@@ -3225,7 +3244,9 @@ pub struct MatcherFrameDecision {
     pub output_timing_relation: Option<String>,
     pub output_start_delta_samples_signed: Option<i32>,
     pub output_interval_overlap_samples: Option<usize>,
+    pub effective_output_timing_16: Option<u16>,
     pub effective_output_timing_source: Option<String>,
+    pub pcm_available: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
