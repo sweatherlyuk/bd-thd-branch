@@ -20,26 +20,6 @@ use crate::{
 };
 
 
-/// Calculate retained audio duration using the same checked frame-duration
-/// arithmetic as the processing writer. Diagnostic mode starts with the sum of
-/// all trimmed frame durations and subtracts durations of selector-dropped frames.
-fn output_duration_after_duplicate_removal(
-    trimmed_duration: Option<i128>,
-    decisions: &[FrameSelectionDecision],
-    codec: StreamCodec,
-) -> Option<i64> {
-    let trimmed_duration = i64::try_from(trimmed_duration?).ok()?;
-    let dropped_duration = decisions.iter()
-        .filter(|decision| decision.codec == codec
-            && decision.disposition == FrameDisposition::Dropped)
-        .try_fold(0i64, |total, decision| {
-            crate::stream_playlist::checked_accumulate_duration(
-                total, decision.duration_90khz_subticks?,
-            )
-        })?;
-    crate::stream_playlist::checked_remove_duration(trimmed_duration, dropped_duration)
-}
-
 /// Build an output estimate from exclusions accumulated as the shared selector
 /// made its decisions. Boundary decisions are not re-evaluated to calculate duration.
 #[derive(Debug, Clone, Default)]
@@ -1299,7 +1279,9 @@ fn accumulate_matcher_summary(summary: &mut FrameMatcherSummary, decisions: &[Ma
     if decisions.len() < 2 { return; }
     summary.boundary_comparisons = summary.boundary_comparisons.saturating_add(1);
     let reason = decisions[0].reason.as_str();
-    if decisions.iter().any(|d| d.disposition == "dropped") {
+    if decisions.iter().any(|d| d.disposition == "dropped")
+        || reason.contains("major_sync_or_unknown")
+    {
         summary.duplicate_candidates = summary.duplicate_candidates.saturating_add(1);
     }
     if reason == "pcm_duplicate_not_confirmed" {
@@ -4236,12 +4218,8 @@ pub fn build_playlist_timing_diagnostics_with_strategy_and_boundary_captures(
         ac3_extracted_duration_90khz_subticks: ac3_extracted_duration.and_then(|v| i64::try_from(v).ok()),
         truehd_trimmed_duration_90khz_subticks: truehd_trimmed_duration.and_then(|v| i64::try_from(v).ok()),
         ac3_trimmed_duration_90khz_subticks: ac3_trimmed_duration.and_then(|v| i64::try_from(v).ok()),
-        truehd_output_duration_90khz_subticks: output_duration_after_duplicate_removal(
-            truehd_trimmed_duration, &selection_decisions, StreamCodec::TrueHd,
-        ),
-        ac3_output_duration_90khz_subticks: output_duration_after_duplicate_removal(
-            ac3_trimmed_duration, &selection_decisions, StreamCodec::Ac3,
-        ),
+        truehd_output_duration_90khz_subticks: pcm_truehd_output.output_duration_90khz_subticks,
+        ac3_output_duration_90khz_subticks: pcm_ac3_output.output_duration_90khz_subticks,
         video_extracted_frame_count,
         video_extracted_duration_90khz_subticks: video_extracted_duration.and_then(|v| i64::try_from(v).ok()),
         video_selected_duration_90khz_subticks: video_selected_duration.and_then(|v| i64::try_from(v).ok()),
