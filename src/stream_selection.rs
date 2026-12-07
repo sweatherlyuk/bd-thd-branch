@@ -413,6 +413,7 @@ pub struct FrameSelectionDecision {
     pub truehd_decoder_duplicate: Option<bool>,
     /// Raw timing evidence copied from the AU; it does not drive this decision.
     pub truehd_input_timing_16: Option<u16>,
+    pub truehd_restart_output_timings: Vec<crate::audio_split::TrueHdRestartTiming>,
     pub truehd_effective_output_timing_16: Option<u16>,
     pub duration_90khz_subticks: Option<i64>,
     /// True on the outgoing-side record, allowing one count per boundary.
@@ -783,6 +784,7 @@ fn decision(
         major_sync: frame.major_sync,
         truehd_decoder_duplicate: frame.truehd_decoder_duplicate,
         truehd_input_timing_16: frame.truehd_input_timing_16,
+        truehd_restart_output_timings: frame.truehd_restart_output_timings.clone(),
         truehd_effective_output_timing_16: frame.truehd_effective_output_timing_16,
         duration_90khz_subticks: frame.duration_90khz_subticks,
         boundary_outgoing: false,
