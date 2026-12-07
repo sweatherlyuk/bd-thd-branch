@@ -26,6 +26,8 @@ pub struct TrueHdInternalAuTiming {
     pub major_sync_output_timing_16: Option<u16>,
     pub samples_since_major_sync: Option<u64>,
     pub expected_output_timing_16: Option<u16>,
+    /// Whether the effective clock is explicit in a restart header or inferred from the preceding major-sync AU.
+    pub effective_output_timing_source: String,
     pub expected_output_minus_input_mod_65536: Option<u16>,
     pub restart_output_timings: Vec<crate::audio_split::TrueHdRestartTiming>,
     pub restart_output_delta_mod_65536: Vec<Option<u16>>,
@@ -297,6 +299,13 @@ fn build_au_timing(
         major_sync_output_timing_16: state.major_sync_output,
         samples_since_major_sync: state.samples_since_major_sync,
         expected_output_timing_16: expected_output,
+        effective_output_timing_source: if expected_output.is_none() {
+            "unavailable".to_owned()
+        } else if au.major_sync && !au.restart_output_timings.is_empty() {
+            "explicit_restart_header".to_owned()
+        } else {
+            "inferred_from_preceding_major_sync".to_owned()
+        },
         expected_output_minus_input_mod_65536: output_minus_input,
         restart_output_timings: au.restart_output_timings,
         restart_output_delta_mod_65536: restart_deltas_mod,
@@ -488,6 +497,7 @@ fn write_au_csv_row(writer: &mut impl Write, au: &TrueHdInternalAuTiming) -> Res
         opt(au.major_sync_output_timing_16),
         opt(au.samples_since_major_sync),
         opt(au.expected_output_timing_16),
+        au.effective_output_timing_source.clone(),
         opt(au.expected_output_minus_input_mod_65536),
         csv_json_field(&au.restart_output_timings)?,
         csv_json_field(&au.restart_output_delta_mod_65536)?,
@@ -761,7 +771,7 @@ pub fn write_reports(
 pub fn write_aus_csv(report: &TrueHdInternalTimingReport, path: &Path) -> Result<()> {
     let file = std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
     let mut writer = BufWriter::new(file);
-    writeln!(writer, "play_item_index,clip_id,access_unit_index,source_offset,byte_length,major_sync,input_timing_16,input_delta_mod_65536,expected_input_delta_samples,input_delta_minus_expected_samples,decoded_samples,sample_rate_hz,major_sync_output_timing_16,samples_since_major_sync,expected_output_timing_16,expected_output_minus_input_mod_65536,restart_output_timings_json,restart_output_delta_mod_65536_json,restart_output_delta_signed_from_expected_json,parser_branch_advance_samples,parser_branch_valid,parser_branch_failed_conditions_json,branch_point_candidate")?;
+    writeln!(writer, "play_item_index,clip_id,access_unit_index,source_offset,byte_length,major_sync,input_timing_16,input_delta_mod_65536,expected_input_delta_samples,input_delta_minus_expected_samples,decoded_samples,sample_rate_hz,major_sync_output_timing_16,samples_since_major_sync,expected_output_timing_16,effective_output_timing_source,expected_output_minus_input_mod_65536,restart_output_timings_json,restart_output_delta_mod_65536_json,restart_output_delta_signed_from_expected_json,parser_branch_advance_samples,parser_branch_valid,parser_branch_failed_conditions_json,branch_point_candidate")?;
     for item in &report.play_items {
         for au in &item.access_units { write_au_csv_row(&mut writer, au)?; }
     }
@@ -1013,6 +1023,7 @@ mod tests {
             major_sync_output_timing_16: None,
             samples_since_major_sync: None,
             expected_output_timing_16: Some(start),
+            effective_output_timing_source: "inferred_from_preceding_major_sync".to_owned(),
             expected_output_minus_input_mod_65536: None,
             restart_output_timings: Vec::new(),
             restart_output_delta_mod_65536: Vec::new(),
@@ -1069,6 +1080,7 @@ mod tests {
             major_sync_output_timing_16: None,
             samples_since_major_sync: None,
             expected_output_timing_16: Some(start),
+            effective_output_timing_source: "inferred_from_preceding_major_sync".to_owned(),
             expected_output_minus_input_mod_65536: None,
             restart_output_timings: Vec::new(),
             restart_output_delta_mod_65536: Vec::new(),
