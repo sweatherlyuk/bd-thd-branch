@@ -121,7 +121,7 @@ fn run()->Result<()> {
             let strategy=parse_frame_matching_strategy(&frame_matching);
             println!("Frame matching strategy: {}",frame_matching_label(strategy));
             if strategy == FrameMatchingStrategy::OutputTiming {
-                println!("WARNING: output-timing matching produces a TrueHD-only elementary stream. The requested --audio-layout is ignored; no AC-3 or interleaved output will be generated.");
+                println!("WARNING: output-timing matching uses native decoder duplicate-time flags across the trimmed TrueHD stream and produces a TrueHD-only elementary stream. The first trimmed AU is retained; --audio-layout is ignored and no AC-3 or interleaved output will be generated.");
             }
             let report=build_playlist_candidates_with_strategy(
                 &disc_root,&playlist,&output_dir,&audio_layout,skip_output_file_validation,strategy,
@@ -241,7 +241,7 @@ fn run()->Result<()> {
                 matching.output_timing_truehd.retained_for_safety_checks,
                 matching.output_timing_truehd.retained_flag_false,
                 matching.output_timing_truehd.retained_flag_unavailable);
-            println!("  Output timing / AC-3: not applicable (TrueHD-specific clock)");
+            println!("  Output timing / AC-3: not applicable (native duplicate-time flag is TrueHD-specific)");
             println!("Frame-matching detail report: {}", report.frame_matching_json);
             println!("TrueHD extractor/parse/decode errors: {}/{}/{}",
                 report.truehd_extractor_errors,report.truehd_parse_errors,report.truehd_decode_errors);
