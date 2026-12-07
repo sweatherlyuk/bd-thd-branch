@@ -267,7 +267,7 @@ fn run()->Result<()> {
             println!("Output_timing comparison");
             println!("------------------------");
             println!("  {:<35} {}", "TrueHD comparisons made:", format_count(matching.output_timing_truehd.aus_examined));
-            println!("  {:<35} {}", "TrueHD duplicate AUs identified:", format_count(matching.output_timing_truehd.excluded_after_safety_checks));
+            println!("  {:<35} {}", "TrueHD duplicate AUs identified:", format_count(matching.output_timing_truehd.decoder_flag_true));
             println!("  {:<35} {}", "AC-3 comparisons made:", "N/A (native duplicate-time flag is TrueHD-specific)");
             println!("  {:<35} {}", "AC-3 duplicate frames identified:", "N/A (native duplicate-time flag is TrueHD-specific)");
             println!();
@@ -331,6 +331,15 @@ fn run()->Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn diagnostic_counts_use_thousands_separators() {
+        assert_eq!(super::format_count(0), "0");
+        assert_eq!(super::format_count(999), "999");
+        assert_eq!(super::format_count(1_000), "1,000");
+        assert_eq!(super::format_count(9_375_567), "9,375,567");
+        assert_eq!(super::format_optional_count(None), "N/A");
+    }
+
     use super::*;
     #[test] fn only_two_commands_are_exposed(){
         let help=Cli::try_parse_from(["bd-thd-branch","--help"]).unwrap_err().to_string();
