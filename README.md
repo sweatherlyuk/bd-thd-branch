@@ -2,7 +2,7 @@
 
 Reconstruct playlist-level TrueHD and AC-3 audio from an explicitly selected playlist in an accessible, extracted Blu-ray BDMV folder.
 
-The tool does not decrypt discs or circumvent DRM. It preserves compressed audio payloads and uses an explicitly selected boundary-matching strategy for processing. Diagnostics evaluate all implemented matchers in one source traversal. Retained TrueHD output is integrity-checked and repaired when required.
+The tool does not decrypt discs or circumvent DRM. It preserves compressed audio payloads and uses an explicitly selected frame-matching strategy for processing. Diagnostics evaluate all implemented strategies in one source traversal. Retained TrueHD output is integrity-checked and repaired when required.
 
 ## Commands
 
@@ -14,7 +14,7 @@ bd-thd-branch process /media/mydisc 00800 --output-dir audio-output --audio-layo
 
 The playlist must be supplied explicitly as a numeric identifier, MPLS filename, or path. A numeric identifier is resolved under `BDMV/PLAYLIST`.
 
-The required `--frame-matching` parameter accepts `pcm` or `output-timing`. The required `--audio-layout` accepts:
+The required `--frame-matching` parameter accepts `pcm` or `output-timing`. The latter selects the decoder-authoritative TrueHD duplicate-time strategy. The required `--audio-layout` accepts:
 
 - `separate`: write `playlist.thd` and, when present, `playlist.ac3`.
 - `interleaved`: write `playlist.interleaved.thd`, containing selected TrueHD AUs and AC-3 core frames ordered by reconstructed presentation timestamps.
@@ -105,7 +105,7 @@ The selector scans consecutive AUs throughout the trimmed stream, including with
 
 This strategy is TrueHD-only. `process` always writes `playlist.thd`, regardless of `--audio-layout`, and does not generate AC-3 or interleaved output. It prints a warning before processing. `diagnose` reports per-AU decoder flag counts and actual exclusions alongside the separate PCM TrueHD and PCM AC-3 join results; AC-3 is not evaluated by the decoder-flag matcher.
 
-The strategy uses output-clock values only to select the boundary AU; retained compressed AU payloads and embedded timing fields are not retimed or rewritten by duplicate selection. Output integrity validation and lossless-check repair still run unless `--skip-output-file-validation` is explicitly supplied.
+The strategy uses the decoder's duplicate-time flag to select AUs; retained compressed AU payloads and embedded timing fields are not retimed or rewritten by duplicate selection. Output integrity validation and lossless-check repair still run unless `--skip-output-file-validation` is explicitly supplied.
 
 ## AC-3 duplicate-removal strategy
 
