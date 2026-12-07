@@ -238,10 +238,10 @@ fn run()->Result<()> {
             println!();
 
             println!("AC-3:");
-            println!("  Frames extracted before MPLS IN/OUT trimming: {:>9} (Duration {})",
+            println!("  Frames extracted before MPLS IN/OUT trimming: {} (Duration {})",
                 format_count(report.ac3_frame_count),
                 format_stream_length(report.ac3_extracted_duration_90khz_subticks));
-            println!("  Frames retained after MPLS IN/OUT trimming:   {:>9} (Duration {})",
+            println!("  Frames retained after MPLS IN/OUT trimming:   {} (Duration {})",
                 format_count(report.ac3_trimmed_frame_count),
                 format_stream_length(report.ac3_trimmed_duration_90khz_subticks));
             println!();
@@ -253,28 +253,28 @@ fn run()->Result<()> {
             println!("PCM duplicate detection");
             println!("-----------------------");
             println!("  {:<34} {}", "TrueHD comparisons made:", format_count(matching.pcm_truehd.boundary_comparisons));
-            println!("  {:<35} {}", "TrueHD duplicate AUs identified:", format_count(matching.pcm_truehd.duplicate_candidates));
-            println!("  {:<35} {}", "AC-3 comparisons made:", format_count(matching.pcm_ac3.boundary_comparisons));
+            println!("  {:<34} {}", "TrueHD duplicate AUs identified:", format_count(matching.pcm_truehd.duplicate_candidates));
+            println!("  {:<34} {}", "AC-3 comparisons made:", format_count(matching.pcm_ac3.boundary_comparisons));
             println!();
-            println!("  {:<35} {}", "AC-3 duplicate frames identified:", format_count(matching.pcm_ac3.duplicate_candidates));
-            println!("  {:<35} {} (Duration {})", "TrueHD AUs retained after duplicate removal:",
+            println!("  {:<34} {}", "AC-3 duplicate frames identified:", format_count(matching.pcm_ac3.duplicate_candidates));
+            println!("  {:<34} {} (Duration {})", "TrueHD AUs retained after duplicate removal:",
                 format_count(report.pcm_truehd_output.output_frame_count),
                 format_stream_length(report.pcm_truehd_output.output_duration_90khz_subticks));
-            println!("  {:<35} {} (Duration {})", "AC-3 frames retained after duplicate removal:",
+            println!("  {:<34} {} (Duration {})", "AC-3 frames retained after duplicate removal:",
                 format_count(report.pcm_ac3_output.output_frame_count),
                 format_stream_length(report.pcm_ac3_output.output_duration_90khz_subticks));
             println!();
             println!("Output_timing comparison");
             println!("------------------------");
-            println!("  {:<35} {}", "TrueHD comparisons made:", format_count(matching.output_timing_truehd.aus_examined));
-            println!("  {:<35} {}", "TrueHD duplicate AUs identified:", format_count(matching.output_timing_truehd.decoder_flag_true));
-            println!("  {:<35} {}", "AC-3 comparisons made:", "N/A (native duplicate-time flag is TrueHD-specific)");
-            println!("  {:<35} {}", "AC-3 duplicate frames identified:", "N/A (native duplicate-time flag is TrueHD-specific)");
+            println!("  {:<34} {}", "TrueHD comparisons made:", format_count(matching.output_timing_truehd.aus_examined));
+            println!("  {:<34} {}", "TrueHD duplicate AUs identified:", format_count(matching.output_timing_truehd.decoder_flag_true));
+            println!("  {:<34} {}", "AC-3 comparisons made:", "N/A (native duplicate-time flag is TrueHD-specific)");
+            println!("  {:<34} {}", "AC-3 duplicate frames identified:", "N/A (native duplicate-time flag is TrueHD-specific)");
             println!();
-            println!("  {:<35} {} (Duration {})", "TrueHD AUs retained after duplicate removal:",
+            println!("  {:<34} {} (Duration {})", "TrueHD AUs retained after duplicate removal:",
                 format_count(report.output_timing_truehd_output.output_frame_count),
                 format_stream_length(report.output_timing_truehd_output.output_duration_90khz_subticks));
-            println!("  {:<35} {}", "AC-3 frames retained after duplicate removal:",
+            println!("  {:<34} {}", "AC-3 frames retained after duplicate removal:",
                 "N/A (native duplicate-time flag is TrueHD-specific)");
             println!();
             println!();
