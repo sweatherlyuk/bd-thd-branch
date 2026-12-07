@@ -285,11 +285,18 @@ fn run()->Result<()> {
                 None => println!("Final video stream size: unavailable (length {})",
                     format_stream_length(report.video_selected_duration_90khz_subticks)),
             }
-            println!("Final TrueHD size: {} frames (length {})",
+            let output_timing_removed = report.frame_matching_diagnostics.output_timing_truehd
+                .removed_outgoing_frames + report.frame_matching_diagnostics.output_timing_truehd.removed_incoming_frames;
+            println!("PCM-reference TrueHD selection: {} AUs retained ({} removed; length {})",
                 report.truehd_trimmed_access_unit_count.saturating_sub(report.duplicate_truehd_aus_removed),
+                report.duplicate_truehd_aus_removed,
                 format_stream_length(report.truehd_output_duration_90khz_subticks));
-            println!("Final AC-3 stream size: {} frames (length {})",
+            println!("Output-timing TrueHD selection: {} AUs retained ({} removed)",
+                report.truehd_trimmed_access_unit_count.saturating_sub(output_timing_removed),
+                output_timing_removed);
+            println!("PCM-reference AC-3 selection: {} frames retained ({} removed; length {})",
                 report.ac3_trimmed_frame_count.saturating_sub(report.duplicate_ac3_frames_removed),
+                report.duplicate_ac3_frames_removed,
                 format_stream_length(report.ac3_output_duration_90khz_subticks));
             println!("Timing reports: {}",output_dir.display());
             println!("PUSI/PES continuation: {}, {}",report.pusi_prefix_json,report.pusi_prefix_csv);
