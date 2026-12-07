@@ -8,7 +8,7 @@
 
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{cell::RefCell, collections::{HashMap, VecDeque}, fs, io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write}, path::{Path, PathBuf}, rc::Rc};
+use std::{cell::RefCell, collections::{BTreeMap, HashMap, VecDeque}, fs, io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write}, path::{Path, PathBuf}, rc::Rc};
 
 use crate::{
     ac3_timeline_from_frames, assemble_interleaved_track_to_writer, assemble_selected_track_to_writer, find_ac3_candidates,
@@ -21,47 +21,69 @@ use crate::{
 };
 
 
-/// Build an output estimate from exclusions accumulated as the shared selector
-/// made its decisions. Boundary decisions are not re-evaluated to calculate duration.
+/// Aggregate durations use one representative frame duration per audio codec.
+/// Individual AU/frame timing remains in the detailed timing and boundary reports.
+fn median_frame_duration(histogram: &BTreeMap<i64, usize>, expected_count: usize) -> Option<i64> {
+    let total = histogram.values().try_fold(0usize, |sum, count| sum.checked_add(*count))?;
+    if total == 0 || total != expected_count { return None; }
+    let lower_index = (total - 1) / 2;
+    let upper_index = total / 2;
+    let mut index = 0usize;
+    let mut lower = None;
+    let mut upper = None;
+    for (&duration, &count) in histogram {
+        let end = index.checked_add(count)?;
+        if lower.is_none() && lower_index < end { lower = Some(duration); }
+        if upper.is_none() && upper_index < end { upper = Some(duration); }
+        if lower.is_some() && upper.is_some() { break; }
+        index = end;
+    }
+    let sum = i128::from(lower?).checked_add(i128::from(upper?))?;
+    i64::try_from(sum / 2).ok()
+}
+
+fn duration_for_frame_count(frame_count: usize, frame_duration_90khz_subticks: Option<i64>) -> Option<i64> {
+    if frame_count == 0 { return Some(0); }
+    let frames = i128::try_from(frame_count).ok()?;
+    let duration = frames.checked_mul(i128::from(frame_duration_90khz_subticks?))?;
+    i64::try_from(duration).ok()
+}
+
+/// Build output duration from the output frame count and the same representative
+/// frame duration used for its MPLS-trimmed input stream.
 #[derive(Debug, Clone, Default)]
 struct MatcherExclusionAccumulator {
     excluded_frame_count: usize,
-    excluded_duration_90khz_subticks: Option<i128>,
 }
 impl MatcherExclusionAccumulator {
-    fn new() -> Self {
-        Self { excluded_frame_count: 0, excluded_duration_90khz_subticks: Some(0) }
-    }
+    fn new() -> Self { Self { excluded_frame_count: 0 } }
     fn observe(&mut self, decision: &FrameSelectionDecision) {
-        if decision.disposition != FrameDisposition::Dropped { return; }
-        self.excluded_frame_count = self.excluded_frame_count.saturating_add(1);
-        self.excluded_duration_90khz_subticks = match (self.excluded_duration_90khz_subticks, decision.duration_90khz_subticks) {
-            (Some(total), Some(duration)) => total.checked_add(i128::from(duration)),
-            _ => None,
-        };
+        if decision.disposition == FrameDisposition::Dropped {
+            self.excluded_frame_count = self.excluded_frame_count.saturating_add(1);
+        }
     }
-    fn report(&self) -> MatcherExclusionSummary {
+    fn report(&self, frame_duration_90khz_subticks: Option<i64>) -> MatcherExclusionSummary {
         MatcherExclusionSummary {
             excluded_frame_count: self.excluded_frame_count,
-            excluded_duration_90khz_subticks: self.excluded_duration_90khz_subticks.and_then(|v| i64::try_from(v).ok()),
+            excluded_duration_90khz_subticks: duration_for_frame_count(
+                self.excluded_frame_count, frame_duration_90khz_subticks,
+            ),
         }
     }
 }
 fn estimate_matcher_output(
     input_frame_count: usize,
-    input_duration: Option<i128>,
+    frame_duration_90khz_subticks: Option<i64>,
     exclusions: &MatcherExclusionSummary,
 ) -> Result<FrameMatcherOutputEstimate> {
     let output_frame_count = input_frame_count.checked_sub(exclusions.excluded_frame_count)
         .context("matcher dropped-frame count exceeds the MPLS-trimmed input frame count")?;
-    let output_duration_90khz_subticks = input_duration
-        .and_then(|v| i64::try_from(v).ok())
-        .zip(exclusions.excluded_duration_90khz_subticks)
-        .and_then(|(total, excluded)| crate::stream_playlist::checked_remove_duration(total, excluded));
     Ok(FrameMatcherOutputEstimate {
         excluded_frame_count: exclusions.excluded_frame_count,
         output_frame_count,
-        output_duration_90khz_subticks,
+        output_duration_90khz_subticks: duration_for_frame_count(
+            output_frame_count, frame_duration_90khz_subticks,
+        ),
     })
 }
 
@@ -146,10 +168,6 @@ struct PlaylistDiagnosticItemCapture {
     ac3_all_frames: usize,
     truehd_trimmed_frames: usize,
     ac3_trimmed_frames: usize,
-    truehd_extracted_duration: Option<i128>,
-    ac3_extracted_duration: Option<i128>,
-    truehd_trimmed_duration: Option<i128>,
-    ac3_trimmed_duration: Option<i128>,
     truehd_timeline_edges: Vec<crate::audio_split::TrueHdTimelineFrame>,
     truehd_pcm_first: Vec<TrueHdPcmFrameEdge>,
     truehd_pcm_last: VecDeque<TrueHdPcmFrameEdge>,
@@ -383,6 +401,8 @@ struct PlaylistDiagnosticCapture {
     active_pes_start_items: HashMap<u64, usize>,
     truehd_frame_provenance: FrameProvenanceSummary,
     ac3_frame_provenance: FrameProvenanceSummary,
+    truehd_frame_duration_histogram: BTreeMap<i64, usize>,
+    ac3_frame_duration_histogram: BTreeMap<i64, usize>,
     item_captures: Vec<PlaylistDiagnosticItemCapture>,
     last_truehd_match_frame: Option<StreamFrame>,
     last_ac3_match_frame: Option<StreamFrame>,
@@ -474,13 +494,9 @@ impl PlaylistDiagnosticCapture {
             active_pes_start_items: HashMap::new(),
             truehd_frame_provenance: FrameProvenanceSummary::default(),
             ac3_frame_provenance: FrameProvenanceSummary::default(),
-            item_captures: (0..count).map(|_| PlaylistDiagnosticItemCapture {
-                truehd_extracted_duration: Some(0),
-                ac3_extracted_duration: Some(0),
-                truehd_trimmed_duration: Some(0),
-                ac3_trimmed_duration: Some(0),
-                ..PlaylistDiagnosticItemCapture::default()
-            }).collect(),
+            truehd_frame_duration_histogram: BTreeMap::new(),
+            ac3_frame_duration_histogram: BTreeMap::new(),
+            item_captures: (0..count).map(|_| PlaylistDiagnosticItemCapture::default()).collect(),
             last_truehd_match_frame: None,
             last_ac3_match_frame: None,
             frame_matching_boundaries: Vec::new(),
@@ -806,15 +822,14 @@ impl PlaylistDiagnosticCapture {
             StreamCodec::Ac3 => record_frame_provenance(&mut self.ac3_frame_provenance, frame.compressed_bytes.len(), &frame.provenance)?,
         }
         let (item_index, local_offset) = self.local_offset(frame)?;
-        let duration = frame.duration_90khz_subticks.map(i128::from);
-        let duration_total = match frame.codec {
-            StreamCodec::TrueHd => &mut self.item_captures[item_index].truehd_extracted_duration,
-            StreamCodec::Ac3 => &mut self.item_captures[item_index].ac3_extracted_duration,
-        };
-        *duration_total = match (*duration_total, duration) {
-            (Some(total), Some(value)) => total.checked_add(value),
-            _ => None,
-        };
+        if let Some(duration) = frame.duration_90khz_subticks.filter(|duration| *duration > 0) {
+            let histogram = match frame.codec {
+                StreamCodec::TrueHd => &mut self.truehd_frame_duration_histogram,
+                StreamCodec::Ac3 => &mut self.ac3_frame_duration_histogram,
+            };
+            let count = histogram.entry(duration).or_insert(0);
+            *count = count.saturating_add(1);
+        }
         let frame_index = match frame.codec {
             StreamCodec::TrueHd => self.item_captures[item_index].truehd_all_frames,
             StreamCodec::Ac3 => self.item_captures[item_index].ac3_all_frames,
@@ -913,15 +928,9 @@ impl PlaylistDiagnosticCapture {
         let (item_index, local_offset) = self.local_offset(frame)?;
         let frame_index = self.item_captures[item_index]
             .next_trimmed_frame_index(frame.codec);
-        let duration_total = match frame.codec {
-            StreamCodec::TrueHd => &mut self.item_captures[item_index].truehd_trimmed_duration,
-            StreamCodec::Ac3 => &mut self.item_captures[item_index].ac3_trimmed_duration,
-        };
-        *duration_total = match *duration_total {
-            Some(total) => total.checked_add(i128::from(frame.duration_90khz_subticks
-                .context("trimmed frame has no duration")?)),
-            None => None,
-        };
+        let duration = frame.duration_90khz_subticks
+            .context("trimmed frame has no duration")?;
+        ensure!(duration > 0, "trimmed frame has a non-positive duration");
         let all_frame_index = match frame.codec {
             StreamCodec::TrueHd => self.item_captures[item_index].truehd_all_frames,
             StreamCodec::Ac3 => self.item_captures[item_index].ac3_all_frames,
@@ -1139,12 +1148,26 @@ impl PlaylistDiagnosticCapture {
         Ok(())
     }
 
-    fn frame_matching_diagnostics(&self) -> FrameMatchingDiagnostics {
+    fn representative_frame_duration(&self, codec: StreamCodec) -> Option<i64> {
+        let (histogram, expected_count) = match codec {
+            StreamCodec::TrueHd => (&self.truehd_frame_duration_histogram,
+                self.item_captures.iter().map(|item| item.truehd_all_frames).sum()),
+            StreamCodec::Ac3 => (&self.ac3_frame_duration_histogram,
+                self.item_captures.iter().map(|item| item.ac3_all_frames).sum()),
+        };
+        median_frame_duration(histogram, expected_count)
+    }
+
+    fn frame_matching_diagnostics(
+        &self,
+        truehd_frame_duration_90khz_subticks: Option<i64>,
+        ac3_frame_duration_90khz_subticks: Option<i64>,
+    ) -> FrameMatchingDiagnostics {
         let mut report = FrameMatchingDiagnostics {
             boundaries: self.frame_matching_boundaries.clone(),
-            pcm_truehd_exclusions: self.pcm_truehd_exclusions.report(),
-            pcm_ac3_exclusions: self.pcm_ac3_exclusions.report(),
-            output_timing_truehd_exclusions: self.output_timing_truehd_exclusions.report(),
+            pcm_truehd_exclusions: self.pcm_truehd_exclusions.report(truehd_frame_duration_90khz_subticks),
+            pcm_ac3_exclusions: self.pcm_ac3_exclusions.report(ac3_frame_duration_90khz_subticks),
+            output_timing_truehd_exclusions: self.output_timing_truehd_exclusions.report(truehd_frame_duration_90khz_subticks),
             output_timing_truehd: self.output_timing_truehd_summary.clone(),
             output_timing_truehd_dropped_aus: self.output_timing_truehd_dropped_aus.clone(),
             output_timing_truehd_retained_for_safety_aus: self.output_timing_truehd_retained_for_safety_aus.clone(),
@@ -3866,7 +3889,13 @@ pub fn build_playlist_timing_diagnostics_with_strategy_and_boundary_captures(
         "playlist audio PID schedule has {} transport error indicators",
         stream_report.demux.transport_errors);
     capture.borrow_mut().finish()?;
-    let frame_matching_diagnostics = capture.borrow().frame_matching_diagnostics();
+    let (truehd_frame_duration_90khz_subticks, ac3_frame_duration_90khz_subticks, frame_matching_diagnostics) = {
+        let captured = capture.borrow();
+        let truehd_duration = captured.representative_frame_duration(StreamCodec::TrueHd);
+        let ac3_duration = captured.representative_frame_duration(StreamCodec::Ac3);
+        let diagnostics = captured.frame_matching_diagnostics(truehd_duration, ac3_duration);
+        (truehd_duration, ac3_duration, diagnostics)
+    };
     crate::write_json(&frame_matching_diagnostics, &frame_matching_json_path)?;
     let boundary_captures = std::mem::take(&mut capture.borrow_mut().truehd_boundary_captures);
     for boundary_capture in boundary_captures {
@@ -3917,18 +3946,6 @@ pub fn build_playlist_timing_diagnostics_with_strategy_and_boundary_captures(
                 .saturating_add(item_capture.truehd_trimmed_frames);
             ac3_trimmed_frame_count = ac3_trimmed_frame_count
                 .saturating_add(item_capture.ac3_trimmed_frames);
-            truehd_extracted_duration = match (truehd_extracted_duration, item_capture.truehd_extracted_duration) {
-                (Some(total), Some(value)) => total.checked_add(value), _ => None,
-            };
-            ac3_extracted_duration = match (ac3_extracted_duration, item_capture.ac3_extracted_duration) {
-                (Some(total), Some(value)) => total.checked_add(value), _ => None,
-            };
-            truehd_trimmed_duration = match (truehd_trimmed_duration, item_capture.truehd_trimmed_duration) {
-                (Some(total), Some(value)) => total.checked_add(value), _ => None,
-            };
-            ac3_trimmed_duration = match (ac3_trimmed_duration, item_capture.ac3_trimmed_duration) {
-                (Some(total), Some(value)) => total.checked_add(value), _ => None,
-            };
 
             let has_ac3 = item_capture.ac3_all_frames > 0;
             if let Some(previous) = ac3_presence {
@@ -3995,6 +4012,19 @@ pub fn build_playlist_timing_diagnostics_with_strategy_and_boundary_captures(
         }
     }
 
+    truehd_extracted_duration = duration_for_frame_count(
+        truehd_access_unit_count, truehd_frame_duration_90khz_subticks,
+    ).map(i128::from);
+    ac3_extracted_duration = duration_for_frame_count(
+        ac3_frame_count, ac3_frame_duration_90khz_subticks,
+    ).map(i128::from);
+    truehd_trimmed_duration = duration_for_frame_count(
+        truehd_trimmed_access_unit_count, truehd_frame_duration_90khz_subticks,
+    ).map(i128::from);
+    ac3_trimmed_duration = duration_for_frame_count(
+        ac3_trimmed_frame_count, ac3_frame_duration_90khz_subticks,
+    ).map(i128::from);
+
     let video_timing = video_timing_stream.finish()?;
     let video_frame_count = video_timing.selected_video_frame_count;
     let video_extracted_frame_count = if video_timing.play_items.iter().all(|item|
@@ -4005,14 +4035,15 @@ pub fn build_playlist_timing_diagnostics_with_strategy_and_boundary_captures(
         ).sum())
     } else { None };
     let video_extracted_duration = video_timing.play_items.iter().try_fold(0i128, |total, item| {
-        let count = i128::from(item.whole_clip_video_access_unit_count?);
-        let interval = i128::from(item.median_picture_interval_90khz_subticks?);
-        total.checked_add(count.checked_mul(interval)?)
+        if item.picture_units_are_frames != Some(true) { return None; }
+        let count = usize::try_from(item.whole_clip_video_access_unit_count?).ok()?;
+        let duration = duration_for_frame_count(count, item.median_picture_interval_90khz_subticks)?;
+        total.checked_add(i128::from(duration))
     });
     let video_selected_duration = video_timing.play_items.iter().try_fold(0i128, |total, item| {
-        let start = i128::from(item.first_picture_start_playlist_90khz_subticks?);
-        let end = i128::from(item.last_picture_end_playlist_90khz_subticks?);
-        total.checked_add(end.checked_sub(start)?)
+        let count = item.selected_video_frame_count?;
+        let duration = duration_for_frame_count(count, item.median_picture_interval_90khz_subticks)?;
+        total.checked_add(i128::from(duration))
     });
     let video_timestamp_anchored_picture_count = video_timing.timestamp_anchored_picture_count;
     let video_decoder_frame_count = video_timing.decoder_selected_frame_count
@@ -4233,15 +4264,15 @@ pub fn build_playlist_timing_diagnostics_with_strategy_and_boundary_captures(
     crate::write_json(&av_timing, &av_timing_json_path)?;
 
     let pcm_truehd_output = estimate_matcher_output(
-        truehd_trimmed_access_unit_count, truehd_trimmed_duration,
+        truehd_trimmed_access_unit_count, truehd_frame_duration_90khz_subticks,
         &frame_matching_diagnostics.pcm_truehd_exclusions,
     )?;
     let output_timing_truehd_output = estimate_matcher_output(
-        truehd_trimmed_access_unit_count, truehd_trimmed_duration,
+        truehd_trimmed_access_unit_count, truehd_frame_duration_90khz_subticks,
         &frame_matching_diagnostics.output_timing_truehd_exclusions,
     )?;
     let pcm_ac3_output = estimate_matcher_output(
-        ac3_trimmed_frame_count, ac3_trimmed_duration,
+        ac3_trimmed_frame_count, ac3_frame_duration_90khz_subticks,
         &frame_matching_diagnostics.pcm_ac3_exclusions,
     )?;
     let truehd_output_duration_90khz_subticks = pcm_truehd_output.output_duration_90khz_subticks;
@@ -4628,15 +4659,15 @@ mod frame_matcher_output_estimate_tests {
     use super::*;
 
     #[test]
-    fn matcher_output_estimate_uses_actual_exclusion_totals() {
+    fn matcher_output_estimate_uses_output_count_times_one_frame_duration() {
         let exclusions = MatcherExclusionSummary {
             excluded_frame_count: 2,
             excluded_duration_90khz_subticks: Some(150),
         };
-        let estimate = estimate_matcher_output(10, Some(1_000), &exclusions).unwrap();
+        let estimate = estimate_matcher_output(10, Some(75), &exclusions).unwrap();
         assert_eq!(estimate.excluded_frame_count, 2);
         assert_eq!(estimate.output_frame_count, 8);
-        assert_eq!(estimate.output_duration_90khz_subticks, Some(850));
+        assert_eq!(estimate.output_duration_90khz_subticks, Some(600));
     }
 
     #[test]
@@ -4674,7 +4705,7 @@ mod frame_matcher_output_estimate_tests {
         totals.observe(&dropped);
         dropped.disposition = FrameDisposition::Kept;
         totals.observe(&dropped);
-        assert_eq!(totals.report().excluded_frame_count, 1);
-        assert_eq!(totals.report().excluded_duration_90khz_subticks, Some(75));
+        assert_eq!(totals.report(Some(75)).excluded_frame_count, 1);
+        assert_eq!(totals.report(Some(75)).excluded_duration_90khz_subticks, Some(75));
     }
 }
