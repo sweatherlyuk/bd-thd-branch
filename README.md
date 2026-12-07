@@ -85,7 +85,7 @@ The command resolves the selected PlayItem's clip and requires exactly one TrueH
 The command uses a temporary spool and retains only the bounded fragments and metadata in memory. It does not change the diagnose command, create reports during ordinary runs, decode or filter the audio, or modify source files. The final 351 raw bytes are **not** assumed to be identical to the 351 trailing/unclassified bytes reported after AC-3 removal by the mixed splitter; the larger tail fragment and PES map provide the context needed to correlate them. PES offsets are elementary-stream offsets, not source M2TS packet offsets.
 ## Frame-matching strategies
 
-Both `process` and `diagnose` require `--frame-matching`. The same shared playlist selector consumes the chosen strategy in both commands; diagnostics observe its exact boundary comparisons and keep/drop decisions rather than reconstructing them independently.
+`process` requires `--frame-matching` and uses that one strategy to create output. `diagnose` has no strategy flag: it evaluates PCM/TrueHD, PCM/AC-3 and output-timing/TrueHD from the same boundary frames in one source traversal. Each evaluator uses the same `BoundaryFrameQueue` logic as processing. `frame-matching.json` records independent evidence and keep/drop outcomes; a candidate overlap or PCM match is not itself a removal.
 
 ### PCM strategy
 
