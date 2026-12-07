@@ -1161,6 +1161,15 @@ impl PlaylistDiagnosticCapture {
         if let Some(decision) = self.output_timing_truehd_queue.finish(|_| Ok(()))? {
             self.observe_decoder_duplicate_decision(&decision);
         }
+        let trimmed_truehd_count = self.item_captures.iter()
+            .map(|capture| capture.truehd_trimmed_frames)
+            .sum::<usize>();
+        ensure!(self.output_timing_truehd_summary.aus_examined == trimmed_truehd_count,
+            "decoder duplicate selector examined {} TrueHD AUs but the trimmed observer counted {}",
+            self.output_timing_truehd_summary.aus_examined, trimmed_truehd_count);
+        ensure!(self.output_timing_truehd_summary.excluded_after_safety_checks
+            == self.output_timing_truehd_exclusions.excluded_frame_count,
+            "decoder duplicate selector exclusion count does not match its output estimate accumulator");
         ensure!(
             self.truehd_frame_provenance.frame_payload_bytes == self.truehd_frame_provenance.source_span_bytes,
             "TrueHD frame provenance accounted {} payload bytes but {} source-span bytes",
