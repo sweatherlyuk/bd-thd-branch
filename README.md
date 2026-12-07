@@ -9,10 +9,12 @@ The tool does not decrypt discs or circumvent DRM. It preserves compressed audio
 ### Process audio
 
 ```sh
-bd-thd-branch process /media/mydisc 00800 --output-dir audio-output --audio-layout separate
+bd-thd-branch process /media/mydisc 00800 --output-dir audio-output --audio-layout separate --frame-matching pcm
 ```
 
 The playlist must be supplied explicitly as a numeric identifier, MPLS filename, or path. A numeric identifier is resolved under `BDMV/PLAYLIST`.
+
+Both `--audio-layout` and `--frame-matching` are required. The latter accepts `pcm` or `output-timing`; it selects the one algorithm used to create output. Diagnose does not accept this flag because it evaluates all implemented matchers.
 
 The required `--audio-layout` accepts:
 
@@ -30,8 +32,9 @@ bd-thd-branch diagnose /media/mydisc 00800 --output-dir timing-output
 
 The expensive, high-volume reports are opt-in:
 
-- `--truehd-internal-timing` writes compact TrueHD internal-clock reports containing the first two and final two trimmed AUs from each PlayItem, plus the join calculations. This is the four-AU window used by the PCM and branch-timing boundary reports.
-  - The boundary CSV also compares the outgoing final AU's effective output interval with the incoming first AU's interval. It records the signed 16-bit modular start delta, overlap sample count, and relation (`same_output_interval`, partial overlap, disjoint, or an explicit unavailable/ambiguous status). Minor-sync output positions are inferred from the preceding major-sync output position plus decoded sample counts. These are timing-overlap candidates only: separate clip clock epochs may not be directly comparable, and timing overlap does not establish identical PCM or authorize frame removal.
+- `frame-matching.json` is produced by default. It contains the PCM and output-timing strategy results for every eligible boundary, including candidate relations, per-side keep/drop decisions, and explicit/inferred effective-clock provenance. It is collected during the same source pass as the other diagnostics.
+- `--truehd-internal-timing` additionally writes compact TrueHD internal-clock reports containing the first two and final two trimmed AUs from each PlayItem, plus the join calculations. This is the four-AU window used by the PCM and branch-timing boundary reports.
+  - The boundary CSV also compares the outgoing final AU's effective output interval with the incoming first AU's interval. It records the signed 16-bit modular start delta, overlap sample count, and relation (`same_output_interval`, partial overlap, disjoint, or an explicit unavailable/ambiguous status). Minor-sync output positions are inferred from the preceding major-sync output position plus decoded sample counts, and the per-AU report identifies explicit versus inferred values. These are timing-overlap candidates only: separate clip clock epochs may not be directly comparable, and timing overlap does not establish identical PCM or authorize frame removal.
 - `--full-truehd-internal-timing` writes every TrueHD AU's internal-clock metadata. This is a very large and slow diagnostic mode.
 - `--full-audio-timing` writes `audio-timing.csv`, with one row for every trimmed TrueHD AU and AC-3 frame. It can contain millions of rows.
 - `--decoder-video-validation` runs an independent FFmpeg decode for each selected primary-video PID and counts decoded output frames only inside that PlayItem's MPLS IN/OUT interval. This is intentionally opt-in because it performs a second video read/decode and can be slow. FFmpeg is not required for the normal native diagnostics.
@@ -80,26 +83,20 @@ The command resolves the selected PlayItem's clip and requires exactly one TrueH
 - The complete demux report and metadata identifying the playlist, PlayItem, clip, PID, source file, and transport counters.
 
 The command uses a temporary spool and retains only the bounded fragments and metadata in memory. It does not change the diagnose command, create reports during ordinary runs, decode or filter the audio, or modify source files. The final 351 raw bytes are **not** assumed to be identical to the 351 trailing/unclassified bytes reported after AC-3 removal by the mixed splitter; the larger tail fragment and PES map provide the context needed to correlate them. PES offsets are elementary-stream offsets, not source M2TS packet offsets.
-## TrueHD duplicate-removal strategy
+## TrueHD boundary-matching strategies
 
-TrueHD uses the duplicate decision made by the stateful `truehd` decoder (the same implementation used by [`truehdd/truehdd`](https://github.com/truehdd/truehdd)). The application does not independently infer duplicates from PCM similarity or from cross-clip output-timing estimates.
+`process` requires `--frame-matching` and supports two independent TrueHD boundary strategies:
 
-The decoder marks an access unit as `is_duplicate` when it encounters a restart header satisfying the upstream duplicate-time conditions:
+- `pcm`: compare decoded outgoing/incoming boundary PCM. A match requires equal sample rate, channel count and sample count, relative RMS error below 0.1%, and Pearson correlation above 0.999. The major-sync safety rule then determines which AU can be removed: if the outgoing AU is minor-sync it is dropped; if outgoing is major-sync and incoming is minor-sync, incoming is dropped; otherwise both are retained. A PCM match is a duplicate candidate, not permission to ignore the major-sync safety rule.
+- `output-timing`: compare the effective 16-bit TrueHD output-clock intervals and decoded sample durations. Only an exact same interval is a duplicate candidate. Partial overlap is reported but is not treated as a duplicate. The same major-sync safety rule is applied before removing an AU. This strategy is TrueHD-only; AC-3 and interleaved output are not generated.
 
-1. The decoder state is valid.
-2. The current access unit has not already been marked as a duplicate.
-3. No samples have yet been decoded in the current substream (`decoded_sample_len == 0`).
-4. The restart header's `output_timing` equals the previously stored `output_timing` for that same substream.
+The effective output clock is explicit when supplied by a major-sync restart header. Minor-sync AUs do not carry their own output-timing value; their effective clock is inferred from the preceding major-sync output clock plus decoded sample progression. Diagnostics label each effective value as explicit, inferred, or unavailable. Modular comparisons fail closed when the 16-bit clock direction is ambiguous or sample-format/duration evidence is unavailable.
 
-This is an internal decoder-state comparison. The decoder maintains the per-substream previous restart-header timing and evaluates the other state conditions while parsing/decoding the continuous playlist stream. The application consumes the resulting `DecodedAccessUnit.is_duplicate` flag; it does not approximate decoder state using the diagnostic output-clock interval report.
+The patent-style accumulated-excess calculation remains a separate timing diagnostic; it is not currently a third frame-matching selector. Output-interval overlap and PCM similarity are evidence about a boundary, while the selector independently applies the applicable safety checks.
 
-At an adjacent, supported CC=5 PlayItem boundary, if the **incoming AU** is marked `is_duplicate = true`, the selector drops that incoming AU and retains the outgoing AU. It does this even if the incoming AU is a major-sync AU and even if the two decoded PCM renderings are not bit-identical. The upstream decoder documentation describes the marked AU as a second rendering of time already decoded and explicitly notes that the samples are alike but seldom bit for bit; downstream applications should discard the marked AU. If the decoder cannot produce a trustworthy duplicate flag, or does not mark the incoming AU, both AUs are retained.
+`diagnose` evaluates both implemented strategies from the same decoded boundary frames during one playlist traversal. It reports TrueHD PCM evidence, AC-3 PCM evidence, and TrueHD output-timing evidence together in `frame-matching.json`; the console summary distinguishes candidate matches/overlaps from actual frames selected for removal. AC-3 output-timing matching is reported as not applicable. The detail report retains only compact boundary evidence, not every frame in the playlist.
 
-This deliberately differs from the previous PCM/major-sync TrueHD selector: major-sync status is retained in diagnostics but is not a veto against dropping an AU that the decoder itself marks duplicate. Playlist PTS, AU duration, PCM similarity and the separate internal-clock interval diagnostics are not additional gates for this TrueHD decision.
-
-The selection queue is shared by `process` and `diagnose`; diagnostics report the exact same keep/drop decision and its reason. The TrueHD PCM boundary reports remain useful for investigating how two renderings differ, but do not override the decoder's duplicate flag.
-
-Retained AU payloads and embedded timing fields are not retimed or rewritten by duplicate selection. Removing an AU shortens the elementary audio sample sequence by that AU's decoded duration.
+The processing and diagnostic paths use the same bounded boundary queue for each strategy evaluation. Diagnostics evaluate each matcher independently and do not let one strategy's result alter another strategy's evidence or selection outcome.
 
 ## AC-3 duplicate-removal strategy
 
