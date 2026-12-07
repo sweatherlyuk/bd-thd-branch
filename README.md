@@ -2,30 +2,32 @@
 
 Reconstruct playlist-level TrueHD and AC-3 audio from an explicitly selected playlist in an accessible, extracted Blu-ray BDMV folder.
 
-The tool does not decrypt discs or circumvent DRM. It preserves compressed audio payloads, removes TrueHD boundary AUs when the stateful TrueHD decoder marks the incoming AU as a duplicate rendering of an earlier output time, removes AC-3 boundary frames only when decoded PCM confirms duplicate content, and repairs dependent TrueHD integrity fields when required.
+The tool does not decrypt discs or circumvent DRM. It preserves compressed audio payloads and requires an explicit boundary matching strategy: PCM comparison for TrueHD and AC-3, or TrueHD output-clock interval matching. Retained TrueHD output is integrity-checked and repaired when required.
 
 ## Commands
 
 ### Process audio
 
 ```sh
-bd-thd-branch process /media/mydisc 00800 --output-dir audio-output --audio-layout separate
+bd-thd-branch process /media/mydisc 00800 --output-dir audio-output --audio-layout separate --frame-matching pcm
 ```
 
 The playlist must be supplied explicitly as a numeric identifier, MPLS filename, or path. A numeric identifier is resolved under `BDMV/PLAYLIST`.
 
-The required `--audio-layout` accepts:
+The required `--frame-matching` parameter accepts `pcm` or `output-timing`. The required `--audio-layout` accepts:
 
 - `separate`: write `playlist.thd` and, when present, `playlist.ac3`.
 - `interleaved`: write `playlist.interleaved.thd`, containing selected TrueHD AUs and AC-3 core frames ordered by reconstructed presentation timestamps.
 - `both`: write both layouts.
 
-Processing uses temporary working files internally, which are removed automatically. It does not retain per-PlayItem intermediate clips or timing/debug sidecars.
+With `--frame-matching pcm`, both TrueHD and AC-3 tracks are produced according to the requested layout. With `--frame-matching output-timing`, only `playlist.thd` is produced; `--audio-layout` is ignored and a warning is printed before processing starts. No AC-3 or interleaved file is generated. Processing uses temporary working files internally, which are removed automatically. It does not retain per-PlayItem intermediate clips or timing/debug sidecars.
 
 ### Diagnose playlist timing and continuity
 
+The mandatory `--frame-matching` parameter selects the same authoritative boundary selector used by `process`. Use `pcm` to report PCM comparisons and TrueHD/AC-3 keep/drop decisions, or `output-timing` to report TrueHD effective output-clock interval comparisons and TrueHD-only keep/drop decisions. Output-timing diagnostics do not emit PCM boundary reports or AC-3 matching reports.
+
 ```sh
-bd-thd-branch diagnose /media/mydisc 00800 --output-dir timing-output
+bd-thd-branch diagnose /media/mydisc 00800 --output-dir timing-output --frame-matching pcm
 ```
 
 The expensive, high-volume reports are opt-in:
@@ -51,7 +53,7 @@ Video timing remains a separate codec-specific analysis, but `diagnose` observes
 For a focused decoder investigation, export complete compressed AUs around one adjacent PlayItem join without uploading the full M2TS files:
 
 ```sh
-bd-thd-branch diagnose /media/mydisc 00945 --output-dir timing-output --truehd-boundary-capture 131
+bd-thd-branch diagnose /media/mydisc 00945 --output-dir timing-output --frame-matching output-timing --truehd-boundary-capture 131
 ```
 
 The argument is the one-based **outgoing** PlayItem number; the incoming PlayItem is its immediate successor. The command writes `truehd-boundary-capture-NNN-to-NNN.zip` containing:
@@ -80,26 +82,29 @@ The command resolves the selected PlayItem's clip and requires exactly one TrueH
 - The complete demux report and metadata identifying the playlist, PlayItem, clip, PID, source file, and transport counters.
 
 The command uses a temporary spool and retains only the bounded fragments and metadata in memory. It does not change the diagnose command, create reports during ordinary runs, decode or filter the audio, or modify source files. The final 351 raw bytes are **not** assumed to be identical to the 351 trailing/unclassified bytes reported after AC-3 removal by the mixed splitter; the larger tail fragment and PES map provide the context needed to correlate them. PES offsets are elementary-stream offsets, not source M2TS packet offsets.
-## TrueHD duplicate-removal strategy
+## Frame-matching strategies
 
-TrueHD uses the duplicate decision made by the stateful `truehd` decoder (the same implementation used by [`truehdd/truehdd`](https://github.com/truehdd/truehdd)). The application does not independently infer duplicates from PCM similarity or from cross-clip output-timing estimates.
+Both `process` and `diagnose` require `--frame-matching`. The same shared playlist selector consumes the chosen strategy in both commands; diagnostics observe its exact boundary comparisons and keep/drop decisions rather than reconstructing them independently.
 
-The decoder marks an access unit as `is_duplicate` when it encounters a restart header satisfying the upstream duplicate-time conditions:
+### PCM strategy
 
-1. The decoder state is valid.
-2. The current access unit has not already been marked as a duplicate.
-3. No samples have yet been decoded in the current substream (`decoded_sample_len == 0`).
-4. The restart header's `output_timing` equals the previously stored `output_timing` for that same substream.
+`--frame-matching pcm` compares decoded PCM for adjacent supported CC=5 boundaries.
 
-This is an internal decoder-state comparison. The decoder maintains the per-substream previous restart-header timing and evaluates the other state conditions while parsing/decoding the continuous playlist stream. The application consumes the resulting `DecodedAccessUnit.is_duplicate` flag; it does not approximate decoder state using the diagnostic output-clock interval report.
+- TrueHD removes a PCM-matching outgoing minor-sync AU. If the outgoing AU is major-sync and the incoming AU is minor-sync, it removes the incoming AU. If sync classification is major-sync on both sides or unavailable, it retains both.
+- AC-3 independently decodes the outgoing final frame and incoming first frame with a fresh decoder, then applies the relative RMS and correlation thresholds. A confirmed duplicate removes the outgoing frame.
+- Both TrueHD and AC-3 outputs are generated according to `--audio-layout`.
 
-At an adjacent, supported CC=5 PlayItem boundary, if the **incoming AU** is marked `is_duplicate = true`, the selector drops that incoming AU and retains the outgoing AU. It does this even if the incoming AU is a major-sync AU and even if the two decoded PCM renderings are not bit-identical. The upstream decoder documentation describes the marked AU as a second rendering of time already decoded and explicitly notes that the samples are alike but seldom bit for bit; downstream applications should discard the marked AU. If the decoder cannot produce a trustworthy duplicate flag, or does not mark the incoming AU, both AUs are retained.
+### Output-timing strategy
 
-This deliberately differs from the previous PCM/major-sync TrueHD selector: major-sync status is retained in diagnostics but is not a veto against dropping an AU that the decoder itself marks duplicate. Playlist PTS, AU duration, PCM similarity and the separate internal-clock interval diagnostics are not additional gates for this TrueHD decision.
+`--frame-matching output-timing` compares the effective 16-bit TrueHD output-clock intervals of the outgoing final AU and incoming first AU.
 
-The selection queue is shared by `process` and `diagnose`; diagnostics report the exact same keep/drop decision and its reason. The TrueHD PCM boundary reports remain useful for investigating how two renderings differ, but do not override the decoder's duplicate flag.
+A major-sync AU establishes the output-clock base from its restart-header `output_timing`. For each subsequent minor-sync AU, its effective output start is inferred from that base plus the decoded sample counts since the major sync. This inference is intentional: minor-sync AUs do not carry their own output-timing field.
 
-Retained AU payloads and embedded timing fields are not retimed or rewritten by duplicate selection. Removing an AU shortens the elementary audio sample sequence by that AU's decoded duration.
+The comparison is modular over the 16-bit clock and requires matching sample rates and known decoded durations. Diagnostics distinguish exact same intervals, partial overlaps, disjoint intervals and unavailable/ambiguous comparisons. An interval overlap is evidence, not automatically a safe removal: the current selector removes an AU only when the complete output intervals are identical and the major/minor-sync relationship permits retaining a restart-safe side. Partial overlaps and major-sync combinations without a safe removal rule retain both AUs.
+
+This strategy is TrueHD-only. `process` always writes `playlist.thd`, regardless of `--audio-layout`, and does not generate AC-3 or interleaved output. It prints a warning before processing. `diagnose` reports the number of output-timing boundary comparisons, overlapping intervals, exact interval matches, disjoint intervals, and AUs actually selected for removal. It does not report PCM matching.
+
+The strategy uses output-clock values only to select the boundary AU; retained compressed AU payloads and embedded timing fields are not retimed or rewritten by duplicate selection. Output integrity validation and lossless-check repair still run unless `--skip-output-file-validation` is explicitly supplied.
 
 ## AC-3 duplicate-removal strategy
 
@@ -109,7 +114,7 @@ Each AC-3 boundary frame is decoded with a fresh decoder instance. This delibera
 
 The ac3-pcm-boundary.json report includes the final two outgoing and first two incoming frames at every join, source offsets, PTS/durations, frame completeness, both CRC results, channel/sample counts, decoded PCM, comparison metrics, and the keep/drop decision. The companion ac3-branch-timing.json and ac3-branch-timing.csv reports contain four AC-3 frame timing records per connection, with PTS provenance, MPLS IN/OUT offsets, selection state, and the PCM duplicate-removal decision. These timing values are diagnostic only and do not control selection. A missing decode or invalid CRC fails closed: no duplicate is removed from that comparison. Both process and diagnose report the total AC-3 frames removed.
 
-The patent accumulated-excess planner is not used for either codec's PCM-based duplicate decisions. TrueHD A_m/B_n and accumulated-excess values remain historical timing diagnostics only; they do not control selection.
+The patent accumulated-excess planner remains a separate research approach. TrueHD A_m/B_n and accumulated-excess values are timing diagnostics only and do not control either the PCM or output-timing strategy.
 
 ### Interpreting TrueHD boundary timing fields
 
