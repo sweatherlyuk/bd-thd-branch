@@ -230,26 +230,19 @@ fn run()->Result<()> {
                 report.ac3_trimmed_frame_count, format_stream_length(report.ac3_trimmed_duration_90khz_subticks));
             let matching = &report.frame_matching_diagnostics;
             println!("Frame matching diagnostics (one shared source pass):");
-            println!("  PCM / TrueHD: {} boundary comparisons; {} duplicate candidates; {} AUs removed; {} retained; {} inconclusive",
+            println!("  PCM / TrueHD: {} comparisons; {} duplicates identified; {} no duplicate identified",
                 matching.pcm_truehd.boundary_comparisons,
                 matching.pcm_truehd.duplicate_candidates,
-                matching.pcm_truehd.removed_outgoing_frames + matching.pcm_truehd.removed_incoming_frames,
-                matching.pcm_truehd.retained_outgoing_frames + matching.pcm_truehd.retained_incoming_frames,
-                matching.pcm_truehd.inconclusive_comparisons);
-            println!("  PCM / AC-3: {} boundary comparisons; {} duplicate candidates; {} frames removed; {} retained; {} inconclusive",
+                matching.pcm_truehd.boundary_comparisons.saturating_sub(matching.pcm_truehd.duplicate_candidates));
+            println!("  PCM / AC-3: {} comparisons; {} duplicates identified; {} no duplicate identified",
                 matching.pcm_ac3.boundary_comparisons,
                 matching.pcm_ac3.duplicate_candidates,
-                matching.pcm_ac3.removed_outgoing_frames + matching.pcm_ac3.removed_incoming_frames,
-                matching.pcm_ac3.retained_outgoing_frames + matching.pcm_ac3.retained_incoming_frames,
-                matching.pcm_ac3.inconclusive_comparisons);
-            println!("  Output timing / TrueHD: {} comparisons; {} exact-interval candidates; {} partial overlaps; {} disjoint; {} inconclusive; {} AUs removed; {} retained",
+                matching.pcm_ac3.boundary_comparisons.saturating_sub(matching.pcm_ac3.duplicate_candidates));
+            println!("  Output timing / TrueHD: {} comparisons; {} duplicates identified; {} no duplicate identified; {} partial overlaps",
                 matching.output_timing_truehd.boundary_comparisons,
                 matching.output_timing_truehd.duplicate_candidates,
-                matching.output_timing_truehd.partial_overlaps,
-                matching.output_timing_truehd.disjoint_intervals,
-                matching.output_timing_truehd.inconclusive_comparisons,
-                matching.output_timing_truehd.removed_outgoing_frames + matching.output_timing_truehd.removed_incoming_frames,
-                matching.output_timing_truehd.retained_outgoing_frames + matching.output_timing_truehd.retained_incoming_frames);
+                matching.output_timing_truehd.boundary_comparisons.saturating_sub(matching.output_timing_truehd.duplicate_candidates),
+                matching.output_timing_truehd.partial_overlaps);
             println!("  Output timing / AC-3: not applicable (TrueHD-specific clock)");
             println!("Frame-matching detail report: {}", report.frame_matching_json);
             println!("TrueHD extractor/parse/decode errors: {}/{}/{}",
@@ -287,17 +280,21 @@ fn run()->Result<()> {
             }
             let output_timing_removed = report.frame_matching_diagnostics.output_timing_truehd
                 .removed_outgoing_frames + report.frame_matching_diagnostics.output_timing_truehd.removed_incoming_frames;
-            println!("PCM-reference TrueHD selection: {} AUs retained ({} removed; length {})",
-                report.truehd_trimmed_access_unit_count.saturating_sub(report.duplicate_truehd_aus_removed),
-                report.duplicate_truehd_aus_removed,
-                format_stream_length(report.truehd_output_duration_90khz_subticks));
-            println!("Output-timing TrueHD selection: {} AUs retained ({} removed)",
-                report.truehd_trimmed_access_unit_count.saturating_sub(output_timing_removed),
-                output_timing_removed);
-            println!("PCM-reference AC-3 selection: {} frames retained ({} removed; length {})",
-                report.ac3_trimmed_frame_count.saturating_sub(report.duplicate_ac3_frames_removed),
-                report.duplicate_ac3_frames_removed,
-                format_stream_length(report.ac3_output_duration_90khz_subticks));
+            println!("Potential output after PCM / TrueHD matching:");
+            println!("  Access units: {} ({} would be excluded)",
+                report.pcm_truehd_output.output_frame_count,
+                report.pcm_truehd_output.excluded_frame_count);
+            println!("  Duration: {}", format_stream_length(report.pcm_truehd_output.output_duration_90khz_subticks));
+            println!("Potential output after output-timing / TrueHD matching:");
+            println!("  Access units: {} ({} would be excluded)",
+                report.output_timing_truehd_output.output_frame_count,
+                report.output_timing_truehd_output.excluded_frame_count);
+            println!("  Duration: {}", format_stream_length(report.output_timing_truehd_output.output_duration_90khz_subticks));
+            println!("Potential output after PCM / AC-3 matching:");
+            println!("  Frames: {} ({} would be excluded)",
+                report.pcm_ac3_output.output_frame_count,
+                report.pcm_ac3_output.excluded_frame_count);
+            println!("  Duration: {}", format_stream_length(report.pcm_ac3_output.output_duration_90khz_subticks));
             println!("Timing reports: {}",output_dir.display());
             println!("PUSI/PES continuation: {}, {}",report.pusi_prefix_json,report.pusi_prefix_csv);
             println!("Frame provenance: {}",report.frame_provenance_json);
