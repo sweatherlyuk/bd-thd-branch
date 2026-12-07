@@ -15,7 +15,7 @@ use crate::{
     DiscScanReport, DiscPlayItemReport, PlaylistFrameSelectionPlan, PlayItemFrameSelection,
     ConnectionPlanEntry, PTS_SUBTICKS_PER_TICK, PlaylistStreamPlan,
     PlaylistStreamSourceItem, PlayItemTiming, PlaylistFrameObserver,
-    FrameSelectionDecision, FrameDisposition, FrameMatchingStrategy, StreamCodec, StreamFrame,
+    FrameSelectionDecision, FrameDisposition, FrameMatchingStrategy, StreamCodec, StreamFrame, BoundaryFrameQueue,
 };
 
 
@@ -343,6 +343,9 @@ struct PlaylistDiagnosticCapture {
     truehd_frame_provenance: FrameProvenanceSummary,
     ac3_frame_provenance: FrameProvenanceSummary,
     item_captures: Vec<PlaylistDiagnosticItemCapture>,
+    last_truehd_match_frame: Option<StreamFrame>,
+    last_ac3_match_frame: Option<StreamFrame>,
+    frame_matching_boundaries: Vec<FrameMatchingBoundaryDiagnostic>,
     decisions: Vec<FrameSelectionDecision>,
     truehd_decision_count: usize,
     ac3_decision_count: usize,
@@ -428,6 +431,9 @@ impl PlaylistDiagnosticCapture {
                 ac3_trimmed_duration: Some(0),
                 ..PlaylistDiagnosticItemCapture::default()
             }).collect(),
+            last_truehd_match_frame: None,
+            last_ac3_match_frame: None,
+            frame_matching_boundaries: Vec::new(),
             decisions: Vec::new(),
             truehd_decision_count: 0,
             ac3_decision_count: 0,
@@ -848,6 +854,7 @@ impl PlaylistDiagnosticCapture {
     }
 
     fn observe_trimmed_frame(&mut self, frame: &StreamFrame) -> Result<()> {
+        self.observe_matcher_boundary(frame)?;
         let (item_index, local_offset) = self.local_offset(frame)?;
         let frame_index = self.item_captures[item_index]
             .next_trimmed_frame_index(frame.codec);
@@ -975,6 +982,58 @@ impl PlaylistDiagnosticCapture {
         Ok(())
     }
 
+    fn observe_matcher_boundary(&mut self, frame: &StreamFrame) -> Result<()> {
+        let previous = match frame.codec {
+            StreamCodec::TrueHd => self.last_truehd_match_frame.take(),
+            StreamCodec::Ac3 => self.last_ac3_match_frame.take(),
+        };
+        let mut compact = frame.clone();
+        compact.compressed_bytes.clear();
+        compact.provenance = crate::FrameProvenance::default();
+        if let Some(previous) = previous {
+            if frame.play_item_index != previous.play_item_index {
+                ensure!(frame.play_item_index > previous.play_item_index,
+                    "diagnostic frame-matching observer moved backwards from PlayItem {} to {}",
+                    previous.play_item_index, frame.play_item_index);
+                let pcm = evaluate_matcher_boundary(FrameMatchingStrategy::Pcm, &previous, &compact)?;
+                let output_timing = if frame.codec == StreamCodec::TrueHd {
+                    Some(evaluate_matcher_boundary(FrameMatchingStrategy::OutputTiming, &previous, &compact)?)
+                } else { None };
+                self.frame_matching_boundaries.push(FrameMatchingBoundaryDiagnostic {
+                    codec: if frame.codec == StreamCodec::TrueHd { "truehd" } else { "ac3" }.to_owned(),
+                    outgoing_play_item_index: previous.play_item_index,
+                    incoming_play_item_index: compact.play_item_index,
+                    pcm,
+                    output_timing,
+                });
+            }
+        }
+        match frame.codec {
+            StreamCodec::TrueHd => self.last_truehd_match_frame = Some(compact),
+            StreamCodec::Ac3 => self.last_ac3_match_frame = Some(compact),
+        }
+        Ok(())
+    }
+
+    fn frame_matching_diagnostics(&self) -> FrameMatchingDiagnostics {
+        let mut report = FrameMatchingDiagnostics {
+            boundaries: self.frame_matching_boundaries.clone(),
+            ..FrameMatchingDiagnostics::default()
+        };
+        for boundary in &self.frame_matching_boundaries {
+            let summary = if boundary.codec == "truehd" {
+                &mut report.pcm_truehd
+            } else {
+                &mut report.pcm_ac3
+            };
+            accumulate_matcher_summary(summary, &boundary.pcm, false);
+            if let Some(decisions) = boundary.output_timing.as_ref() {
+                accumulate_matcher_summary(&mut report.output_timing_truehd, decisions, true);
+            }
+        }
+        report
+    }
+
     fn observe_decision(&mut self, decision: &FrameSelectionDecision) -> Result<()> {
         match decision.codec {
             StreamCodec::TrueHd => self.truehd_decision_count = self.truehd_decision_count.saturating_add(1),
@@ -1060,6 +1119,83 @@ impl PlaylistDiagnosticCapture {
         let edge_records = self.truehd_internal_timing_capture.take()
             .map(|capture| capture.into_edge_records()).unwrap_or_default();
         (self.truehd_internal_timing_spool.take(), ranges, edge_records)
+    }
+}
+
+fn evaluate_matcher_boundary(
+    strategy: FrameMatchingStrategy,
+    outgoing: &StreamFrame,
+    incoming: &StreamFrame,
+) -> Result<Vec<MatcherFrameDecision>> {
+    let mut queue = BoundaryFrameQueue::new_with_strategy(outgoing.codec, strategy);
+    queue.push(outgoing.clone(), |_| Ok(()))?;
+    let decisions = queue.push(incoming.clone(), |_| Ok(()))?;
+    Ok(decisions.into_iter().map(|decision| MatcherFrameDecision {
+        source_offset: decision.source_offset,
+        disposition: match decision.disposition {
+            FrameDisposition::Kept => "kept".to_owned(),
+            FrameDisposition::Dropped => "dropped".to_owned(),
+        },
+        reason: decision.reason.to_owned(),
+        major_sync: decision.major_sync,
+        output_timing_relation: decision.output_timing_relation,
+        output_start_delta_samples_signed: decision.output_start_delta_samples_signed,
+        output_interval_overlap_samples: decision.output_interval_overlap_samples,
+        effective_output_timing_source: (decision.codec == StreamCodec::TrueHd).then(|| {
+            if decision.major_sync == Some(false) {
+                "inferred_from_preceding_major_sync".to_owned()
+            } else {
+                "explicit_restart_header".to_owned()
+            }
+        }),
+    }).collect())
+}
+
+fn accumulate_matcher_summary(
+    summary: &mut FrameMatcherSummary,
+    decisions: &[MatcherFrameDecision],
+    output_timing: bool,
+) {
+    if decisions.len() < 2 { return; }
+    summary.boundary_comparisons = summary.boundary_comparisons.saturating_add(1);
+    let reason = decisions[0].reason.as_str();
+    let relation = decisions[0].output_timing_relation.as_deref();
+    if decisions.iter().any(|d| d.disposition == "dropped") {
+        summary.duplicate_candidates = summary.duplicate_candidates.saturating_add(1);
+    } else if reason.contains("sync_safety") || reason.contains("major_sync_or_unknown") {
+        summary.duplicate_candidates = summary.duplicate_candidates.saturating_add(1);
+        summary.retained_for_sync_safety = summary.retained_for_sync_safety.saturating_add(1);
+    }
+    if output_timing {
+        match relation {
+            Some("same_output_interval") => {}
+            Some("partial_output_interval_overlap" | "same_output_start_different_duration") => {
+                summary.partial_overlaps = summary.partial_overlaps.saturating_add(1);
+            }
+            Some("disjoint_output_intervals") => {
+                summary.disjoint_intervals = summary.disjoint_intervals.saturating_add(1);
+                summary.non_matches = summary.non_matches.saturating_add(1);
+            }
+            _ => summary.inconclusive_comparisons = summary.inconclusive_comparisons.saturating_add(1),
+        }
+    } else if reason == "pcm_duplicate_not_confirmed" {
+        summary.non_matches = summary.non_matches.saturating_add(1);
+    } else if reason == "non_adjacent_playitem_boundary"
+        || reason == "unsupported_or_unknown_connection_condition"
+    {
+        summary.inconclusive_comparisons = summary.inconclusive_comparisons.saturating_add(1);
+    }
+    if reason.contains("sync_safety") || reason.contains("major_sync_or_unknown") {
+        summary.retained_for_sync_safety = summary.retained_for_sync_safety.saturating_add(1);
+    }
+    for (index, decision) in decisions.iter().enumerate() {
+        if decision.disposition == "dropped" {
+            if index == 0 {
+                summary.removed_outgoing_frames = summary.removed_outgoing_frames.saturating_add(1);
+            } else {
+                summary.removed_incoming_frames = summary.removed_incoming_frames.saturating_add(1);
+            }
+        }
     }
 }
 
@@ -3081,9 +3217,54 @@ pub struct PlayItemTrueHdExtractorErrorDiagnostic {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MatcherFrameDecision {
+    pub source_offset: u64,
+    pub disposition: String,
+    pub reason: String,
+    pub major_sync: Option<bool>,
+    pub output_timing_relation: Option<String>,
+    pub output_start_delta_samples_signed: Option<i32>,
+    pub output_interval_overlap_samples: Option<usize>,
+    pub effective_output_timing_source: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct FrameMatcherSummary {
+    pub boundary_comparisons: usize,
+    pub duplicate_candidates: usize,
+    pub partial_overlaps: usize,
+    pub disjoint_intervals: usize,
+    pub inconclusive_comparisons: usize,
+    pub non_matches: usize,
+    pub removed_outgoing_frames: usize,
+    pub removed_incoming_frames: usize,
+    pub retained_for_sync_safety: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FrameMatchingBoundaryDiagnostic {
+    pub codec: String,
+    pub outgoing_play_item_index: usize,
+    pub incoming_play_item_index: usize,
+    pub pcm: Vec<MatcherFrameDecision>,
+    pub output_timing: Option<Vec<MatcherFrameDecision>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct FrameMatchingDiagnostics {
+    pub pcm_truehd: FrameMatcherSummary,
+    pub pcm_ac3: FrameMatcherSummary,
+    pub output_timing_truehd: FrameMatcherSummary,
+    pub boundaries: Vec<FrameMatchingBoundaryDiagnostic>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlaylistTimingReport {
     pub play_item_count: usize,
-    pub frame_matching_strategy: FrameMatchingStrategy,
+    /// all: diagnostics evaluate every implemented strategy in one source pass.
+    pub frame_matching_strategy: String,
+    pub frame_matching_diagnostics: FrameMatchingDiagnostics,
+    pub frame_matching_json: String,
     pub output_timing_boundary_count: usize,
     pub output_timing_overlap_boundary_count: usize,
     pub output_timing_exact_duplicate_boundary_count: usize,
@@ -3297,6 +3478,7 @@ pub fn build_playlist_timing_diagnostics_with_strategy_and_boundary_captures(
     } else {
         None
     };
+    let frame_matching_json_path = output_dir.join("frame-matching.json");
     let truehd_internal_timing_json_path = output_dir.join("truehd-internal-timing.json");
     let truehd_internal_timing_csv_path = output_dir.join("truehd-internal-timing.csv");
     let truehd_internal_boundaries_csv_path = output_dir.join("truehd-internal-boundaries.csv");
@@ -3439,6 +3621,8 @@ pub fn build_playlist_timing_diagnostics_with_strategy_and_boundary_captures(
         "playlist audio PID schedule has {} transport error indicators",
         stream_report.demux.transport_errors);
     capture.borrow_mut().finish()?;
+    let frame_matching_diagnostics = capture.borrow().frame_matching_diagnostics();
+    crate::write_json(&frame_matching_diagnostics, &frame_matching_json_path)?;
     let boundary_captures = std::mem::take(&mut capture.borrow_mut().truehd_boundary_captures);
     for boundary_capture in boundary_captures {
         let archive = boundary_capture.write_archive(&scan.items, output_dir, playlist)?;
@@ -3806,15 +3990,20 @@ pub fn build_playlist_timing_diagnostics_with_strategy_and_boundary_captures(
 
     Ok(PlaylistTimingReport {
         play_item_count: scan.items.len(),
-        frame_matching_strategy,
-        output_timing_boundary_count: stream_report.truehd_writer.output_timing_boundary_count,
-        output_timing_overlap_boundary_count: stream_report.truehd_writer.output_timing_overlap_boundary_count,
-        output_timing_exact_duplicate_boundary_count: stream_report.truehd_writer.output_timing_exact_duplicate_boundary_count,
-        output_timing_disjoint_boundary_count: stream_report.truehd_writer.output_timing_disjoint_boundary_count,
+        frame_matching_strategy: "all".to_owned(),
+        frame_matching_diagnostics: frame_matching_diagnostics.clone(),
+        frame_matching_json: frame_matching_json_path.display().to_string(),
+        output_timing_boundary_count: frame_matching_diagnostics.output_timing_truehd.boundary_comparisons,
+        output_timing_overlap_boundary_count: frame_matching_diagnostics.output_timing_truehd.partial_overlaps
+            + frame_matching_diagnostics.output_timing_truehd.duplicate_candidates,
+        output_timing_exact_duplicate_boundary_count: frame_matching_diagnostics.output_timing_truehd.duplicate_candidates,
+        output_timing_disjoint_boundary_count: frame_matching_diagnostics.output_timing_truehd.disjoint_intervals,
         truehd_access_unit_count,
         ac3_frame_count,
-        duplicate_truehd_aus_removed,
-        duplicate_ac3_frames_removed,
+        duplicate_truehd_aus_removed: frame_matching_diagnostics.pcm_truehd.removed_outgoing_frames
+            + frame_matching_diagnostics.pcm_truehd.removed_incoming_frames,
+        duplicate_ac3_frames_removed: frame_matching_diagnostics.pcm_ac3.removed_outgoing_frames
+            + frame_matching_diagnostics.pcm_ac3.removed_incoming_frames,
         ac3_pcm_boundary_json: ac3_plan.as_ref().map(|_| ac3_pcm_boundary_json_path.display().to_string()).unwrap_or_default(),
         ac3_branch_timing_json: ac3_plan.as_ref().map(|_| ac3_branch_timing_json_path.display().to_string()).unwrap_or_default(),
         ac3_branch_timing_csv: ac3_plan.as_ref().map(|_| ac3_branch_timing_csv_path.display().to_string()).unwrap_or_default(),
