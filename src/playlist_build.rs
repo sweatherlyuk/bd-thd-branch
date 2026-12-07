@@ -1170,6 +1170,16 @@ impl PlaylistDiagnosticCapture {
         ensure!(self.output_timing_truehd_summary.aus_examined == trimmed_truehd_count,
             "decoder duplicate selector examined {} TrueHD AUs but the trimmed observer counted {}",
             self.output_timing_truehd_summary.aus_examined, trimmed_truehd_count);
+        let writer_truehd_dropped = self.decisions.iter()
+            .filter(|decision| decision.codec == StreamCodec::TrueHd).count();
+        let writer_ac3_dropped = self.decisions.iter()
+            .filter(|decision| decision.codec == StreamCodec::Ac3).count();
+        ensure!(writer_truehd_dropped == self.pcm_truehd_exclusions.excluded_frame_count,
+            "PCM TrueHD diagnostic selector excluded {} AUs but the shared writer excluded {}",
+            self.pcm_truehd_exclusions.excluded_frame_count, writer_truehd_dropped);
+        ensure!(writer_ac3_dropped == self.pcm_ac3_exclusions.excluded_frame_count,
+            "PCM AC-3 diagnostic selector excluded {} frames but the shared writer excluded {}",
+            self.pcm_ac3_exclusions.excluded_frame_count, writer_ac3_dropped);
         ensure!(self.output_timing_truehd_summary.excluded_after_safety_checks
             == self.output_timing_truehd_exclusions.excluded_frame_count,
             "decoder duplicate selector exclusion count does not match its output estimate accumulator");
