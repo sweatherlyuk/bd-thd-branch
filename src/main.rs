@@ -287,9 +287,8 @@ fn run()->Result<()> {
                 format_stream_length(report.output_timing_truehd_output.output_duration_90khz_subticks));
             println!("  {:<34} {}", "AC-3 frames retained after duplicate removal:",
                 "N/A (native duplicate-time flag is TrueHD-specific)");
-            println!();
             println!("EXTRACTION AND BOUNDARY DIAGNOSTICS");
-            println!("===================================");
+            println!("====================================");
             println!();
             println!("TrueHD extractor / parser / decoder errors: {} / {} / {}",
                 format_count(report.truehd_extractor_errors),
