@@ -513,10 +513,11 @@ impl BoundaryFrameQueue {
                     previous.truehd_decoder_duplicate,
                     self.has_predecessor,
                 );
+                let selection = decision(&previous, disposition, reason);
                 if disposition == FrameDisposition::Kept {
-                    emit(previous.clone())?;
+                    emit(previous)?;
                 }
-                decisions.push(decision(&previous, disposition, reason));
+                decisions.push(selection);
                 self.pending = Some(frame);
                 self.has_predecessor = true;
             } else {
