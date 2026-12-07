@@ -344,6 +344,7 @@ struct PlaylistDiagnosticCapture {
     ac3_frame_provenance: FrameProvenanceSummary,
     item_captures: Vec<PlaylistDiagnosticItemCapture>,
     decisions: Vec<FrameSelectionDecision>,
+    output_timing_boundary_decisions: Vec<FrameSelectionDecision>,
     truehd_decision_count: usize,
     ac3_decision_count: usize,
     truehd_recent_filtered_items: Vec<VecDeque<(usize, u64, usize)>>,
@@ -429,6 +430,7 @@ impl PlaylistDiagnosticCapture {
                 ..PlaylistDiagnosticItemCapture::default()
             }).collect(),
             decisions: Vec::new(),
+            output_timing_boundary_decisions: Vec::new(),
             truehd_decision_count: 0,
             ac3_decision_count: 0,
             truehd_recent_filtered_items: (0..count).map(|_| VecDeque::new()).collect(),
@@ -982,6 +984,9 @@ impl PlaylistDiagnosticCapture {
         }
         if decision.disposition == FrameDisposition::Dropped {
             self.decisions.push(decision.clone());
+        }
+        if decision.boundary_outgoing && decision.output_timing_relation.is_some() {
+            self.output_timing_boundary_decisions.push(decision.clone());
         }
         // Kept frames are the normal case and do not need provenance rows.
         // Branch timing/PCM reports already retain a bounded window around joins.
@@ -3469,6 +3474,7 @@ pub fn build_playlist_timing_diagnostics_with_strategy_and_boundary_captures(
     let mut elementary_bases = Vec::new();
     let mut truehd_decision_count = 0usize;
     let mut ac3_decision_count = 0usize;
+    let mut output_timing_boundary_decisions = Vec::new();
 
     {
         let mut captured = capture.borrow_mut();
@@ -3480,6 +3486,7 @@ pub fn build_playlist_timing_diagnostics_with_strategy_and_boundary_captures(
         elementary_bases = captured.elementary_bases.clone();
         truehd_decision_count = captured.truehd_decision_count;
         ac3_decision_count = captured.ac3_decision_count;
+        output_timing_boundary_decisions = captured.output_timing_boundary_decisions.clone();
         for (index, item) in scan.items.iter().enumerate() {
             let item_capture = &mut captured.item_captures[index];
             truehd_access_unit_count = truehd_access_unit_count
@@ -3778,7 +3785,9 @@ pub fn build_playlist_timing_diagnostics_with_strategy_and_boundary_captures(
     drop(audio_timing_stream_file);
     let audio_selection_json_path = output_dir.join("audio-selection.json");
     crate::write_json(&serde_json::json!({
-        "note": "Dropped-frame details are the exact decisions emitted by the shared playlist selector; no diagnostic selector is run independently. Counts include every kept and dropped decision.",
+        "note": "Dropped-frame details and output-timing boundary comparisons are emitted by the shared playlist selector; no diagnostic selector is run independently.",
+        "frame_matching_strategy": frame_matching_strategy,
+        "output_timing_boundary_comparisons": &output_timing_boundary_decisions,
         "decision_counts": {
             "truehd": {
                 "total": truehd_decision_count,
