@@ -30,11 +30,11 @@ With `--frame-matching pcm`, both TrueHD and AC-3 tracks are produced according 
 bd-thd-branch diagnose /media/mydisc 00800 --output-dir timing-output
 ```
 
-The expensive, high-volume reports are opt-in:
+The all-strategy boundary report is produced by default; additional high-volume reports are opt-in:
 
 - `frame-matching.json` is produced by default. It contains the PCM and output-timing strategy results for every eligible boundary, including candidate relations, per-side keep/drop decisions, explicit/inferred effective-clock provenance, and retained/removed counts.
 - `--truehd-internal-timing` writes compact TrueHD internal-clock reports containing the first two and final two trimmed AUs from each PlayItem, plus the join calculations. This is the four-AU window used by the PCM and branch-timing boundary reports.
-  - The boundary CSV also compares the outgoing final AU's effective output interval with the incoming first AU's interval. It records the signed 16-bit modular start delta, overlap sample count, and relation (`same_output_interval`, partial overlap, disjoint, or an explicit unavailable/ambiguous status). Minor-sync output positions are inferred from the preceding major-sync output position plus decoded sample counts. These are timing-overlap candidates only: separate clip clock epochs may not be directly comparable, and timing overlap does not establish identical PCM or authorize frame removal.
+  - The boundary CSV also compares the outgoing final AU's effective output interval with the incoming first AU's interval. It records the signed 16-bit modular start delta, overlap sample count, and relation (`same_output_interval`, partial overlap, disjoint, or an explicit unavailable/ambiguous status). Minor-sync output positions are inferred from the preceding major-sync output position plus decoded sample counts. The per-AU internal-clock records label effective values as explicit, inferred, or unavailable. These are timing-overlap candidates only: separate clip clock epochs may not be directly comparable, and timing overlap does not establish identical PCM or authorize frame removal.
 - `--full-truehd-internal-timing` writes every TrueHD AU's internal-clock metadata. This is a very large and slow diagnostic mode.
 - `--full-audio-timing` writes `audio-timing.csv`, with one row for every trimmed TrueHD AU and AC-3 frame. It can contain millions of rows.
 - `--decoder-video-validation` runs an independent FFmpeg decode for each selected primary-video PID and counts decoded output frames only inside that PlayItem's MPLS IN/OUT interval. This is intentionally opt-in because it performs a second video read/decode and can be slow. FFmpeg is not required for the normal native diagnostics.
