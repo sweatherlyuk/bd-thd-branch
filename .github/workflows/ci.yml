@@ -1,10 +1,10 @@
 name: CI
 
 on:
-  # Run CI on every branch. Windows builds are deliberately main-only.
+  # The main branch retains the combined Linux and Windows CI workflow.
+  # The TrueHD timing experiment has its own Linux-only push workflow.
   push:
-    branches: ['**']
-  workflow_dispatch:
+    branches: [main]
 
 concurrency:
   group: ci-${{ github.ref }}

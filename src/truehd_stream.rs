@@ -31,6 +31,9 @@ pub struct TrueHdAccessUnit<'a> {
     pub parser_branch_advance_samples: Option<usize>,
     pub parser_branch_valid: Option<bool>,
     pub parser_branch_failed_conditions: Vec<String>,
+    /// The stateful TrueHD decoder's native duplicate-time decision. None means
+    /// parsing or decoding did not produce a trustworthy decision.
+    pub decoder_duplicate: Option<bool>,
     pub decoded_samples: Option<usize>,
     pub sample_rate_hz: Option<u32>,
     pub channel_count: Option<usize>,
@@ -351,6 +354,7 @@ impl TrueHdStreamProcessor {
                 parser_branch_advance_samples,
                 parser_branch_valid,
                 parser_branch_failed_conditions,
+                decoder_duplicate: decoded.as_ref().map(|value| value.is_duplicate),
                 decoded_samples: decoded.as_ref().map(|value| value.sample_length),
                 sample_rate_hz: decoded.as_ref().map(|value| value.sampling_frequency),
                 channel_count: decoded.as_ref().map(|value| value.channel_count),

@@ -6,7 +6,7 @@ Diagnostics must scale with the number of PlayItems and meaningful boundary/erro
 
 - **Do not create `audio-source-provenance.jsonl`.** It duplicated high-volume PES/frame information already available in focused reports and is not needed for ordinary runs.
 - Keep exact PES anchors attached to live frame provenance internally for PTS reconstruction and boundary diagnostics. Do not serialize every timestamp-bearing PES start as a separate default report row.
-- Record only actual dropped-frame decisions in `audio-selection.json`, including codec, PlayItem, source offset, and the shared selector's reason. Aggregate total selector decision counts; do not retain a per-frame list of kept decisions or selected-frame indices.
+- Record only actual dropped-frame decisions in `audio-selection.json`, including codec, PlayItem, source offset, the shared selector's reason, and the TrueHD decoder duplicate flag when applicable. Aggregate total selector decision counts; do not retain a per-frame list of kept decisions or selected-frame indices.
 - Retain bounded boundary context only: the first and last two trimmed AUs per PlayItem, together with the metadata and PCM needed to explain decisions involving those frames.
 - Stream per-AU timing rows to disk-backed scratch metadata files. Produce the all-frame `audio-timing.csv` only when `--full-audio-timing` is requested; otherwise remove the scratch file after ordinary summaries have been written. The optional TrueHD internal-clock report also processes AUs incrementally, retaining only four boundary records per PlayItem unless its explicit full mode is requested.
 - Map extractor errors incrementally from a small recent source-mapping window per PlayItem. Do not retain a source-mapping tuple for every AU in anticipation of a possible later error.
@@ -29,7 +29,7 @@ Detailed all-frame timing is available only when explicitly requested with `--fu
 
 ## Guardrails
 
-- The shared streaming selector remains authoritative. Diagnostics must consume its decisions and must never run an independent keep/drop algorithm.
+- The shared streaming selector remains authoritative. TrueHD decisions consume the native decoder's `is_duplicate` flag; AC-3 decisions use the PCM comparison. Diagnostics must consume the shared decisions and must never run an independent keep/drop algorithm.
 - Retained frame metadata and PCM boundary context must remain bounded by PlayItem count, not playlist duration.
 - Selector decision counts must include both kept and dropped decisions, while only dropped-frame details are retained.
 - The timing scratch file must be streamed and cleaned up after use, including when the optional full CSV is not requested.

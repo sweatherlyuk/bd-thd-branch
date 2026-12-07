@@ -17,7 +17,7 @@ use crate::{
     DemuxReport, DiscardPlaylistFrameSink, InterleavedFrameSink, InterleavedStreamMergeReport,
     MixedAudioStreamProcessor, MixedAudioStreamSummary, PesEvent, PlayItemTiming,
     PlaylistFrameObserver, PlaylistStreamWriter, PlaylistStreamWriterReport, SegmentedReader,
-    SegmentedSource, StreamCodec, StreamPlaylistItem, TrueHdStreamSummary,
+    SegmentedSource, FrameMatchingStrategy, StreamCodec, StreamPlaylistItem, TrueHdStreamSummary,
     stream_playlist::TeePlaylistFrameSink,
 };
 
@@ -40,10 +40,18 @@ pub struct PlaylistStreamSourceItem {
 pub struct PlaylistStreamPlan {
     items: Vec<PlaylistStreamSourceItem>,
     audio_pid: u16,
+    frame_matching_strategy: FrameMatchingStrategy,
 }
 
 impl PlaylistStreamPlan {
     pub fn new(items: Vec<PlaylistStreamSourceItem>) -> Result<Self> {
+        Self::new_with_strategy(items, FrameMatchingStrategy::Pcm)
+    }
+
+    pub fn new_with_strategy(
+        items: Vec<PlaylistStreamSourceItem>,
+        frame_matching_strategy: FrameMatchingStrategy,
+    ) -> Result<Self> {
         ensure!(!items.is_empty(), "playlist streaming plan has no PlayItems");
         let audio_pid = items[0].audio_pid;
         ensure!(audio_pid <= 0x1fff, "playlist audio PID is outside the TS PID range");
@@ -63,7 +71,7 @@ impl PlaylistStreamPlan {
             ensure!(!item.clip_id.is_empty(), "PlayItem {} has an empty clip identity",
                 item.timing.play_item_index);
         }
-        Ok(Self { items, audio_pid })
+        Ok(Self { items, audio_pid, frame_matching_strategy })
     }
 
     pub fn audio_pid(&self) -> u16 {
@@ -107,6 +115,7 @@ impl PlaylistStreamPlan {
             timing: item.timing,
             clip_id: item.clip_id.clone(),
             connection_condition: item.connection_condition,
+            frame_matching_strategy: self.frame_matching_strategy,
         }).collect()
     }
 }

@@ -11,7 +11,7 @@ use std::{cell::RefCell, collections::HashMap, io::Write, rc::Rc};
 use crate::{
     Ac3Candidate, FrameDisposition, FrameProvenance, FrameSelectionDecision,
     PesFrameAnchor, PhysicalSourceSpan, PlayItemTiming, PlaylistPtsMapper,
-    StreamCodec, StreamFrame, TrueHdAccessUnit,
+    FrameMatchingStrategy, StreamCodec, StreamFrame, TrueHdAccessUnit,
 };
 
 #[derive(Debug, Clone)]
@@ -20,6 +20,44 @@ pub struct StreamPlaylistItem {
     pub clip_id: String,
     /// MPLS connection condition associated with this PlayItem.
     pub connection_condition: Option<u8>,
+    pub frame_matching_strategy: FrameMatchingStrategy,
+}
+
+/// Per-PlayItem TrueHD output-clock progression. Minor-sync AUs inherit the
+/// previous major-sync restart clock plus decoded samples since that restart.
+#[derive(Debug, Default, Clone, Copy)]
+struct TrueHdOutputClockState {
+    major_sync_output: Option<u16>,
+    samples_since_major_sync: Option<u64>,
+}
+
+impl TrueHdOutputClockState {
+    fn observe(
+        &mut self,
+        major_sync: bool,
+        restart_output_timings: &[crate::audio_split::TrueHdRestartTiming],
+        decoded_samples: Option<usize>,
+    ) -> Option<u16> {
+        if major_sync {
+            self.major_sync_output = restart_output_timings.first()
+                .map(|header| header.output_timing_16);
+            self.samples_since_major_sync = Some(0);
+        }
+        let effective = self.major_sync_output.zip(self.samples_since_major_sync)
+            .map(|(base, elapsed)| base.wrapping_add(elapsed as u16));
+        let consistent = restart_output_timings.iter().all(|header|
+            Some(header.output_timing_16) == effective);
+        if self.samples_since_major_sync.is_some() {
+            if let Some(samples) = decoded_samples {
+                if let Some(elapsed) = self.samples_since_major_sync.as_mut() {
+                    *elapsed = elapsed.saturating_add(samples as u64);
+                }
+            } else {
+                self.samples_since_major_sync = None;
+            }
+        }
+        if consistent { effective } else { None }
+    }
 }
 
 struct WindowState {
@@ -331,6 +369,11 @@ pub struct PlaylistStreamWriterReport {
     pub max_pending_frames: usize,
     pub max_pending_payload_bytes: usize,
     pub pcm_decode_failure_count: usize,
+    /// Output-timing boundary comparisons, counted once per outgoing PlayItem.
+    pub output_timing_boundary_count: usize,
+    pub output_timing_overlap_boundary_count: usize,
+    pub output_timing_exact_duplicate_boundary_count: usize,
+    pub output_timing_disjoint_boundary_count: usize,
     pub per_play_item_frame_counts: Vec<usize>,
     pub initial_offset_90khz_subticks: Option<i64>,
     pub timeline_frame_count: usize,
@@ -397,6 +440,8 @@ fn record_continuity_interval(
 /// or playlist-wide payload collection is constructed.
 pub struct PlaylistStreamWriter<W: PlaylistFrameSink> {
     codec: StreamCodec,
+    strategy: FrameMatchingStrategy,
+    truehd_output_clock_states: HashMap<usize, TrueHdOutputClockState>,
     items: Vec<StreamPlaylistItem>,
     item_positions: HashMap<usize, usize>,
     playlist_windows: Vec<(i64, i64)>,
@@ -422,6 +467,9 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
                     item.timing.play_item_index, item.connection_condition);
             }
         }
+        let strategy = items[0].frame_matching_strategy;
+        ensure!(items.iter().all(|item| item.frame_matching_strategy == strategy),
+            "all PlayItems in a playlist writer must use the same frame-matching strategy");
         let timings = items.iter().map(|item| item.timing).collect();
         let mut item_positions = HashMap::with_capacity(items.len());
         let mut playlist_windows = Vec::with_capacity(items.len());
@@ -441,13 +489,15 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
         report.per_play_item_frame_counts = vec![0; items.len()];
         Ok(Self {
             codec,
+            strategy,
+            truehd_output_clock_states: HashMap::new(),
             mapper: PlaylistPtsMapper::new(timings)?,
             items,
             item_positions,
             playlist_windows,
             writer,
             window: None,
-            queue: crate::BoundaryFrameQueue::new(codec),
+            queue: crate::BoundaryFrameQueue::new_with_strategy(codec, strategy),
             report,
             last_continuity_interval: None,
             observer: None,
@@ -469,10 +519,15 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
         ensure!(!self.finished, "cannot feed frames after playlist writer EOF");
         ensure!(self.codec == StreamCodec::TrueHd, "TrueHD AU sent to a non-TrueHD playlist writer");
         let (item, play_item_index) = self.item_for_provenance(&provenance)?;
+        let effective_output_timing_16 = self.truehd_output_clock_states
+            .entry(play_item_index)
+            .or_default()
+            .observe(au.major_sync, &au.restart_output_timings, au.decoded_samples);
         let mut frame = StreamFrame::from_truehd(
             au, provenance, play_item_index, item.clip_id.clone(),
             item.connection_condition, None,
         )?;
+        frame.truehd_effective_output_timing_16 = effective_output_timing_16;
         frame.assign_playlist_pts(&mut self.mapper)?;
         self.push_mapped_frame(frame)
     }
@@ -487,10 +542,17 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
         ensure!(!self.finished, "cannot feed frames after playlist writer EOF");
         ensure!(self.codec == StreamCodec::Ac3, "AC-3 frame sent to a non-AC-3 playlist writer");
         let (item, play_item_index) = self.item_for_provenance(&provenance)?;
-        let mut frame = StreamFrame::from_ac3_with_native_pcm(
-            candidate, bytes, provenance, play_item_index, item.clip_id.clone(),
-            item.connection_condition, None,
-        )?;
+        let mut frame = if self.strategy == FrameMatchingStrategy::OutputTiming {
+            StreamFrame::from_ac3(
+                candidate, bytes, provenance, play_item_index, item.clip_id.clone(),
+                item.connection_condition, None, None,
+            )?
+        } else {
+            StreamFrame::from_ac3_with_native_pcm(
+                candidate, bytes, provenance, play_item_index, item.clip_id.clone(),
+                item.connection_condition, None,
+            )?
+        };
         frame.assign_playlist_pts(&mut self.mapper)?;
         self.push_mapped_frame(frame)
     }
@@ -682,6 +744,26 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
             .saturating_add(decisions.iter().filter(|decision|
                 decision.disposition == FrameDisposition::Dropped
             ).count());
+        if self.strategy == FrameMatchingStrategy::OutputTiming {
+            for decision in decisions.iter().filter(|decision| decision.boundary_outgoing) {
+                if let Some(relation) = decision.output_timing_relation.as_deref() {
+                    self.report.output_timing_boundary_count =
+                        self.report.output_timing_boundary_count.saturating_add(1);
+                    if decision.output_interval_overlap_samples.unwrap_or(0) > 0 {
+                        self.report.output_timing_overlap_boundary_count =
+                            self.report.output_timing_overlap_boundary_count.saturating_add(1);
+                    }
+                    if relation == "same_output_interval" {
+                        self.report.output_timing_exact_duplicate_boundary_count =
+                            self.report.output_timing_exact_duplicate_boundary_count.saturating_add(1);
+                    }
+                    if relation == "disjoint_output_intervals" {
+                        self.report.output_timing_disjoint_boundary_count =
+                            self.report.output_timing_disjoint_boundary_count.saturating_add(1);
+                    }
+                }
+            }
+        }
         Ok(decisions)
     }
 
@@ -780,9 +862,11 @@ mod tests {
             truehd_initial_timestamp_prefix: false,
             truehd_input_timing_16: None,
             truehd_restart_output_timings: Vec::new(),
+            truehd_effective_output_timing_16: None,
             parser_branch_advance_samples: None,
             parser_branch_valid: None,
             parser_branch_failed_conditions: Vec::new(),
+            truehd_decoder_duplicate: None,
             ac3_frame_complete: None,
             ac3_header: None,
             ac3_crc1_valid: None,
@@ -939,9 +1023,11 @@ mod tests {
             truehd_initial_timestamp_prefix: false,
             truehd_input_timing_16: None,
             truehd_restart_output_timings: Vec::new(),
+            truehd_effective_output_timing_16: None,
             parser_branch_advance_samples: None,
             parser_branch_valid: None,
             parser_branch_failed_conditions: Vec::new(),
+            truehd_decoder_duplicate: None,
             ac3_frame_complete: None,
             ac3_header: None,
             ac3_crc1_valid: None,
@@ -984,6 +1070,7 @@ mod tests {
                 },
                 clip_id: "clip-1".into(),
                 connection_condition: Some(5),
+                frame_matching_strategy: FrameMatchingStrategy::Pcm,
             },
             StreamPlaylistItem {
                 timing: PlayItemTiming {
@@ -993,6 +1080,7 @@ mod tests {
                 },
                 clip_id: "clip-2".into(),
                 connection_condition: Some(5),
+                frame_matching_strategy: FrameMatchingStrategy::Pcm,
             },
         ]
     }
@@ -1093,6 +1181,9 @@ mod tests {
                         samples: vec![0.25, 0.5, 0.75, 1.0],
                     });
                     candidate.major_sync = Some(item == 2);
+                    if item == 2 {
+                        candidate.truehd_decoder_duplicate = Some(true);
+                    }
                 }
                 writer.push_frame(candidate).unwrap();
             }
@@ -1110,7 +1201,7 @@ mod tests {
         assert_eq!(decisions.len(), 22, "each of the 22 in-window frames receives one selector decision");
         assert!(decisions.iter().any(|(_, disposition, reason)|
             *disposition == FrameDisposition::Dropped
-                && reason == "dropped_outgoing_pcm_duplicate"
+                && reason == "dropped_incoming_truehd_decoder_duplicate"
         ));
         assert_eq!(report.selected_frame_count, 21);
         assert_eq!(report.dropped_frame_count, 1);
