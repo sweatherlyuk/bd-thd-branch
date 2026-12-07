@@ -4,6 +4,28 @@ This document is the current project specification. It supersedes the previous p
 
 The complete updated specification is maintained in the attached project-goals artifact; this repository copy records the binding architectural decision below.
 
+## Frame-matching strategy selection
+
+Both `process` and `diagnose` require an explicit `--frame-matching` parameter:
+
+- `pcm` selects the PCM duplicate-detection approach for TrueHD and AC-3. It produces both codecs according to `--audio-layout`.
+- `output-timing` selects the TrueHD output-clock comparison approach. It is TrueHD-only: `process` produces only `playlist.thd`, ignores `--audio-layout`, and warns before processing. No AC-3 or interleaved output is generated.
+- The patent accumulation-timer approach remains a separate research implementation and is not silently combined with either strategy.
+
+For output-timing comparisons, the relevant quantity is the **effective output clock**, not merely a field physically present in each boundary AU. A major-sync AU establishes the 16-bit output-clock base from its restart-header `output_timing`. A minor-sync AU has no output_timing field of its own; its effective output start is inferred by adding decoded sample counts since that preceding major sync, using modular 16-bit arithmetic. The same inference must be used by processing, diagnostics and tests.
+
+Diagnostics must distinguish:
+- boundary comparisons performed;
+- exact same-output-interval matches;
+- partial output-interval overlaps;
+- disjoint intervals;
+- unavailable or ambiguous comparisons; and
+- access units actually selected for removal.
+
+An interval overlap is evidence, not automatic authorization to remove an AU. A removal is permitted only when the complete intervals match and the TrueHD major/minor-sync relationship leaves a safe restart side. Partial overlaps, missing timing/duration evidence and unsafe sync combinations retain both AUs. The report must never describe overlap candidates as frames actually dropped.
+
+The selected strategy must flow through the single authoritative playlist extraction, PTS mapping, IN/OUT trimming and boundary-selection pipeline. `diagnose` observes the exact comparisons and keep/drop decisions used by `process`; it must not run an independent selector. Output-timing diagnostics must not report PCM matching, and output-timing processing/diagnostics must not generate AC-3 matching results.
+
 ## Binding architectural decision: bounded-memory, spool-free audio processing
 
 The normal audio-processing path must not create per-PlayItem `.source.es` or `.truehd.es` files, nor a playlist-wide elementary-stream spool or frame store. The Blu-ray M2TS files remain the authoritative source of compressed bytes.
