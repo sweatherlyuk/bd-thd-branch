@@ -1,7 +1,12 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
-use bd_thd_branch::{build_playlist_candidates, build_playlist_timing_diagnostics_with_boundary_captures, extract_truehd_fragment};
+use bd_thd_branch::{
+    build_playlist_candidates_with_strategy,
+    build_playlist_timing_diagnostics_with_strategy_and_boundary_captures,
+    extract_truehd_fragment,
+    FrameMatchingStrategy,
+};
 
 #[derive(Debug, Parser)]
 #[command(name="bd-thd-branch", version, about="Reconstruct TrueHD and AC-3 audio from Blu-ray seamless-branch playlists")]
@@ -21,6 +26,9 @@ enum Command {
         /// Output layout: separate THD/AC3 tracks, interleaved stream, or both.
         #[arg(long, value_parser=["separate","interleaved","both"])]
         audio_layout: String,
+        /// Mandatory boundary frame-matching algorithm.
+        #[arg(long, value_parser=["pcm","output-timing"])]
+        frame_matching: String,
         /// Skip final TrueHD parser/decoder validation and lossless-check repair.
         /// By default validation runs and safely repairable lossless checks are fixed.
         #[arg(long)]
@@ -35,6 +43,9 @@ enum Command {
         /// Destination for diagnostic JSON/CSV reports.
         #[arg(short, long)]
         output_dir: PathBuf,
+        /// Mandatory boundary frame-matching algorithm.
+        #[arg(long, value_parser=["pcm","output-timing"])]
+        frame_matching: String,
         /// Include compact TrueHD internal-clock records for the first/last two AUs at each PlayItem.
         #[arg(long, conflicts_with = "full_truehd_internal_timing")]
         truehd_internal_timing: bool,
@@ -76,6 +87,21 @@ fn resolve_playlist_argument(disc_root:&Path, playlist:&Path)->PathBuf {
     playlist.to_path_buf()
 }
 
+fn parse_frame_matching_strategy(value: &str) -> FrameMatchingStrategy {
+    match value {
+        "pcm" => FrameMatchingStrategy::Pcm,
+        "output-timing" => FrameMatchingStrategy::OutputTiming,
+        _ => unreachable!("clap validates the frame-matching value"),
+    }
+}
+
+fn frame_matching_label(strategy: FrameMatchingStrategy) -> &'static str {
+    match strategy {
+        FrameMatchingStrategy::Pcm => "pcm",
+        FrameMatchingStrategy::OutputTiming => "output-timing",
+    }
+}
+
 fn format_stream_length(subticks: Option<i64>) -> String {
     const SUBTICKS_PER_SECOND: i128 = 90_000 * 1_568;
     let Some(subticks) = subticks else { return "unavailable".to_owned(); };
@@ -93,15 +119,33 @@ fn main(){ if let Err(error)=run(){ eprintln!("error: {error:#}"); std::process:
 
 fn run()->Result<()> {
     match Cli::parse().command {
-        Command::Process{disc_root,playlist,output_dir,audio_layout,skip_output_file_validation}=>{
+        Command::Process{disc_root,playlist,output_dir,audio_layout,frame_matching,skip_output_file_validation}=>{
             let playlist=resolve_playlist_argument(&disc_root,&playlist);
-            let report=build_playlist_candidates(&disc_root,&playlist,&output_dir,&audio_layout,skip_output_file_validation)
-                .with_context(||format!("processing playlist {}",playlist.display()))?;
+            let strategy=parse_frame_matching_strategy(&frame_matching);
+            println!("Frame matching strategy: {}",frame_matching_label(strategy));
+            if strategy == FrameMatchingStrategy::OutputTiming {
+                println!("WARNING: output-timing matching produces a TrueHD-only elementary stream. The requested --audio-layout is ignored; no AC-3 or interleaved output will be generated.");
+            }
+            let report=build_playlist_candidates_with_strategy(
+                &disc_root,&playlist,&output_dir,&audio_layout,skip_output_file_validation,strategy,
+            ).with_context(||format!("processing playlist {}",playlist.display()))?;
             println!("Playlist: {}",playlist.display());
             println!("PlayItems: {}",report.disc_scan.play_item_count);
             println!("Audio layout: {}",report.audio_layout);
-            println!("Removed {} PCM-matching duplicate TrueHD AUs.",report.duplicate_truehd_aus_removed);
-            println!("Removed {} PCM-matching duplicate AC-3 frames.",report.duplicate_ac3_frames_removed);
+            match strategy {
+                FrameMatchingStrategy::Pcm => {
+                    println!("Removed {} PCM-matching duplicate TrueHD AUs.",report.duplicate_truehd_aus_removed);
+                    println!("Removed {} PCM-matching duplicate AC-3 frames.",report.duplicate_ac3_frames_removed);
+                }
+                FrameMatchingStrategy::OutputTiming => {
+                    println!("TrueHD output-timing boundary comparisons: {}",report.output_timing_boundary_count);
+                    println!("TrueHD boundaries with overlapping output intervals: {}",report.output_timing_overlap_boundary_count);
+                    println!("TrueHD boundaries with exactly matching output intervals: {}",report.output_timing_exact_duplicate_boundary_count);
+                    println!("TrueHD boundaries with disjoint output intervals: {}",report.output_timing_disjoint_boundary_count);
+                    println!("Removed {} TrueHD AUs using output-timing matching.",report.duplicate_truehd_aus_removed);
+                    println!("AC-3 output: not generated (output-timing matching is TrueHD-only).");
+                }
+            }
             if let Some(path)=&report.truehd_output {println!("TrueHD output: {path}");}
             if let Some(path)=&report.ac3_output {println!("AC-3 output: {path}");}
             if let Some(path)=&report.interleaved_output {println!("Interleaved output: {path}");}
@@ -149,12 +193,14 @@ fn run()->Result<()> {
             println!("Continuity errors: {}; transport errors: {}",report.continuity_errors,report.transport_errors);
             println!("Fragment archive: {}",report.output_zip);
         }
-        Command::Diagnose{disc_root,playlist,output_dir,truehd_internal_timing,full_truehd_internal_timing,full_audio_timing,decoder_video_validation,truehd_boundary_capture}=>{
+        Command::Diagnose{disc_root,playlist,output_dir,frame_matching,truehd_internal_timing,full_truehd_internal_timing,full_audio_timing,decoder_video_validation,truehd_boundary_capture}=>{
             let playlist=resolve_playlist_argument(&disc_root,&playlist);
+            let strategy=parse_frame_matching_strategy(&frame_matching);
             let include_truehd_internal_timing = truehd_internal_timing || full_truehd_internal_timing;
-            let report=build_playlist_timing_diagnostics_with_boundary_captures(
+            println!("Frame matching strategy: {}",frame_matching_label(strategy));
+            let report=build_playlist_timing_diagnostics_with_strategy_and_boundary_captures(
                 &disc_root,&playlist,&output_dir,include_truehd_internal_timing,
-                full_truehd_internal_timing,full_audio_timing,decoder_video_validation,&truehd_boundary_capture,
+                full_truehd_internal_timing,full_audio_timing,decoder_video_validation,strategy,&truehd_boundary_capture,
             ).with_context(||format!("diagnosing playlist {}",playlist.display()))?;
             println!("Playlist: {}",playlist.display());
             println!("PlayItems: {}",report.play_item_count);
@@ -182,12 +228,24 @@ fn run()->Result<()> {
                 report.truehd_access_unit_count, format_stream_length(report.truehd_extracted_duration_90khz_subticks));
             println!("TrueHD access units retained after MPLS IN/OUT trimming: {} (length {})",
                 report.truehd_trimmed_access_unit_count, format_stream_length(report.truehd_trimmed_duration_90khz_subticks));
-            println!("AC-3 frames extracted before MPLS IN/OUT trimming: {} (length {})",
-                report.ac3_frame_count, format_stream_length(report.ac3_extracted_duration_90khz_subticks));
-            println!("AC-3 frames retained after MPLS IN/OUT trimming: {} (length {})",
-                report.ac3_trimmed_frame_count, format_stream_length(report.ac3_trimmed_duration_90khz_subticks));
-            println!("PCM-matching duplicate TrueHD AUs selected for removal: {}",report.duplicate_truehd_aus_removed);
-            println!("PCM-matching duplicate AC-3 frames selected for removal: {}",report.duplicate_ac3_frames_removed);
+            match strategy {
+                FrameMatchingStrategy::Pcm => {
+                    println!("AC-3 frames extracted before MPLS IN/OUT trimming: {} (length {})",
+                        report.ac3_frame_count, format_stream_length(report.ac3_extracted_duration_90khz_subticks));
+                    println!("AC-3 frames retained after MPLS IN/OUT trimming: {} (length {})",
+                        report.ac3_trimmed_frame_count, format_stream_length(report.ac3_trimmed_duration_90khz_subticks));
+                    println!("PCM-matching duplicate TrueHD AUs selected for removal: {}",report.duplicate_truehd_aus_removed);
+                    println!("PCM-matching duplicate AC-3 frames selected for removal: {}",report.duplicate_ac3_frames_removed);
+                }
+                FrameMatchingStrategy::OutputTiming => {
+                    println!("TrueHD output-timing boundary comparisons: {}",report.output_timing_boundary_count);
+                    println!("TrueHD boundaries with overlapping output intervals: {}",report.output_timing_overlap_boundary_count);
+                    println!("TrueHD boundaries with exactly matching output intervals: {}",report.output_timing_exact_duplicate_boundary_count);
+                    println!("TrueHD boundaries with disjoint output intervals: {}",report.output_timing_disjoint_boundary_count);
+                    println!("TrueHD AUs selected for removal by output-timing matching: {}",report.duplicate_truehd_aus_removed);
+                    println!("AC-3 frame matching: not performed (output-timing strategy is TrueHD-only).");
+                }
+            }
             println!("TrueHD extractor/parse/decode errors: {}/{}/{}",
                 report.truehd_extractor_errors,report.truehd_parse_errors,report.truehd_decode_errors);
             println!("TrueHD extractor error details: {}", report.truehd_extractor_error_json);
@@ -224,9 +282,12 @@ fn run()->Result<()> {
             println!("Final TrueHD size: {} frames (length {})",
                 report.truehd_trimmed_access_unit_count.saturating_sub(report.duplicate_truehd_aus_removed),
                 format_stream_length(report.truehd_output_duration_90khz_subticks));
-            println!("Final AC-3 stream size: {} frames (length {})",
-                report.ac3_trimmed_frame_count.saturating_sub(report.duplicate_ac3_frames_removed),
-                format_stream_length(report.ac3_output_duration_90khz_subticks));
+            match strategy {
+                FrameMatchingStrategy::Pcm => println!("Final AC-3 stream size: {} frames (length {})",
+                    report.ac3_trimmed_frame_count.saturating_sub(report.duplicate_ac3_frames_removed),
+                    format_stream_length(report.ac3_output_duration_90khz_subticks)),
+                FrameMatchingStrategy::OutputTiming => println!("Final AC-3 stream: not generated (output-timing strategy is TrueHD-only)"),
+            }
             println!("Timing reports: {}",output_dir.display());
             println!("PUSI/PES continuation: {}, {}",report.pusi_prefix_json,report.pusi_prefix_csv);
             println!("Frame provenance: {}",report.frame_provenance_json);
@@ -241,9 +302,11 @@ fn run()->Result<()> {
                 println!("TrueHD internal-clock reports: omitted (use --truehd-internal-timing or --full-truehd-internal-timing).");
             }
             if !full_audio_timing { println!("Full audio timing CSV: omitted (use --full-audio-timing)."); }
-            println!("TrueHD PCM boundaries: {}",report.truehd_pcm_boundary_json);
-            if !report.ac3_pcm_boundary_json.is_empty() { println!("AC-3 PCM boundaries: {}",report.ac3_pcm_boundary_json); }
-            if !report.ac3_branch_timing_json.is_empty() { println!("AC-3 branch timing: {}, {}",report.ac3_branch_timing_json,report.ac3_branch_timing_csv); }
+            if strategy == FrameMatchingStrategy::Pcm {
+                println!("TrueHD PCM boundaries: {}",report.truehd_pcm_boundary_json);
+                if !report.ac3_pcm_boundary_json.is_empty() { println!("AC-3 PCM boundaries: {}",report.ac3_pcm_boundary_json); }
+                if !report.ac3_branch_timing_json.is_empty() { println!("AC-3 branch timing: {}, {}",report.ac3_branch_timing_json,report.ac3_branch_timing_csv); }
+            }
             println!("A/V boundaries: {}",report.av_boundaries_json);
         }
     }
