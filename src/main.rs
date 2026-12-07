@@ -135,11 +135,7 @@ fn run()->Result<()> {
                     println!("Removed {} PCM-matching duplicate AC-3 frames.",report.duplicate_ac3_frames_removed);
                 }
                 FrameMatchingStrategy::OutputTiming => {
-                    println!("TrueHD output-timing boundary comparisons: {}",report.output_timing_boundary_count);
-                    println!("TrueHD boundaries with overlapping output intervals: {}",report.output_timing_overlap_boundary_count);
-                    println!("TrueHD boundaries with exactly matching output intervals: {}",report.output_timing_exact_duplicate_boundary_count);
-                    println!("TrueHD boundaries with disjoint output intervals: {}",report.output_timing_disjoint_boundary_count);
-                    println!("Removed {} TrueHD AUs using output-timing matching.",report.duplicate_truehd_aus_removed);
+                    println!("Removed {} decoder-identified duplicate-time TrueHD AUs.",report.duplicate_truehd_aus_removed);
                     println!("AC-3 output: not generated (output-timing matching is TrueHD-only).");
                 }
             }
@@ -238,11 +234,13 @@ fn run()->Result<()> {
                 matching.pcm_ac3.boundary_comparisons,
                 matching.pcm_ac3.duplicate_candidates,
                 matching.pcm_ac3.boundary_comparisons.saturating_sub(matching.pcm_ac3.duplicate_candidates));
-            println!("  Output timing / TrueHD: {} comparisons; {} duplicates identified; {} no duplicate identified; {} partial overlaps",
-                matching.output_timing_truehd.boundary_comparisons,
-                matching.output_timing_truehd.duplicate_candidates,
-                matching.output_timing_truehd.boundary_comparisons.saturating_sub(matching.output_timing_truehd.duplicate_candidates),
-                matching.output_timing_truehd.partial_overlaps);
+            println!("  Output timing / TrueHD: {} AUs examined; {} decoder flags true; {} excluded after safety checks; {} retained by safety checks; {} retained because the flag was false; {} retained because the flag was unavailable",
+                matching.output_timing_truehd.aus_examined,
+                matching.output_timing_truehd.decoder_flag_true,
+                matching.output_timing_truehd.excluded_after_safety_checks,
+                matching.output_timing_truehd.retained_for_safety_checks,
+                matching.output_timing_truehd.retained_flag_false,
+                matching.output_timing_truehd.retained_flag_unavailable);
             println!("  Output timing / AC-3: not applicable (TrueHD-specific clock)");
             println!("Frame-matching detail report: {}", report.frame_matching_json);
             println!("TrueHD extractor/parse/decode errors: {}/{}/{}",
