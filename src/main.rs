@@ -172,10 +172,13 @@ fn run()->Result<()> {
             println!("Final TrueHD size: {} frames (length {})",
                 report.final_truehd_frame_count,
                 format_stream_length(report.final_truehd_duration_90khz_subticks));
-            match report.final_ac3_frame_count {
-                Some(count) => println!("Final AC-3 stream size: {count} frames (length {})",
-                    format_stream_length(report.final_ac3_duration_90khz_subticks)),
-                None => println!("Final AC-3 stream size: unavailable (length unavailable)"),
+            match strategy {
+                FrameMatchingStrategy::Pcm => match report.final_ac3_frame_count {
+                    Some(count) => println!("Final AC-3 stream size: {count} frames (length {})",
+                        format_stream_length(report.final_ac3_duration_90khz_subticks)),
+                    None => println!("Final AC-3 stream size: unavailable (length unavailable)"),
+                },
+                FrameMatchingStrategy::OutputTiming => println!("Final AC-3 stream: not generated"),
             }
             println!("{}",report.warning);
         }
@@ -352,7 +355,7 @@ mod tests {
     #[test] fn diagnose_command_replaces_generate_timings(){
         let c=Cli::try_parse_from(["bd-thd-branch","diagnose","/disc","00800","--output-dir","diagnostics","--frame-matching","pcm"]).unwrap();
         assert!(matches!(c.command,Command::Diagnose{..}));
-        let decoder = Cli::try_parse_from(["bd-thd-branch","diagnose","/disc","00800","--output-dir","diagnostics","--decoder-video-validation"]).unwrap();
+        let decoder = Cli::try_parse_from(["bd-thd-branch","diagnose","/disc","00800","--output-dir","diagnostics","--frame-matching","pcm","--decoder-video-validation"]).unwrap();
         assert!(matches!(decoder.command,Command::Diagnose{decoder_video_validation:true,..}));
         assert!(Cli::try_parse_from(["bd-thd-branch","generate-timings","/disc","00800","--output-dir","diagnostics"]).is_err());
     }
