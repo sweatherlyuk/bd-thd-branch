@@ -849,6 +849,74 @@ mod tests {
     }
 
     #[test]
+    fn output_timing_strategy_uses_effective_clocks_not_pcm_similarity() {
+        let mut outgoing = frame(StreamCodec::TrueHd, 1, 10, 0, Some(false), &[0.1, 0.2, 0.3, 0.4]);
+        let mut incoming = frame(StreamCodec::TrueHd, 2, 20, 0, Some(true), &[0.4, 0.3, 0.2, 0.1]);
+        outgoing.truehd_effective_output_timing_16 = Some(65_520);
+        incoming.truehd_effective_output_timing_16 = Some(65_520);
+
+        let mut queue = BoundaryFrameQueue::new_with_strategy(
+            StreamCodec::TrueHd, FrameMatchingStrategy::OutputTiming,
+        );
+        queue.push(outgoing, |_| Ok(())).unwrap();
+        let decisions = queue.push(incoming, |_| Ok(())).unwrap();
+
+        assert_eq!(decisions.len(), 2);
+        assert_eq!(decisions[0].disposition, FrameDisposition::Dropped);
+        assert_eq!(decisions[0].reason, "dropped_outgoing_output_timing_duplicate");
+        assert_eq!(decisions[0].output_timing_relation.as_deref(), Some("same_output_interval"));
+        assert_eq!(decisions[0].output_interval_overlap_samples, Some(4));
+        assert!(decisions[0].boundary_outgoing);
+        assert_eq!(decisions[1].disposition, FrameDisposition::Kept);
+        assert_eq!(decisions[1].reason, "dropped_outgoing_output_timing_duplicate");
+        assert!(!decisions[1].boundary_outgoing);
+    }
+
+    #[test]
+    fn output_timing_partial_overlap_is_reported_but_never_dropped() {
+        let mut outgoing = frame(StreamCodec::TrueHd, 1, 10, 0, Some(false), &[0.1, 0.2, 0.3, 0.4]);
+        let mut incoming = frame(StreamCodec::TrueHd, 2, 20, 0, Some(true), &[0.4, 0.3, 0.2, 0.1]);
+        outgoing.truehd_effective_output_timing_16 = Some(100);
+        incoming.truehd_effective_output_timing_16 = Some(102);
+
+        let mut queue = BoundaryFrameQueue::new_with_strategy(
+            StreamCodec::TrueHd, FrameMatchingStrategy::OutputTiming,
+        );
+        queue.push(outgoing, |_| Ok(())).unwrap();
+        let decisions = queue.push(incoming, |_| Ok(())).unwrap();
+
+        assert!(decisions.iter().all(|decision| decision.disposition == FrameDisposition::Kept));
+        assert_eq!(decisions[0].output_timing_relation.as_deref(), Some("partial_output_interval_overlap"));
+        assert_eq!(decisions[0].output_interval_overlap_samples, Some(2));
+    }
+
+    #[test]
+    fn pcm_strategy_still_uses_pcm_content_for_truehd() {
+        let outgoing = frame(StreamCodec::TrueHd, 1, 10, 0, Some(false), &[0.1, 0.2, 0.3, 0.4]);
+        let incoming = frame(StreamCodec::TrueHd, 2, 20, 0, Some(true), &[0.4, 0.3, 0.2, 0.1]);
+        let mut queue = BoundaryFrameQueue::new_with_strategy(
+            StreamCodec::TrueHd, FrameMatchingStrategy::Pcm,
+        );
+        queue.push(outgoing, |_| Ok(())).unwrap();
+        let decisions = queue.push(incoming, |_| Ok(())).unwrap();
+        assert!(decisions.iter().all(|decision| decision.disposition == FrameDisposition::Kept));
+        assert_eq!(decisions[0].reason, "pcm_duplicate_not_confirmed");
+    }
+
+    #[test]
+    fn output_timing_strategy_does_not_match_ac3_frames() {
+        let outgoing = frame(StreamCodec::Ac3, 1, 10, 0, None, &[0.1, 0.2, 0.3, 0.4]);
+        let incoming = frame(StreamCodec::Ac3, 2, 20, 0, None, &[0.1, 0.2, 0.3, 0.4]);
+        let mut queue = BoundaryFrameQueue::new_with_strategy(
+            StreamCodec::Ac3, FrameMatchingStrategy::OutputTiming,
+        );
+        queue.push(outgoing, |_| Ok(())).unwrap();
+        let decisions = queue.push(incoming, |_| Ok(())).unwrap();
+        assert!(decisions.iter().all(|decision| decision.disposition == FrameDisposition::Kept));
+        assert_eq!(decisions[0].reason, "output_timing_strategy_truehd_only");
+    }
+
+    #[test]
     fn planar_ac3_pcm_is_converted_to_interleaved_sample_major_values() {
         let pcm = PcmFrame::from_planar_f32(
             &[vec![1.0, 2.0], vec![10.0, 20.0]],
