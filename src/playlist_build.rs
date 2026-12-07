@@ -404,6 +404,8 @@ struct PlaylistDiagnosticCapture {
     truehd_frame_duration_histogram: BTreeMap<i64, usize>,
     ac3_frame_duration_histogram: BTreeMap<i64, usize>,
     item_captures: Vec<PlaylistDiagnosticItemCapture>,
+    mpls_trim_counts: Vec<[usize; 2]>,
+    mpls_trimming_writer: Option<BufWriter<fs::File>>,
     last_truehd_match_frame: Option<StreamFrame>,
     last_ac3_match_frame: Option<StreamFrame>,
     frame_matching_boundaries: Vec<FrameMatchingBoundaryDiagnostic>,
@@ -497,6 +499,8 @@ impl PlaylistDiagnosticCapture {
             truehd_frame_duration_histogram: BTreeMap::new(),
             ac3_frame_duration_histogram: BTreeMap::new(),
             item_captures: (0..count).map(|_| PlaylistDiagnosticItemCapture::default()).collect(),
+            mpls_trim_counts: vec![[0; 2]; count],
+            mpls_trimming_writer: None,
             last_truehd_match_frame: None,
             last_ac3_match_frame: None,
             frame_matching_boundaries: Vec::new(),
@@ -1184,6 +1188,39 @@ impl PlaylistDiagnosticCapture {
         report
     }
 
+    fn observe_mpls_trimmed_out(
+        &mut self,
+        frame: &StreamFrame,
+        reason: crate::stream_playlist::MplsTrimReason,
+    ) -> Result<()> {
+        let (item_index, local_offset) = self.local_offset(frame)?;
+        let local_pts = self.local_pts(item_index, frame)?;
+        let reason_text = match reason {
+            crate::stream_playlist::MplsTrimReason::BeforeIn => {
+                self.mpls_trim_counts[item_index][0] = self.mpls_trim_counts[item_index][0].saturating_add(1);
+                "before_in"
+            }
+            crate::stream_playlist::MplsTrimReason::AfterOut => {
+                self.mpls_trim_counts[item_index][1] = self.mpls_trim_counts[item_index][1].saturating_add(1);
+                "after_out"
+            }
+        };
+        if let Some(writer) = self.mpls_trimming_writer.as_mut() {
+            let stream = match frame.codec { StreamCodec::TrueHd => "TRUEHD", StreamCodec::Ac3 => "AC3" };
+            let duration = frame.duration_90khz_subticks.map(|value| value.to_string()).unwrap_or_default();
+            let spans = format!("{:?}", frame.provenance.physical_sources);
+            writeln!(writer, "FRAME,{},{},{},{},{},{},{},{},{},{},{},{},,,,,",
+                stream, frame.play_item_index, csv_field(&frame.clip_id), reason_text,
+                local_pts, duration, self.items[item_index].in_time_45khz,
+                self.items[item_index].out_time_45khz, csv_field(&self.items[item_index].stream_path),
+                frame.provenance.elementary_start, frame.provenance.elementary_end,
+                csv_field(&spans))
+                .context("writing discarded audio frame to MPLS trimming CSV")?;
+        }
+        let _ = local_offset;
+        Ok(())
+    }
+
     fn observe_decision(&mut self, decision: &FrameSelectionDecision) -> Result<()> {
         match decision.codec {
             StreamCodec::TrueHd => self.truehd_decision_count = self.truehd_decision_count.saturating_add(1),
@@ -1286,6 +1323,23 @@ impl PlaylistDiagnosticCapture {
             }
             ac3_edges.sort_by_key(|edge| edge.source_offset);
             self.item_captures[index].ac3_pcm_first = ac3_edges;
+        }
+        if let Some(writer) = self.mpls_trimming_writer.as_mut() {
+            for (index, item) in self.items.iter().enumerate() {
+                for (codec, input, retained, slot) in [
+                    ("TRUEHD", self.item_captures[index].truehd_all_frames, self.item_captures[index].truehd_trimmed_frames, 0usize),
+                    ("AC3", self.item_captures[index].ac3_all_frames, self.item_captures[index].ac3_trimmed_frames, 1usize),
+                ] {
+                    let before = self.mpls_trim_counts[index][0];
+                    let after = self.mpls_trim_counts[index][1];
+                    ensure!(input == before + after + retained,
+                        "{codec} PlayItem {} MPLS trim accounting mismatch: input={input}, before_in={before}, after_out={after}, retained={retained}", item.index);
+                    writeln!(writer, "SUMMARY,{},{},{},all_frames,,,,,,,,,{},{},{},{}",
+                        codec, item.index, csv_field(&item.clip_id), before, after, retained, input)
+                        .context("writing audio MPLS trimming summary")?;
+                }
+            }
+            writer.flush().context("flushing audio MPLS trimming CSV")?;
         }
         if let Some(writer) = self.audio_timing_writer.as_mut() {
             writer.flush().context("flushing streamed audio timing rows")?;
@@ -1392,6 +1446,10 @@ impl PlaylistFrameObserver for PlaylistDiagnosticObserver {
 
     fn on_trimmed_frame(&mut self, frame: &StreamFrame) -> Result<()> {
         self.0.borrow_mut().observe_trimmed_frame(frame)
+    }
+
+    fn on_mpls_trimmed_out(&mut self, frame: &StreamFrame, reason: crate::stream_playlist::MplsTrimReason) -> Result<()> {
+        self.0.borrow_mut().observe_mpls_trimmed_out(frame, reason)
     }
 
     fn on_selection_decision(&mut self, decision: &FrameSelectionDecision) -> Result<()> {
@@ -3147,7 +3205,7 @@ pub fn build_playlist_candidates_with_strategy(
     // audio. The bounded worker performs native codec/PES analysis without a
     // second read of the physical M2TS sources.
     let video_timing_stream = crate::video_timing::VideoTimingPacketStream::new(
-        &scan.items, None, None, false,
+        &scan.items, None, None, Some(&video_mpls_trimming_csv_path), false,
     )?;
     let mut video_item_start_offsets = Vec::with_capacity(scan.items.len());
     let mut video_logical_offset = 0u64;
@@ -3741,6 +3799,8 @@ pub fn build_playlist_timing_diagnostics_with_strategy_and_boundary_captures(
     let video_timing_csv_path = output_dir.join("video-timing-boundaries.csv");
     let video_timing_pes_csv_path = output_dir.join("video-timing-pes.csv");
     let video_timing_access_units_csv_path = output_dir.join("video-timing-access-units.csv");
+    let video_mpls_trimming_csv_path = output_dir.join("video-mpls-trimming.csv");
+    let audio_mpls_trimming_csv_path = output_dir.join("audio-mpls-trimming.csv");
     let audio_timing_csv_path = output_dir.join("audio-timing.csv");
     let audio_timing_stream_file = if full_audio_timing {
         Some(tempfile::NamedTempFile::new_in(output_dir)
@@ -3799,6 +3859,13 @@ pub fn build_playlist_timing_diagnostics_with_strategy_and_boundary_captures(
             &boundary_capture_outgoing,
         )?
     ));
+    {
+        let file = fs::File::create(&audio_mpls_trimming_csv_path)
+            .with_context(|| format!("creating {}", audio_mpls_trimming_csv_path.display()))?;
+        let mut writer = BufWriter::new(file);
+        writeln!(writer, "record_type,stream,play_item_index,clip_id,reason,pts_local_90khz_subticks,duration_90khz_subticks,mpls_in_time_45khz,mpls_out_time_45khz,source_file,elementary_start,elementary_end,physical_source_spans,before_in,after_out,retained,input_frames")?;
+        capture.borrow_mut().mpls_trimming_writer = Some(writer);
+    }
     let stream_items = scan.items.iter().map(|item| {
         ensure!(item.stream_exists, "PlayItem {} references missing M2TS {}",
             item.index, item.stream_path);

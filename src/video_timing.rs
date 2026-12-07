@@ -583,6 +583,25 @@ const CODEC_PROBE_LIMIT: usize = 1024 * 1024;
 struct VideoCsvWriters {
     pes: Option<std::io::BufWriter<std::fs::File>>,
     access_units: Option<std::io::BufWriter<std::fs::File>>,
+    mpls_trimming: Option<std::io::BufWriter<std::fs::File>>,
+}
+
+fn csv_escape_video(value: &str) -> String {
+    format!("\"{}\"", value.replace('"', "\"\""))
+}
+
+fn write_video_mpls_trim_row(
+    writer: &mut std::io::BufWriter<std::fs::File>,
+    item: &crate::DiscPlayItemReport,
+    au: &crate::native_video::StreamingAccessUnit,
+    reason: &str,
+    pts_subticks: i64,
+) -> std::io::Result<()> {
+    writeln!(writer, "FRAME,VIDEO,{},{},{},{},{},{},{},{},{},{},{},,,,,",
+        item.index, csv_escape_video(&item.clip_id), reason, pts_subticks,
+        item.in_time_45khz, item.out_time_45khz, au.access_unit_index,
+        au.elementary_start, au.elementary_end, au.containing_pes_index,
+        csv_escape_video(&item.stream_path))
 }
 
 fn write_pes_row(
@@ -684,6 +703,10 @@ fn probe_clip_reader<R: Read>(
     let mut selected_timestamped_pes_count = 0usize;
     let mut current_pes: Option<VideoPesTimestamp> = None;
     let mut callback_error: Option<std::io::Error> = None;
+    let mut mpls_before_in = 0usize;
+    let mut mpls_after_out = 0usize;
+    let mut mpls_retained = 0usize;
+    let mut mpls_input = 0usize;
 
     let demux = crate::video_stream::demux_pid_reader(reader, pid, 0, |chunk| {
         let is_new_pes = current_pes.as_ref()
@@ -735,6 +758,22 @@ fn probe_clip_reader<R: Read>(
                 if let Some(raw_pts) = au.containing_pes_unwrapped_pts_90khz {
                     if let Ok(pts_subticks) = i64::try_from(i128::from(raw_pts) * 1_568) {
                         timeline.push(pts_subticks);
+                        let selected_pts = unwrap_near(pts_subticks, input);
+                        let reason = if selected_pts < input {
+                            mpls_before_in += 1; "before_in"
+                        } else if selected_pts >= output {
+                            mpls_after_out += 1; "after_out"
+                        } else {
+                            mpls_retained += 1; "retained"
+                        };
+                        mpls_input += 1;
+                        if let Some(writer) = writers.mpls_trimming.as_mut() {
+                            if callback_error.is_none() {
+                                if let Err(error) = write_video_mpls_trim_row(writer, item, &au, reason, selected_pts) {
+                                    callback_error = Some(error);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -758,12 +797,33 @@ fn probe_clip_reader<R: Read>(
             if let Some(raw_pts) = au.containing_pes_unwrapped_pts_90khz {
                 if let Ok(pts_subticks) = i64::try_from(i128::from(raw_pts) * 1_568) {
                     timeline.push(pts_subticks);
+                    let selected_pts = unwrap_near(pts_subticks, input);
+                    let reason = if selected_pts < input {
+                        mpls_before_in += 1; "before_in"
+                    } else if selected_pts >= output {
+                        mpls_after_out += 1; "after_out"
+                    } else {
+                        mpls_retained += 1; "retained"
+                    };
+                    mpls_input += 1;
+                    if let Some(writer) = writers.mpls_trimming.as_mut() {
+                        if callback_error.is_none() {
+                            if let Err(error) = write_video_mpls_trim_row(writer, item, &au, reason, selected_pts) {
+                                callback_error = Some(error);
+                            }
+                        }
+                    }
                 }
             }
         }
     });
     if let Some(error) = callback_error {
         return Err(anyhow::Error::from(error)).context("writing streamed video diagnostics");
+    }
+    if let Some(writer) = writers.mpls_trimming.as_mut() {
+        writeln!(writer, "SUMMARY,VIDEO,{},{},all_frames,,,,,,,,,{},{},{},{}",
+            item.index, csv_escape_video(&item.clip_id), mpls_before_in, mpls_after_out,
+            mpls_retained, mpls_input).context("writing video MPLS trimming summary")?;
     }
     if let Some(previous) = current_pes {
         if let Some(writer) = writers.pes.as_mut() {
@@ -1100,6 +1160,7 @@ pub fn collect_with_csv(
     }
     if let Some(writer) = writers.pes.as_mut() { writer.flush().context("flushing streamed PES CSV")?; }
     if let Some(writer) = writers.access_units.as_mut() { writer.flush().context("flushing streamed access-unit CSV")?; }
+    if let Some(writer) = writers.mpls_trimming.as_mut() { writer.flush().context("flushing video MPLS trimming CSV")?; }
 
     let boundaries = build_boundaries(&diagnostics);
     let selected_video_frame_count = complete_selected_frame_sum(&diagnostics);
@@ -1145,15 +1206,17 @@ impl VideoTimingPacketStream {
         items: &[crate::DiscPlayItemReport],
         pes_csv: Option<&Path>,
         access_units_csv: Option<&Path>,
+        mpls_trimming_csv: Option<&Path>,
         decoder_video_validation: bool,
     ) -> Result<Self> {
         let (sender, receiver) = std::sync::mpsc::sync_channel(128);
         let items = items.to_vec();
         let pes_csv = pes_csv.map(Path::to_path_buf);
         let access_units_csv = access_units_csv.map(Path::to_path_buf);
+        let mpls_trimming_csv = mpls_trimming_csv.map(Path::to_path_buf);
         let worker = std::thread::Builder::new()
             .name("video-timing-stream".to_owned())
-            .spawn(move || collect_from_packet_channel(items, receiver, pes_csv.as_deref(), access_units_csv.as_deref(), decoder_video_validation))
+            .spawn(move || collect_from_packet_channel(items, receiver, pes_csv.as_deref(), access_units_csv.as_deref(), mpls_trimming_csv.as_deref(), decoder_video_validation))
             .context("starting incremental video timing worker")?;
         Ok(Self { sender, worker })
     }
@@ -1254,10 +1317,17 @@ fn collect_from_packet_channel(
     receiver: std::sync::mpsc::Receiver<VideoPacketMessage>,
     pes_csv: Option<&Path>,
     access_units_csv: Option<&Path>,
+    mpls_trimming_csv: Option<&Path>,
     decoder_video_validation: bool,
 ) -> Result<VideoTimingReport> {
     let mut reader = VideoPacketChannelReader::new(receiver);
     let mut writers = VideoCsvWriters::default();
+    if let Some(path) = mpls_trimming_csv {
+        let file = std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
+        let mut writer = std::io::BufWriter::new(file);
+        writeln!(writer, "record_type,stream,play_item_index,clip_id,reason,pts_90khz_subticks,mpls_in_time_45khz,mpls_out_time_45khz,access_unit_index,elementary_start,elementary_end,pes_index,source_file,before_in,after_out,retained,input_frames")?;
+        writers.mpls_trimming = Some(writer);
+    }
     if let Some(path) = pes_csv {
         let file = std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
         let mut writer = std::io::BufWriter::new(file);

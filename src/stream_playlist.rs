@@ -94,8 +94,14 @@ impl PlaylistFrameSink for DiscardPlaylistFrameSink {
 /// made by the shared boundary selector. Implementations should write large
 /// evidence incrementally and must not retain frame payloads or PCM beyond the
 /// callback except for a deliberately bounded boundary window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MplsTrimReason { BeforeIn, AfterOut }
+
 pub trait PlaylistFrameObserver {
     fn on_frame(&mut self, _frame: &StreamFrame) -> Result<()> { Ok(()) }
+
+    /// Reports a complete frame rejected by the writer's exact MPLS window policy.
+    fn on_mpls_trimmed_out(&mut self, _frame: &StreamFrame, _reason: MplsTrimReason) -> Result<()> { Ok(()) }
 
     /// Called only for frames that survived the writer's exact IN/OUT window
     /// convention, immediately before the shared boundary selector sees them.
@@ -632,7 +638,11 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
         if !window.ended {
             if !window.started {
                 if pts <= in_pts {
-                    window.start_candidate = Some(frame);
+                    if let Some(previous) = window.start_candidate.replace(frame) {
+                        if let Some(observer) = self.observer.as_mut() {
+                            observer.on_mpls_trimmed_out(&previous, MplsTrimReason::BeforeIn)?;
+                        }
+                    }
                 } else {
                     window.started = true;
                     if let Some(candidate) = window.start_candidate.take() {
@@ -644,6 +654,8 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
             } else {
                 self.accept_window_frame(frame, out_pts, &mut decisions)?;
             }
+        } else if let Some(observer) = self.observer.as_mut() {
+            observer.on_mpls_trimmed_out(&frame, MplsTrimReason::AfterOut)?;
         }
 
         self.update_pending_high_water();
@@ -668,6 +680,9 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
             window.last_eligible = Some(frame);
             window.eligible_count += 1;
         } else {
+            if let Some(observer) = self.observer.as_mut() {
+                observer.on_mpls_trimmed_out(&frame, MplsTrimReason::AfterOut)?;
+            }
             let last = self.window.as_mut()
                 .expect("window exists")
                 .last_eligible.take();
