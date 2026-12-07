@@ -1213,6 +1213,10 @@ fn accumulate_matcher_summary(
             } else {
                 summary.removed_incoming_frames = summary.removed_incoming_frames.saturating_add(1);
             }
+        } else if index == 0 {
+            summary.retained_outgoing_frames = summary.retained_outgoing_frames.saturating_add(1);
+        } else {
+            summary.retained_incoming_frames = summary.retained_incoming_frames.saturating_add(1);
         }
     }
 }
@@ -3291,6 +3295,8 @@ pub struct FrameMatcherSummary {
     pub non_matches: usize,
     pub removed_outgoing_frames: usize,
     pub removed_incoming_frames: usize,
+    pub retained_outgoing_frames: usize,
+    pub retained_incoming_frames: usize,
     pub retained_for_sync_safety: usize,
 }
 
