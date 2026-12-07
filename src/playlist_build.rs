@@ -3181,6 +3181,19 @@ pub fn build_playlist_timing_diagnostics_with_boundary_capture(
     )
 }
 
+/// Return the connection condition belonging to the incoming PlayItem at a
+/// requested one-based outgoing boundary. MPLS stores the connection condition
+/// on the incoming PlayItem, so the zero-based slice index is `outgoing`.
+fn boundary_capture_connection_condition(
+    connection_conditions: &[u8],
+    outgoing_play_item: usize,
+) -> Option<u8> {
+    if outgoing_play_item == 0 {
+        return None;
+    }
+    connection_conditions.get(outgoing_play_item).copied()
+}
+
 /// Collect diagnostics and optionally export AU-aligned captures for multiple adjacent joins.
 /// All requested joins are captured during the same playlist source pass.
 pub fn build_playlist_timing_diagnostics_with_boundary_captures(
@@ -3194,6 +3207,9 @@ pub fn build_playlist_timing_diagnostics_with_boundary_captures(
     boundary_capture_outgoing: &[usize],
 ) -> Result<PlaylistTimingReport> {
     let scan = scan_disc_folder(disc_root, playlist)?;
+    let connection_conditions = scan.items.iter()
+        .map(|item| item.connection_condition)
+        .collect::<Vec<_>>();
     let mut boundary_capture_outgoing = boundary_capture_outgoing.to_vec();
     boundary_capture_outgoing.sort_unstable();
     boundary_capture_outgoing.dedup();
@@ -3201,7 +3217,10 @@ pub fn build_playlist_timing_diagnostics_with_boundary_captures(
         anyhow::ensure!(outgoing > 0 && outgoing < scan.items.len(),
             "TrueHD boundary capture outgoing PlayItem must be between 1 and {} (a following PlayItem is required); got {outgoing}",
             scan.items.len().saturating_sub(1));
-        anyhow::ensure!(matches!(scan.items[outgoing - 1].connection_condition, 5 | 6),
+        anyhow::ensure!(matches!(
+            boundary_capture_connection_condition(&connection_conditions, outgoing),
+            Some(5 | 6)
+        ),
             "TrueHD boundary capture requires a supported seamless connection after PlayItem {outgoing}");
     }
     fs::create_dir_all(output_dir)
@@ -4018,5 +4037,44 @@ mod bounded_diagnostic_retention_tests {
             retain_first_last_two(&mut retained, index, index);
         }
         assert_eq!(retained, vec![0, 1, 999_998, 999_999]);
+    }
+}
+
+
+#[cfg(test)]
+mod boundary_capture_connection_validation_tests {
+    use super::boundary_capture_connection_condition;
+
+    #[test]
+    fn boundary_after_first_playitem_uses_second_playitems_connection_condition() {
+        // PlayItem 1's initial connection condition is not the join metadata.
+        // The condition for the join after PI1 belongs to incoming PI2.
+        let conditions = [0, 6, 5];
+        assert_eq!(boundary_capture_connection_condition(&conditions, 1), Some(6));
+        assert_eq!(boundary_capture_connection_condition(&conditions, 2), Some(5));
+    }
+
+    #[test]
+    fn boundary_capture_accepts_both_supported_seamless_conditions() {
+        for condition in [5, 6] {
+            let conditions = [0, condition];
+            assert!(matches!(
+                boundary_capture_connection_condition(&conditions, 1),
+                Some(5 | 6)
+            ));
+        }
+    }
+
+    #[test]
+    fn boundary_capture_rejects_unsupported_or_missing_incoming_condition() {
+        for condition in [0, 1, 2, 3, 4, 7] {
+            let conditions = [0, condition];
+            assert!(!matches!(
+                boundary_capture_connection_condition(&conditions, 1),
+                Some(5 | 6)
+            ));
+        }
+        assert_eq!(boundary_capture_connection_condition(&[0], 1), None);
+        assert_eq!(boundary_capture_connection_condition(&[0, 6], 0), None);
     }
 }
