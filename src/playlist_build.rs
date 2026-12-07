@@ -395,6 +395,7 @@ struct PlaylistDiagnosticCapture {
     output_timing_truehd_exclusions: MatcherExclusionAccumulator,
     output_timing_truehd_summary: DecoderDuplicateSummary,
     output_timing_truehd_dropped_aus: Vec<DecoderDuplicateAuDiagnostic>,
+    output_timing_truehd_retained_for_safety_aus: Vec<DecoderDuplicateAuDiagnostic>,
     decisions: Vec<FrameSelectionDecision>,
     truehd_decision_count: usize,
     ac3_decision_count: usize,
@@ -491,6 +492,7 @@ impl PlaylistDiagnosticCapture {
             output_timing_truehd_exclusions: MatcherExclusionAccumulator::new(),
             output_timing_truehd_summary: DecoderDuplicateSummary::default(),
             output_timing_truehd_dropped_aus: Vec::new(),
+            output_timing_truehd_retained_for_safety_aus: Vec::new(),
             decisions: Vec::new(),
             truehd_decision_count: 0,
             ac3_decision_count: 0,
@@ -1085,6 +1087,21 @@ impl PlaylistDiagnosticCapture {
                     });
                 } else {
                     summary.retained_for_safety_checks = summary.retained_for_safety_checks.saturating_add(1);
+                    self.output_timing_truehd_retained_for_safety_aus.push(DecoderDuplicateAuDiagnostic {
+                        play_item_index: decision.play_item_index,
+                        clip_id: decision.clip_id.clone(),
+                        source_offset: decision.source_offset,
+                        elementary_start: decision.elementary_start,
+                        elementary_end: decision.elementary_end,
+                        physical_sources: decision.physical_sources.clone(),
+                        duration_90khz_subticks: decision.duration_90khz_subticks,
+                        decoder_duplicate: decision.truehd_decoder_duplicate,
+                        major_sync: decision.major_sync,
+                        input_timing_16: decision.truehd_input_timing_16,
+                        effective_output_timing_16: decision.truehd_effective_output_timing_16,
+                        disposition: "kept".to_owned(),
+                        reason: decision.reason.to_owned(),
+                    });
                 }
             }
             Some(false) => summary.retained_flag_false = summary.retained_flag_false.saturating_add(1),
@@ -1128,6 +1145,7 @@ impl PlaylistDiagnosticCapture {
             output_timing_truehd_exclusions: self.output_timing_truehd_exclusions.report(),
             output_timing_truehd: self.output_timing_truehd_summary.clone(),
             output_timing_truehd_dropped_aus: self.output_timing_truehd_dropped_aus.clone(),
+            output_timing_truehd_retained_for_safety_aus: self.output_timing_truehd_retained_for_safety_aus.clone(),
             ..FrameMatchingDiagnostics::default()
         };
         for boundary in &self.frame_matching_boundaries {
@@ -3477,6 +3495,7 @@ pub struct FrameMatchingDiagnostics {
     pub output_timing_truehd: DecoderDuplicateSummary,
     pub output_timing_truehd_exclusions: MatcherExclusionSummary,
     pub output_timing_truehd_dropped_aus: Vec<DecoderDuplicateAuDiagnostic>,
+    pub output_timing_truehd_retained_for_safety_aus: Vec<DecoderDuplicateAuDiagnostic>,
     pub boundaries: Vec<FrameMatchingBoundaryDiagnostic>,
 }
 
