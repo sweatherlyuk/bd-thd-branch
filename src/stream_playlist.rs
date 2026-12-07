@@ -998,6 +998,7 @@ mod tests {
             truehd_initial_timestamp_prefix: false,
             truehd_input_timing_16: None,
             truehd_restart_output_timings: Vec::new(),
+            truehd_effective_output_timing_16: None,
             parser_branch_advance_samples: None,
             parser_branch_valid: None,
             parser_branch_failed_conditions: Vec::new(),
@@ -1054,6 +1055,7 @@ mod tests {
                 },
                 clip_id: "clip-2".into(),
                 connection_condition: Some(5),
+                frame_matching_strategy: FrameMatchingStrategy::Pcm,
             },
         ]
     }
