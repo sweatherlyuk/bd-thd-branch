@@ -330,14 +330,23 @@ mod tests {
         assert!(Cli::try_parse_from(["bd-thd-branch","extract-fragment","/disc","00945","--output","fragment.zip"]).is_err());
     }
     #[test] fn truehd_boundary_capture_option_is_accepted(){
-        let parsed=Cli::try_parse_from(["bd-thd-branch","diagnose","/disc","00945","--output-dir","out","--frame-matching","pcm","--truehd-boundary-capture","131"]).unwrap();
+        let parsed=Cli::try_parse_from(["bd-thd-branch","diagnose","/disc","00945","--output-dir","out","--truehd-boundary-capture","131"]).unwrap();
         match parsed.command {Command::Diagnose{truehd_boundary_capture,..}=>assert_eq!(truehd_boundary_capture,vec![131]),_=>panic!()}
-        let parsed=Cli::try_parse_from(["bd-thd-branch","diagnose","/disc","00945","--output-dir","out","--frame-matching","pcm","--truehd-boundary-capture","3,7,131"]).unwrap();
+        let parsed=Cli::try_parse_from(["bd-thd-branch","diagnose","/disc","00945","--output-dir","out","--truehd-boundary-capture","3,7,131"]).unwrap();
         match parsed.command {Command::Diagnose{truehd_boundary_capture,..}=>assert_eq!(truehd_boundary_capture,vec![3,7,131]),_=>panic!()}
     }
     #[test] fn process_requires_audio_layout(){
         let e=Cli::try_parse_from(["bd-thd-branch","process","/disc","00800","--output-dir","out","--frame-matching","pcm"]).unwrap_err().to_string();
         assert!(e.contains("--audio-layout"));
+    }
+    #[test] fn process_requires_frame_matching(){
+        let e=Cli::try_parse_from(["bd-thd-branch","process","/disc","00800","--output-dir","out","--audio-layout","separate"]).unwrap_err().to_string();
+        assert!(e.contains("--frame-matching"));
+    }
+    #[test] fn diagnose_does_not_require_or_accept_a_single_frame_matching_strategy(){
+        let parsed=Cli::try_parse_from(["bd-thd-branch","diagnose","/disc","00800","--output-dir","out"]).unwrap();
+        assert!(matches!(parsed.command,Command::Diagnose{..}));
+        assert!(Cli::try_parse_from(["bd-thd-branch","diagnose","/disc","00800","--output-dir","out","--frame-matching","pcm"]).is_err());
     }
     #[test] fn removed_debug_json_and_pes_prefix_flags_are_not_exposed(){
         let help=Cli::try_parse_from(["bd-thd-branch","process","--help"]).unwrap_err().to_string();
@@ -353,7 +362,7 @@ mod tests {
         match c.command {Command::Process{skip_output_file_validation,..}=>assert!(skip_output_file_validation),_=>panic!()}
     }
     #[test] fn diagnose_command_replaces_generate_timings(){
-        let c=Cli::try_parse_from(["bd-thd-branch","diagnose","/disc","00800","--output-dir","diagnostics","--frame-matching","pcm"]).unwrap();
+        let c=Cli::try_parse_from(["bd-thd-branch","diagnose","/disc","00800","--output-dir","diagnostics"]).unwrap();
         assert!(matches!(c.command,Command::Diagnose{..}));
         let decoder = Cli::try_parse_from(["bd-thd-branch","diagnose","/disc","00800","--output-dir","diagnostics","--decoder-video-validation"]).unwrap();
         assert!(matches!(decoder.command,Command::Diagnose{decoder_video_validation:true,..}));
