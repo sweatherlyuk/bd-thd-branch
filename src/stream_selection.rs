@@ -20,7 +20,7 @@ pub enum StreamCodec {
 }
 
 /// Boundary-matching algorithm selected for both processing and diagnostics.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum FrameMatchingStrategy {
     Pcm,
