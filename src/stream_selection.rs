@@ -408,6 +408,8 @@ pub struct FrameSelectionDecision {
     pub output_timing_relation: Option<String>,
     pub output_start_delta_samples_signed: Option<i32>,
     pub output_interval_overlap_samples: Option<usize>,
+    /// True on the outgoing-side record, allowing one count per boundary.
+    pub boundary_outgoing: bool,
     pub reason: &'static str,
 }
 
@@ -576,6 +578,7 @@ impl BoundaryFrameQueue {
                     outgoing_decision.output_timing_relation = output_relation.clone();
                     outgoing_decision.output_start_delta_samples_signed = output_delta;
                     outgoing_decision.output_interval_overlap_samples = output_overlap;
+                    outgoing_decision.boundary_outgoing = true;
                     decisions.push(outgoing_decision);
                     if !drop_outgoing { emit(outgoing)?; }
 
@@ -776,6 +779,7 @@ fn decision(
         output_timing_relation: None,
         output_start_delta_samples_signed: None,
         output_interval_overlap_samples: None,
+        boundary_outgoing: false,
         reason,
     }
 }
