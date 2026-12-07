@@ -3359,7 +3359,7 @@ pub fn build_playlist_candidates_with_strategy(
         final_ac3_frame_count: ac3_presence.then_some(stream_report.ac3_writer.selected_frame_count),
         final_ac3_duration_90khz_subticks: ac3_presence.then_some(stream_report.ac3_writer.selected_duration_90khz_subticks).flatten(),
         warning: if output_timing_only {
-            "WARNING: --frame-matching output-timing produces a TrueHD-only elementary stream. The requested --audio-layout is ignored and no AC-3 output is generated. AUs marked as duplicate-time by the native TrueHD decoder are excluded; AUs without a true decoder flag are retained.".to_string()
+            "WARNING: --frame-matching output-timing produces a TrueHD-only elementary stream. The requested --audio-layout is ignored and no AC-3 output is generated. AUs marked as duplicate-time by the native TrueHD decoder are excluded, except the first trimmed AU which has no preceding trimmed AU; false or unavailable decoder flags are retained.".to_string()
         } else {
             "PCM matching is applied independently to TrueHD and AC-3 boundary pairs. Retained compressed frame/AU bytes and embedded timing fields are not retimed. AC-3 boundary PCM is decoded with a fresh decoder per frame; reference-disc and player interoperability have not yet been validated.".to_string()
         },
