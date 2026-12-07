@@ -27,7 +27,11 @@ enum Command {
         #[arg(long, value_parser=["separate","interleaved","both"])]
         audio_layout: String,
         /// Mandatory boundary frame-matching algorithm.
-        #[arg(long, value_parser=["pcm","output-timing"])]
+        #[arg(
+            long,
+            value_parser=["pcm","output-timing"],
+            help="PCM matching at PlayItem joins, or native TrueHD decoder duplicate-time flags across the trimmed stream"
+        )]
         frame_matching: String,
         /// Skip final TrueHD parser/decoder validation and lossless-check repair.
         /// By default validation runs and safely repairable lossless checks are fixed.
