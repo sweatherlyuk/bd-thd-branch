@@ -4198,10 +4198,8 @@ pub fn build_playlist_timing_diagnostics_with_strategy_and_boundary_captures(
         pcm_ac3_output,
         truehd_access_unit_count,
         ac3_frame_count,
-        duplicate_truehd_aus_removed: frame_matching_diagnostics.pcm_truehd.removed_outgoing_frames
-            + frame_matching_diagnostics.pcm_truehd.removed_incoming_frames,
-        duplicate_ac3_frames_removed: frame_matching_diagnostics.pcm_ac3.removed_outgoing_frames
-            + frame_matching_diagnostics.pcm_ac3.removed_incoming_frames,
+        duplicate_truehd_aus_removed: frame_matching_diagnostics.pcm_truehd_exclusions.excluded_frame_count,
+        duplicate_ac3_frames_removed: frame_matching_diagnostics.pcm_ac3_exclusions.excluded_frame_count,
         ac3_pcm_boundary_json: ac3_plan.as_ref().map(|_| ac3_pcm_boundary_json_path.display().to_string()).unwrap_or_default(),
         ac3_branch_timing_json: ac3_plan.as_ref().map(|_| ac3_branch_timing_json_path.display().to_string()).unwrap_or_default(),
         ac3_branch_timing_csv: ac3_plan.as_ref().map(|_| ac3_branch_timing_csv_path.display().to_string()).unwrap_or_default(),
