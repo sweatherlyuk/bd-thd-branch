@@ -108,7 +108,7 @@ The strategy uses output-clock values only to select the boundary AU; retained c
 
 ## AC-3 duplicate-removal strategy
 
-AC-3 frames start selected. At each supported CC=5 or CC=6 seamless boundary, the processor independently decodes the outgoing final frame and incoming first frame with the native AC-3 decoder, then applies the same PCM comparison thresholds as TrueHD: relative RMS error below 0.1% and Pearson correlation above 0.999. When mapped PTS and duration identify the same presentation unit, a PCM match causes the outgoing view to be dropped so that the unit is emitted once; for distinct presentation timestamps, a confirmed duplicate also causes the outgoing frame to be dropped and the incoming frame retained. AC-3 has no TrueHD major-sync restriction. Unsupported/non-seamless connection conditions fail closed.
+AC-3 matching is performed only when `--frame-matching pcm` is selected. Under that strategy, AC-3 frames start selected. At each supported CC=5 or CC=6 seamless boundary, the processor independently decodes the outgoing final frame and incoming first frame with the native AC-3 decoder, then applies the same PCM comparison thresholds as TrueHD: relative RMS error below 0.1% and Pearson correlation above 0.999. When mapped PTS and duration identify the same presentation unit, a PCM match causes the outgoing view to be dropped so that the unit is emitted once; for distinct presentation timestamps, a confirmed duplicate also causes the outgoing frame to be dropped and the incoming frame retained. AC-3 has no TrueHD major-sync restriction. Unsupported/non-seamless connection conditions fail closed.
 
 Each AC-3 boundary frame is decoded with a fresh decoder instance. This deliberately removes dependency on the preceding frame's IMDCT overlap history, so the comparison tests the PCM represented by the frame itself. It is not the same as the continuous decoder output around the splice; final assembled AC-3 output is still decoded sequentially for integrity validation.
 
@@ -125,7 +125,7 @@ The truehd-branch-timing.json and CSV diagnostics deliberately report two differ
 
 For example, with a 75-tick AU and A_m = 60 ticks, the outgoing excess is 75 - 60 = 15 ticks. The two values are complements within the AU duration; they must not be used interchangeably.
 
-The report's timing_definitions metadata repeats these definitions for JSON consumers. All fields suffixed _90khz_subticks are measured in 1/1568th of a 90 kHz tick. These are timing diagnostics; the current PCM-based TrueHD duplicate selector does not use A_m, B_n, or the patent-style accumulated excess to decide which AU to remove.
+The report's timing_definitions metadata repeats these definitions for JSON consumers. All fields suffixed _90khz_subticks are measured in 1/1568th of a 90 kHz tick. These are timing diagnostics; neither the PCM strategy nor the output-timing strategy uses A_m, B_n, or the patent-style accumulated excess to decide which AU to remove.
 
 ## TrueHD integrity validation
 
@@ -163,8 +163,8 @@ GitHub Actions runs formatting, tests and release builds on Linux and Windows fo
 
 ## Limitations
 
-- TrueHD duplicate removal follows the stateful decoder's restart-header timing flag; AC-3 duplicate detection uses decoded channel matrices and is not a speaker-remapped perceptual test or a guarantee of player interoperability.
-- A TrueHD decoder duplicate flag identifies a repeated output-time rendering, not bit-identical compressed data or PCM; AC-3 PCM matches are strong duplicate-content evidence, not a guarantee of player interoperability.
+- The PCM strategy compares decoded PCM; the output-timing strategy compares effective TrueHD output-clock intervals. Neither strategy is a guarantee of player interoperability.
+- An exact output-clock interval match is not proof of bit-identical compressed data or PCM. The output-timing selector also applies a major/minor-sync safety rule and retains partial overlaps.
 - Interleaved elementary-stream ordering has not yet been validated against a trusted real-disc reference stream.
 - The tool does not create an MKV. Use MKVToolNix separately to mux the resulting elementary audio with video.
 - Multi-angle alternate-clip resolution and every Blu-ray-specific private PES framing variant are not automated.
