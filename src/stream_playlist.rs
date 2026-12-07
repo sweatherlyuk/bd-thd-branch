@@ -884,6 +884,20 @@ mod tests {
     }
 
     #[test]
+    fn minor_sync_output_clock_is_inferred_from_preceding_major_sync() {
+        let mut clock = TrueHdOutputClockState::default();
+        let restart = [crate::audio_split::TrueHdRestartTiming {
+            presentation_index: 0,
+            block_index: 0,
+            restart_sync_word: 0xf872,
+            output_timing_16: 65_520,
+        }];
+        assert_eq!(clock.observe(true, &restart, Some(40)), Some(65_520));
+        assert_eq!(clock.observe(false, &[], Some(40)), Some(24));
+        assert_eq!(clock.observe(false, &[], Some(40)), Some(64));
+    }
+
+    #[test]
     fn continuity_accounting_is_constant_state_and_reports_pts_regressions() {
         let mut report = PlaylistStreamWriterReport::default();
         let mut previous = None;
