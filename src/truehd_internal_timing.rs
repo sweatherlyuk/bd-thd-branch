@@ -67,12 +67,6 @@ pub struct TrueHdInternalBoundaryTiming {
     pub incoming_first_effective_output_timing_16: Option<u16>,
     pub incoming_first_duration_samples: Option<usize>,
     pub input_timing_delta_mod_65536: Option<u16>,
-    /// Signed modular distance from outgoing to incoming output-clock start.
-    pub output_start_delta_samples_signed: Option<i32>,
-    /// Number of decoded samples covered by both output intervals.
-    pub output_interval_overlap_samples: Option<usize>,
-    /// Candidate relation only; never an AU-selection decision.
-    pub output_interval_relation: String,
     pub incoming_offset_samples: Option<i64>,
     pub previous_minus_incoming_offset_samples: Option<i64>,
     pub estimated_carried_bytes: Option<u64>,
@@ -89,67 +83,6 @@ pub struct TrueHdInternalTimingReport {
 
 fn signed_modular_delta(actual: u16, expected: u16) -> i32 {
     i32::from(actual.wrapping_sub(expected) as i16)
-}
-
-/// Compare two short sample intervals on the 16-bit TrueHD output-clock ring.
-/// This is deliberately a diagnostic relation, not proof that the clips share
-/// a clock epoch and not a duplicate-content decision.
-fn compare_output_intervals(
-    outgoing: Option<&TrueHdInternalAuTiming>,
-    incoming: Option<&TrueHdInternalAuTiming>,
-) -> (Option<i32>, Option<usize>, String) {
-    let (Some(outgoing), Some(incoming)) = (outgoing, incoming) else {
-        return (None, None, "boundary_au_unavailable".to_owned());
-    };
-    let consistent = |au: &TrueHdInternalAuTiming| {
-        au.restart_output_timings.iter().all(|header|
-            Some(header.output_timing_16) == au.expected_output_timing_16)
-    };
-    if !consistent(outgoing) || !consistent(incoming) {
-        return (None, None, "restart_output_timing_inconsistent".to_owned());
-    }
-    let (Some(out_start), Some(in_start)) =
-        (outgoing.expected_output_timing_16, incoming.expected_output_timing_16)
-    else {
-        return (None, None, "output_clock_unavailable".to_owned());
-    };
-    let (Some(out_rate), Some(in_rate)) =
-        (outgoing.sample_rate_hz, incoming.sample_rate_hz)
-    else {
-        return (None, None, "sample_rate_unavailable".to_owned());
-    };
-    if out_rate != in_rate {
-        return (None, None, "sample_rate_mismatch".to_owned());
-    }
-    let (Some(out_duration), Some(in_duration)) =
-        (outgoing.decoded_samples, incoming.decoded_samples)
-    else {
-        return (None, None, "decoded_duration_unavailable".to_owned());
-    };
-    // A 16-bit modular clock cannot establish interval direction at or beyond
-    // half its range. Real TrueHD AUs should be much shorter than this bound.
-    if out_duration >= 32768 || in_duration >= 32768 {
-        return (None, None, "duration_exceeds_unambiguous_clock_range".to_owned());
-    }
-    let delta = signed_modular_delta(in_start, out_start);
-    if delta == -32768 {
-        return (None, None, "output_clock_delta_ambiguous_half_wrap".to_owned());
-    }
-    let overlap = if delta >= 0 {
-        out_duration.saturating_sub(delta as usize).min(in_duration)
-    } else {
-        in_duration.saturating_sub((-delta) as usize).min(out_duration)
-    };
-    let relation = if delta == 0 && out_duration == in_duration {
-        "same_output_interval"
-    } else if delta == 0 {
-        "same_output_start_different_duration"
-    } else if overlap > 0 {
-        "partial_output_interval_overlap"
-    } else {
-        "disjoint_output_intervals"
-    };
-    (Some(delta), Some(overlap), relation.to_owned())
 }
 
 #[derive(Default)]
@@ -386,8 +319,6 @@ fn build_boundary(
     let input_delta = outgoing_last.and_then(|out| out.input_timing_16)
         .zip(incoming_input)
         .map(|(out, input)| input.wrapping_sub(out));
-    let (output_delta, output_overlap, output_relation) =
-        compare_output_intervals(outgoing_last, incoming_first);
     // Media3's MAT-packer analysis expresses this as
     // (branch output clock - one AU duration - branch input clock).
     // Subtracting input from output in the 16-bit clock domain first preserves
@@ -425,9 +356,6 @@ fn build_boundary(
         incoming_first_effective_output_timing_16: incoming_effective_output,
         incoming_first_duration_samples: incoming_samples,
         input_timing_delta_mod_65536: input_delta,
-        output_start_delta_samples_signed: output_delta,
-        output_interval_overlap_samples: output_overlap,
-        output_interval_relation: output_relation,
         incoming_offset_samples: incoming_offset,
         previous_minus_incoming_offset_samples: difference,
         estimated_carried_bytes: carried_bytes,
@@ -463,14 +391,14 @@ pub fn build(
     }
 
     Ok(TrueHdInternalTimingReport {
-        note: "Raw 16-bit TrueHD AU input_timing and restart-header output_timing values, with modular deltas and decoded-sample progression since each clip's preceding major sync. Minor-sync output clocks are inferred from the preceding major-sync output clock plus decoded samples. Boundary output intervals compare the outgoing final AU with the incoming first AU on the 16-bit modular clock; this is only a candidate relation because independently encoded clip clock epochs may not be comparable. Same/overlapping output intervals do not prove duplicate PCM and never control AU selection. The truehdd parser's own branch-point advance and buffer-condition results are recorded separately. The legacy boundary offsets implement the observed Media3 MAT-packer diagnostic arithmetic and are not a normative Blu-ray or Dolby requirement.".to_owned(),
+        note: "Raw 16-bit TrueHD AU input_timing and restart-header output_timing values are retained, with modular deltas and decoded-sample progression since each clip's preceding major sync. Minor-sync output clocks are inferred from the preceding major-sync output clock plus decoded samples. Boundary rows preserve raw outgoing and incoming AU timing/provenance values and the legacy branch-offset arithmetic; no cross-PlayItem output-interval comparison or duplicate-time classification is performed here. The truehdd parser's own branch-point advance and buffer-condition results are recorded separately. The legacy boundary offsets implement the observed Media3 MAT-packer diagnostic arithmetic and are not a normative Blu-ray or Dolby requirement.".to_owned(),
         clock_width_bits: 16,
         play_items,
         boundaries,
     })
 }
 
-const INTERNAL_TIMING_NOTE: &str = "Raw 16-bit TrueHD AU input_timing and restart-header output_timing values, with minor-sync output clocks inferred from major-sync output clock plus decoded samples. Boundary output intervals compare the outgoing final AU with the incoming first AU on the 16-bit modular clock; this is only a candidate relation because independently encoded clip clock epochs may not be comparable. Same/overlapping output intervals do not prove duplicate PCM and never control AU selection. The truehdd parser's own branch-point advance and buffer-condition results are recorded separately. Legacy boundary offsets implement observed Media3 MAT-packer diagnostic arithmetic, not a normative Blu-ray or Dolby requirement.";
+const INTERNAL_TIMING_NOTE: &str = "Raw 16-bit TrueHD AU input_timing and restart-header output_timing values are retained, with minor-sync output clocks inferred from major-sync output clock plus decoded samples. Boundary rows preserve raw outgoing/incoming timing and provenance values and legacy branch-offset arithmetic; this report does not compare output intervals or classify duplicate-time AUs. The truehdd parser's own branch-point advance and buffer-condition results are recorded separately. Legacy boundary offsets implement observed Media3 MAT-packer diagnostic arithmetic, not a normative Blu-ray or Dolby requirement.";
 
 fn csv_json_field<T: Serialize>(value: &T) -> Result<String> {
     let json = serde_json::to_string(value)?;
@@ -514,9 +442,9 @@ fn write_au_csv_row(writer: &mut impl Write, au: &TrueHdInternalAuTiming) -> Res
 fn write_boundary_csv_rows(rows: &[TrueHdInternalBoundaryTiming], path: &Path) -> Result<()> {
     let file = std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
     let mut writer = BufWriter::new(file);
-    writeln!(writer, "outgoing_play_item,incoming_play_item,outgoing_clip_id,incoming_clip_id,outgoing_previous_au_index,outgoing_previous_input_timing_16,outgoing_previous_expected_output_timing_16,previous_offset_samples_mod_65536,outgoing_last_au_index,outgoing_last_input_timing_16,outgoing_last_output_timing_16,outgoing_last_duration_samples,incoming_first_au_index,incoming_first_input_timing_16,incoming_first_output_timing_16,incoming_first_effective_output_timing_16,incoming_first_duration_samples,input_timing_delta_mod_65536,output_start_delta_samples_signed,output_interval_overlap_samples,output_interval_relation,incoming_offset_samples,previous_minus_incoming_offset_samples,estimated_carried_bytes,status")?;
+    writeln!(writer, "outgoing_play_item,incoming_play_item,outgoing_clip_id,incoming_clip_id,outgoing_previous_au_index,outgoing_previous_input_timing_16,outgoing_previous_expected_output_timing_16,previous_offset_samples_mod_65536,outgoing_last_au_index,outgoing_last_input_timing_16,outgoing_last_output_timing_16,outgoing_last_duration_samples,incoming_first_au_index,incoming_first_input_timing_16,incoming_first_output_timing_16,incoming_first_effective_output_timing_16,incoming_first_duration_samples,input_timing_delta_mod_65536,incoming_offset_samples,previous_minus_incoming_offset_samples,estimated_carried_bytes,status")?;
     for row in rows {
-        writeln!(writer, "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+        writeln!(writer, "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             row.outgoing_play_item, row.incoming_play_item, row.outgoing_clip_id, row.incoming_clip_id,
             opt(row.outgoing_previous_au_index), opt(row.outgoing_previous_input_timing_16),
             opt(row.outgoing_previous_expected_output_timing_16), opt(row.previous_offset_samples_mod_65536),
@@ -525,9 +453,8 @@ fn write_boundary_csv_rows(rows: &[TrueHdInternalBoundaryTiming], path: &Path) -
             opt(row.incoming_first_au_index), opt(row.incoming_first_input_timing_16),
             opt(row.incoming_first_output_timing_16), opt(row.incoming_first_effective_output_timing_16),
             opt(row.incoming_first_duration_samples), opt(row.input_timing_delta_mod_65536),
-            opt(row.output_start_delta_samples_signed), opt(row.output_interval_overlap_samples),
-            row.output_interval_relation, opt(row.incoming_offset_samples),
-            opt(row.previous_minus_incoming_offset_samples), opt(row.estimated_carried_bytes), row.status)?;
+            opt(row.incoming_offset_samples), opt(row.previous_minus_incoming_offset_samples),
+            opt(row.estimated_carried_bytes), row.status)?;
     }
     writer.flush().with_context(|| format!("flushing {}", path.display()))
 }
@@ -1007,115 +934,6 @@ mod tests {
     }
 
 
-    #[test]
-    fn output_interval_comparison_detects_exact_partial_disjoint_and_wrap_cases() {
-        let make_au = |start: u16, duration: usize| TrueHdInternalAuTiming {
-            play_item_index: 1,
-            clip_id: "00001".to_owned(),
-            access_unit_index: 0,
-            source_offset: 0,
-            byte_length: 10,
-            major_sync: false,
-            input_timing_16: None,
-            input_delta_mod_65536: None,
-            expected_input_delta_samples: None,
-            input_delta_minus_expected_samples: None,
-            decoded_samples: Some(duration),
-            sample_rate_hz: Some(48_000),
-            major_sync_output_timing_16: None,
-            samples_since_major_sync: None,
-            expected_output_timing_16: Some(start),
-            effective_output_timing_source: "inferred_from_preceding_major_sync".to_owned(),
-            expected_output_minus_input_mod_65536: None,
-            restart_output_timings: Vec::new(),
-            restart_output_delta_mod_65536: Vec::new(),
-            restart_output_delta_from_expected: Vec::new(),
-            parser_branch_advance_samples: None,
-            parser_branch_valid: None,
-            parser_branch_failed_conditions: Vec::new(),
-            branch_point_candidate: false,
-        };
-        let outgoing = make_au(100, 40);
-        let exact = make_au(100, 40);
-        assert_eq!(
-            compare_output_intervals(Some(&outgoing), Some(&exact)),
-            (Some(0), Some(40), "same_output_interval".to_owned()),
-        );
-        let partial = make_au(120, 40);
-        assert_eq!(
-            compare_output_intervals(Some(&outgoing), Some(&partial)),
-            (Some(20), Some(20), "partial_output_interval_overlap".to_owned()),
-        );
-        let disjoint = make_au(140, 40);
-        assert_eq!(
-            compare_output_intervals(Some(&outgoing), Some(&disjoint)),
-            (Some(40), Some(0), "disjoint_output_intervals".to_owned()),
-        );
-        let wrapped_outgoing = make_au(65_520, 40);
-        let wrapped_incoming = make_au(24, 40);
-        assert_eq!(
-            compare_output_intervals(Some(&wrapped_outgoing), Some(&wrapped_incoming)),
-            (Some(40), Some(0), "disjoint_output_intervals".to_owned()),
-        );
-        let wrapped_overlap = make_au(0, 40);
-        assert_eq!(
-            compare_output_intervals(Some(&wrapped_outgoing), Some(&wrapped_overlap)),
-            (Some(16), Some(24), "partial_output_interval_overlap".to_owned()),
-        );
-    }
-
-    #[test]
-    fn output_interval_comparison_refuses_half_wrap_and_inconsistent_restart_headers() {
-        let make_au = |start: u16, duration: usize| TrueHdInternalAuTiming {
-            play_item_index: 1,
-            clip_id: "00001".to_owned(),
-            access_unit_index: 0,
-            source_offset: 0,
-            byte_length: 10,
-            major_sync: false,
-            input_timing_16: None,
-            input_delta_mod_65536: None,
-            expected_input_delta_samples: None,
-            input_delta_minus_expected_samples: None,
-            decoded_samples: Some(duration),
-            sample_rate_hz: Some(48_000),
-            major_sync_output_timing_16: None,
-            samples_since_major_sync: None,
-            expected_output_timing_16: Some(start),
-            effective_output_timing_source: "inferred_from_preceding_major_sync".to_owned(),
-            expected_output_minus_input_mod_65536: None,
-            restart_output_timings: Vec::new(),
-            restart_output_delta_mod_65536: Vec::new(),
-            restart_output_delta_from_expected: Vec::new(),
-            parser_branch_advance_samples: None,
-            parser_branch_valid: None,
-            parser_branch_failed_conditions: Vec::new(),
-            branch_point_candidate: false,
-        };
-        let outgoing = make_au(0, 40);
-        let half_wrap = make_au(32_768, 40);
-        assert_eq!(
-            compare_output_intervals(Some(&outgoing), Some(&half_wrap)),
-            (None, None, "output_clock_delta_ambiguous_half_wrap".to_owned()),
-        );
-        let mut mismatched_rate = make_au(100, 40);
-        mismatched_rate.sample_rate_hz = Some(96_000);
-        assert_eq!(
-            compare_output_intervals(Some(&outgoing), Some(&mismatched_rate)),
-            (None, None, "sample_rate_mismatch".to_owned()),
-        );
-        let mut inconsistent = make_au(100, 40);
-        inconsistent.restart_output_timings.push(crate::audio_split::TrueHdRestartTiming {
-            presentation_index: 0,
-            block_index: 0,
-            restart_sync_word: 0x31ea,
-            output_timing_16: 101,
-        });
-        assert_eq!(
-            compare_output_intervals(Some(&outgoing), Some(&inconsistent)),
-            (None, None, "restart_output_timing_inconsistent".to_owned()),
-        );
-    }
 
 }
 
