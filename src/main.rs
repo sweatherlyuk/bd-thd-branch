@@ -126,6 +126,17 @@ fn format_count(value: usize) -> String {
     grouped.chars().rev().collect()
 }
 
+
+fn format_diagnostic_directory(path: &Path) -> String {
+    let value = path.to_string_lossy();
+    let trimmed = value.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        std::path::MAIN_SEPARATOR.to_string()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 fn format_optional_count(value: Option<usize>) -> String {
     value.map(format_count).unwrap_or_else(|| "N/A".to_owned())
 }
@@ -323,7 +334,7 @@ fn run()->Result<()> {
             }
             println!("A/V boundaries:           {}", report.av_boundaries_json);
             println!();
-            println!("Additional diagnostic files: {}/",output_dir.display());
+            println!("Additional diagnostic files: {}", format_diagnostic_directory(&output_dir));
         }
     }
     Ok(())
@@ -331,6 +342,13 @@ fn run()->Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn diagnostic_directory_has_no_trailing_separator() {
+        assert_eq!(super::format_diagnostic_directory(Path::new("output/mu-diag/")), "output/mu-diag");
+        assert_eq!(super::format_diagnostic_directory(Path::new("output/mu-diag")), "output/mu-diag");
+        assert_eq!(super::format_diagnostic_directory(Path::new("/")), "/");
+    }
+
     #[test]
     fn diagnostic_counts_use_thousands_separators() {
         assert_eq!(super::format_count(0), "0");

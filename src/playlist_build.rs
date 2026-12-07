@@ -3870,8 +3870,7 @@ pub fn build_playlist_timing_diagnostics_with_strategy_and_boundary_captures(
     crate::write_json(&frame_matching_diagnostics, &frame_matching_json_path)?;
     let boundary_captures = std::mem::take(&mut capture.borrow_mut().truehd_boundary_captures);
     for boundary_capture in boundary_captures {
-        let archive = boundary_capture.write_archive(&scan.items, output_dir, playlist)?;
-        println!("TrueHD boundary capture: {}", archive.display());
+        boundary_capture.write_archive(&scan.items, output_dir, playlist)?;
     }
     let (truehd_internal_timing_spool, truehd_internal_item_ranges, truehd_internal_edge_records) =
         capture.borrow_mut().take_truehd_internal_timing_capture();
