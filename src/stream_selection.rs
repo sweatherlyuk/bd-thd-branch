@@ -635,13 +635,15 @@ impl BoundaryFrameQueue {
                     frame.truehd_decoder_duplicate,
                     self.has_predecessor,
                 );
+                let selection = decision(&frame, disposition, reason);
                 if disposition == FrameDisposition::Kept {
-                    emit(frame.clone())?;
+                    emit(frame)?;
                 }
-                decision(&frame, disposition, reason)
+                selection
             } else {
-                emit(frame.clone())?;
-                decision(&frame, FrameDisposition::Kept, "logical_eof_no_incoming_boundary")
+                let selection = decision(&frame, FrameDisposition::Kept, "logical_eof_no_incoming_boundary");
+                emit(frame)?;
+                selection
             };
             Ok(Some(result))
         } else {
