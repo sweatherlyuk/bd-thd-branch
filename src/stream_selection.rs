@@ -1,4 +1,5 @@
 //! Bounded, playlist-order boundary selection for live compressed frames.
+//! Decoder duplicate-time decisions are applied to every trimmed TrueHD AU.
 //!
 //! One frame per codec is retained: the latest frame from the current PlayItem.
 //! When the next PlayItem's first frame arrives, the pair is evaluated and the
