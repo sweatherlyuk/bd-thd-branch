@@ -47,7 +47,7 @@ A major-sync restart header supplies an explicit output-timing value. Minor-sync
 - Retained frame metadata and PCM boundary context must remain bounded by PlayItem count, not playlist duration.
 - Selector decision counts must include both kept and dropped decisions. Dropped-frame details for decoder-flag TrueHD retain the PlayItem, clip, source offset, AU duration, decoder flag, major-sync classification, and raw input/effective-output timing evidence. PCM boundary records retain the raw timing and PTS provenance for their outgoing/incoming frames.
 - The timing scratch file must be streamed and cleaned up after use, including when the optional full CSV is not requested.
-- The default run must not create `audio-source-provenance.jsonl`. Only `process` requires an explicit `--frame-matching pcm|output-timing` value; `diagnose` always evaluates all implemented matchers.
+- The default run must not create `audio-source-provenance.jsonl`. Only `process` requires an explicit `--frame-matching pcm|output-timing` value; `diagnose` always evaluates all implemented strategies.
 - A regression test should cover large synthetic frame counts without a playlist-wide frame metadata collection or selected-index list.
 
 ## Source-span and boundary accounting
