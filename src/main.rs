@@ -233,11 +233,11 @@ fn run()->Result<()> {
             println!("  PCM / TrueHD: {} comparisons; {} duplicates identified; {} no duplicate identified",
                 matching.pcm_truehd.boundary_comparisons,
                 matching.pcm_truehd.duplicate_candidates,
-                matching.pcm_truehd.boundary_comparisons.saturating_sub(matching.pcm_truehd.duplicate_candidates));
+                matching.pcm_truehd.no_duplicate_identified);
             println!("  PCM / AC-3: {} comparisons; {} duplicates identified; {} no duplicate identified",
                 matching.pcm_ac3.boundary_comparisons,
                 matching.pcm_ac3.duplicate_candidates,
-                matching.pcm_ac3.boundary_comparisons.saturating_sub(matching.pcm_ac3.duplicate_candidates));
+                matching.pcm_ac3.no_duplicate_identified);
             println!("  Output timing / TrueHD: {} AUs examined; {} decoder flags true; {} excluded after safety checks; {} retained by safety checks; {} retained because the flag was false; {} retained because the flag was unavailable",
                 matching.output_timing_truehd.aus_examined,
                 matching.output_timing_truehd.decoder_flag_true,
