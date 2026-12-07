@@ -325,8 +325,25 @@ impl TrueHdStreamProcessor {
                         }
                     }
                 }
-                match self.decoder.decode_presentation(access_unit, 0) {
-                    Ok(decoded) => (timing, Some(decoded)),
+                // Decode all declared presentations in one shared pass, then use
+                // the one with the greatest actual decoded channel count for PCM
+                // boundary matching. Presentation indices are not a reliable proxy
+                // for channel count (copies/downmixes and stream layout changes).
+                match self.decoder.decode_presentations(
+                    access_unit,
+                    &[true; truehd::process::MAX_PRESENTATIONS],
+                ) {
+                    Ok(presentations) => {
+                        let decoded = presentations
+                            .into_iter()
+                            .flatten()
+                            .max_by_key(|presentation| presentation.channel_count);
+                        if decoded.is_none() {
+                            self.summary.decode_errors =
+                                self.summary.decode_errors.saturating_add(1);
+                        }
+                        (timing, decoded)
+                    }
                     Err(_) => {
                         self.summary.decode_errors = self.summary.decode_errors.saturating_add(1);
                         (timing, None)
