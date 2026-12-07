@@ -230,23 +230,26 @@ fn run()->Result<()> {
                 report.ac3_trimmed_frame_count, format_stream_length(report.ac3_trimmed_duration_90khz_subticks));
             let matching = &report.frame_matching_diagnostics;
             println!("Frame matching diagnostics (one shared source pass):");
-            println!("  PCM / TrueHD: {} boundary comparisons; {} duplicate candidates; {} AUs selected for removal; {} inconclusive",
+            println!("  PCM / TrueHD: {} boundary comparisons; {} duplicate candidates; {} AUs removed; {} retained; {} inconclusive",
                 matching.pcm_truehd.boundary_comparisons,
                 matching.pcm_truehd.duplicate_candidates,
                 matching.pcm_truehd.removed_outgoing_frames + matching.pcm_truehd.removed_incoming_frames,
+                matching.pcm_truehd.retained_outgoing_frames + matching.pcm_truehd.retained_incoming_frames,
                 matching.pcm_truehd.inconclusive_comparisons);
-            println!("  PCM / AC-3: {} boundary comparisons; {} duplicate candidates; {} frames selected for removal; {} inconclusive",
+            println!("  PCM / AC-3: {} boundary comparisons; {} duplicate candidates; {} frames removed; {} retained; {} inconclusive",
                 matching.pcm_ac3.boundary_comparisons,
                 matching.pcm_ac3.duplicate_candidates,
                 matching.pcm_ac3.removed_outgoing_frames + matching.pcm_ac3.removed_incoming_frames,
+                matching.pcm_ac3.retained_outgoing_frames + matching.pcm_ac3.retained_incoming_frames,
                 matching.pcm_ac3.inconclusive_comparisons);
-            println!("  Output timing / TrueHD: {} comparisons; {} exact-interval candidates; {} partial overlaps; {} disjoint; {} inconclusive; {} AUs selected for removal",
+            println!("  Output timing / TrueHD: {} comparisons; {} exact-interval candidates; {} partial overlaps; {} disjoint; {} inconclusive; {} AUs removed; {} retained",
                 matching.output_timing_truehd.boundary_comparisons,
                 matching.output_timing_truehd.duplicate_candidates,
                 matching.output_timing_truehd.partial_overlaps,
                 matching.output_timing_truehd.disjoint_intervals,
                 matching.output_timing_truehd.inconclusive_comparisons,
-                matching.output_timing_truehd.removed_outgoing_frames + matching.output_timing_truehd.removed_incoming_frames);
+                matching.output_timing_truehd.removed_outgoing_frames + matching.output_timing_truehd.removed_incoming_frames,
+                matching.output_timing_truehd.retained_outgoing_frames + matching.output_timing_truehd.retained_incoming_frames);
             println!("  Output timing / AC-3: not applicable (TrueHD-specific clock)");
             println!("Frame-matching detail report: {}", report.frame_matching_json);
             println!("TrueHD extractor/parse/decode errors: {}/{}/{}",
