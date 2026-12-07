@@ -1047,7 +1047,12 @@ impl PlaylistDiagnosticCapture {
             "pts_anchor_pes_index": anchor_pes_index,
             "pts_anchor_elementary_offset": anchor_offset,
             "pts_anchor_unwrapped_90khz": anchor_unwrapped,
-            "pts_anchor_frame_delta": anchor_delta
+            "pts_anchor_frame_delta": anchor_delta,
+            "major_sync": frame.major_sync,
+            "truehd_decoder_duplicate": frame.truehd_decoder_duplicate,
+            "truehd_input_timing_16": frame.truehd_input_timing_16,
+            "truehd_restart_output_timings": frame.truehd_restart_output_timings,
+            "truehd_effective_output_timing_16": frame.truehd_effective_output_timing_16
         });
         serde_json::to_writer(&mut *writer, &value)?;
         writer.write_all(b"\n")?;
@@ -2341,7 +2346,7 @@ fn write_audio_timing_csv_from_stream(
 
     let file = fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
     let mut writer = BufWriter::new(file);
-    writeln!(writer, "codec,play_item_index,clip_id,mpls_in_time_45khz,mpls_out_time_45khz,access_unit_index,source_elementary_offset,byte_length,pts_90khz_subticks,duration_90khz_subticks,containing_pes_pts_90khz,containing_pes_unwrapped_pts_90khz,pts_provenance,pts_anchor_pes_index,pts_anchor_elementary_offset,pts_anchor_unwrapped_90khz,pts_anchor_frame_delta,selected_for_output")?;
+    writeln!(writer, "codec,play_item_index,clip_id,mpls_in_time_45khz,mpls_out_time_45khz,access_unit_index,source_elementary_offset,byte_length,pts_90khz_subticks,duration_90khz_subticks,major_sync,decoder_duplicate,input_timing_16,restart_output_timings_json,effective_output_timing_16,containing_pes_pts_90khz,containing_pes_unwrapped_pts_90khz,pts_provenance,pts_anchor_pes_index,pts_anchor_elementary_offset,pts_anchor_unwrapped_90khz,pts_anchor_frame_delta,selected_for_output")?;
 
     // The observer writes rows immediately in source order. Read that compact
     // metadata stream twice to preserve the long-standing codec-grouped CSV
@@ -2375,6 +2380,11 @@ fn write_audio_timing_csv_from_stream(
                 optional_unsigned("byte_length"),
                 optional_number("pts_90khz_subticks"),
                 optional_number("duration_90khz_subticks"),
+                value["major_sync"].as_bool().map(|v| v.to_string()).unwrap_or_default(),
+                value["truehd_decoder_duplicate"].as_bool().map(|v| v.to_string()).unwrap_or_default(),
+                optional_unsigned("truehd_input_timing_16"),
+                serde_json::to_string(&value["truehd_restart_output_timings"]).unwrap_or_default(),
+                optional_unsigned("truehd_effective_output_timing_16"),
                 optional_unsigned("containing_pes_pts_90khz"),
                 optional_number("containing_pes_unwrapped_pts_90khz"),
                 csv_field(value["pts_provenance"].as_str().unwrap_or_default()),
@@ -4204,11 +4214,6 @@ pub fn build_playlist_timing_diagnostics_with_strategy_and_boundary_captures(
         pcm_truehd_output,
         output_timing_truehd_output,
         pcm_ac3_output,
-        output_timing_boundary_count: frame_matching_diagnostics.output_timing_truehd.boundary_comparisons,
-        output_timing_overlap_boundary_count: frame_matching_diagnostics.output_timing_truehd.partial_overlaps
-            + frame_matching_diagnostics.output_timing_truehd.duplicate_candidates,
-        output_timing_exact_duplicate_boundary_count: frame_matching_diagnostics.output_timing_truehd.duplicate_candidates,
-        output_timing_disjoint_boundary_count: frame_matching_diagnostics.output_timing_truehd.disjoint_intervals,
         truehd_access_unit_count,
         ac3_frame_count,
         duplicate_truehd_aus_removed: frame_matching_diagnostics.pcm_truehd.removed_outgoing_frames
@@ -4583,110 +4588,50 @@ mod boundary_capture_connection_validation_tests {
 mod frame_matcher_output_estimate_tests {
     use super::*;
 
-    fn decision(source_offset: u64, disposition: &str, duration: Option<i64>) -> MatcherFrameDecision {
-        MatcherFrameDecision {
-            source_offset,
-            duration_90khz_subticks: duration,
-            disposition: disposition.to_owned(),
-            reason: "test".to_owned(),
-            major_sync: None,
-            output_timing_relation: None,
-            output_start_delta_samples_signed: None,
-            output_interval_overlap_samples: None,
-            effective_output_timing_16: None,
-            effective_output_timing_source: None,
-            pcm_available: true,
-        }
-    }
-
-    fn boundary(
-        outgoing_play_item_index: usize,
-        incoming_play_item_index: usize,
-        pcm: Vec<MatcherFrameDecision>,
-        output_timing: Option<Vec<MatcherFrameDecision>>,
-    ) -> FrameMatchingBoundaryDiagnostic {
-        FrameMatchingBoundaryDiagnostic {
-            codec: "truehd".to_owned(),
-            outgoing_play_item_index,
-            incoming_play_item_index,
-            pcm,
-            output_timing,
-        }
+    #[test]
+    fn matcher_output_estimate_uses_actual_exclusion_totals() {
+        let exclusions = MatcherExclusionSummary {
+            excluded_frame_count: 2,
+            excluded_duration_90khz_subticks: Some(150),
+        };
+        let estimate = estimate_matcher_output(10, Some(1_000), &exclusions).unwrap();
+        assert_eq!(estimate.excluded_frame_count, 2);
+        assert_eq!(estimate.output_frame_count, 8);
+        assert_eq!(estimate.output_duration_90khz_subticks, Some(850));
     }
 
     #[test]
-    fn output_estimate_deduplicates_a_frame_seen_at_adjacent_boundaries() {
-        let repeated_drop = decision(200, "dropped", Some(100));
-        let diagnostics = FrameMatchingDiagnostics {
-            boundaries: vec![
-                boundary(
-                    1,
-                    2,
-                    vec![decision(100, "kept", Some(100)), repeated_drop.clone()],
-                    None,
-                ),
-                boundary(
-                    2,
-                    3,
-                    vec![repeated_drop, decision(300, "kept", Some(100))],
-                    None,
-                ),
-            ],
-            ..FrameMatchingDiagnostics::default()
+    fn matcher_output_duration_is_unavailable_when_an_excluded_duration_is_unknown() {
+        let exclusions = MatcherExclusionSummary {
+            excluded_frame_count: 1,
+            excluded_duration_90khz_subticks: None,
         };
-
-        let estimate = estimate_matcher_output(
-            10, Some(1_000), &diagnostics, StreamCodec::TrueHd, false,
-        ).unwrap();
-
-        assert_eq!(estimate.excluded_frame_count, 1);
-        assert_eq!(estimate.output_frame_count, 9);
-        assert_eq!(estimate.output_duration_90khz_subticks, Some(900));
-    }
-
-    #[test]
-    fn output_estimates_use_each_matchers_own_drop_decisions() {
-        let diagnostics = FrameMatchingDiagnostics {
-            boundaries: vec![boundary(
-                1,
-                2,
-                vec![decision(100, "kept", Some(100)), decision(200, "kept", Some(100))],
-                Some(vec![decision(100, "dropped", Some(100)), decision(200, "kept", Some(100))]),
-            )],
-            ..FrameMatchingDiagnostics::default()
-        };
-
-        let pcm = estimate_matcher_output(
-            10, Some(1_000), &diagnostics, StreamCodec::TrueHd, false,
-        ).unwrap();
-        let output_timing = estimate_matcher_output(
-            10, Some(1_000), &diagnostics, StreamCodec::TrueHd, true,
-        ).unwrap();
-
-        assert_eq!(pcm.excluded_frame_count, 0);
-        assert_eq!(pcm.output_frame_count, 10);
-        assert_eq!(pcm.output_duration_90khz_subticks, Some(1_000));
-        assert_eq!(output_timing.excluded_frame_count, 1);
-        assert_eq!(output_timing.output_frame_count, 9);
-        assert_eq!(output_timing.output_duration_90khz_subticks, Some(900));
-    }
-
-    #[test]
-    fn output_duration_is_unavailable_when_a_dropped_frame_has_no_duration() {
-        let diagnostics = FrameMatchingDiagnostics {
-            boundaries: vec![boundary(
-                1,
-                2,
-                vec![decision(100, "kept", Some(100)), decision(200, "dropped", None)],
-                None,
-            )],
-            ..FrameMatchingDiagnostics::default()
-        };
-
-        let estimate = estimate_matcher_output(
-            10, Some(1_000), &diagnostics, StreamCodec::TrueHd, false,
-        ).unwrap();
+        let estimate = estimate_matcher_output(10, Some(1_000), &exclusions).unwrap();
         assert_eq!(estimate.output_frame_count, 9);
         assert_eq!(estimate.output_duration_90khz_subticks, None);
+    }
+
+    #[test]
+    fn exclusion_accumulator_counts_actual_drops_once_and_sums_codec_durations() {
+        let mut totals = MatcherExclusionAccumulator::new();
+        let mut dropped = FrameSelectionDecision {
+            codec: StreamCodec::TrueHd,
+            play_item_index: 2,
+            source_offset: 200,
+            clip_id: "00002".to_owned(),
+            disposition: FrameDisposition::Dropped,
+            major_sync: Some(true),
+            truehd_decoder_duplicate: Some(true),
+            truehd_input_timing_16: Some(42),
+            truehd_effective_output_timing_16: Some(84),
+            duration_90khz_subticks: Some(75),
+            boundary_outgoing: false,
+            reason: "decoder_identified_duplicate_time_au",
+        };
+        totals.observe(&dropped);
+        dropped.disposition = FrameDisposition::Kept;
+        totals.observe(&dropped);
+        assert_eq!(totals.report().excluded_frame_count, 1);
+        assert_eq!(totals.report().excluded_duration_90khz_subticks, Some(75));
     }
 }
