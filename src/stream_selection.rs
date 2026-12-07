@@ -550,7 +550,7 @@ impl BoundaryFrameQueue {
                     // The selected strategy is authoritative for both the
                     // processing writer and its diagnostic observer.
                     let boundary_condition = frame.connection_condition == Some(5);
-remove output vars                    let (drop_outgoing, drop_incoming, reason) = if !adjacent {
+                    let (drop_outgoing, drop_incoming, reason) = if !adjacent {
                         (false, false, "non_adjacent_playitem_boundary")
                     } else if !boundary_condition {
                         (false, false, "unsupported_or_unknown_connection_condition")
@@ -592,7 +592,7 @@ remove output vars                    let (drop_outgoing, drop_incoming, reason)
                         if drop_outgoing { FrameDisposition::Dropped } else { FrameDisposition::Kept },
                         reason,
                     );
-remove outgoing relation assignment                    outgoing_decision.boundary_outgoing = true;
+                    outgoing_decision.boundary_outgoing = true;
                     decisions.push(outgoing_decision);
                     if !drop_outgoing { emit(outgoing)?; }
 
@@ -601,7 +601,7 @@ remove outgoing relation assignment                    outgoing_decision.boundar
                         if drop_incoming { FrameDisposition::Dropped } else { FrameDisposition::Kept },
                         reason,
                     );
-remove incoming relation assignment                    if drop_incoming {
+                    if drop_incoming {
                         decisions.push(incoming_decision);
                     } else {
                         // The incoming frame remains pending: it may itself be the
