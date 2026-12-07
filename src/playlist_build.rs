@@ -1308,16 +1308,10 @@ fn accumulate_matcher_summary(summary: &mut FrameMatcherSummary, decisions: &[Ma
     {
         summary.duplicate_candidates = summary.duplicate_candidates.saturating_add(1);
     }
-    if reason == "pcm_duplicate_not_confirmed" {
-        if decisions.iter().any(|decision| !decision.pcm_available) {
-            summary.inconclusive_comparisons = summary.inconclusive_comparisons.saturating_add(1);
-        } else {
-            summary.non_matches = summary.non_matches.saturating_add(1);
-        }
-    } else if reason == "non_adjacent_playitem_boundary"
-        || reason == "unsupported_or_unknown_connection_condition"
+    if !decisions.iter().any(|decision| decision.disposition == "dropped")
+        && !reason.contains("major_sync_or_unknown")
     {
-        summary.inconclusive_comparisons = summary.inconclusive_comparisons.saturating_add(1);
+        summary.no_duplicate_identified = summary.no_duplicate_identified.saturating_add(1);
     }
     if reason.contains("sync_safety") || reason.contains("major_sync_or_unknown") {
         summary.retained_for_sync_safety = summary.retained_for_sync_safety.saturating_add(1);
@@ -3415,8 +3409,7 @@ pub struct FrameMatcherOutputEstimate {
 pub struct FrameMatcherSummary {
     pub boundary_comparisons: usize,
     pub duplicate_candidates: usize,
-    pub inconclusive_comparisons: usize,
-    pub non_matches: usize,
+    pub no_duplicate_identified: usize,
     pub removed_outgoing_frames: usize,
     pub removed_incoming_frames: usize,
     pub retained_outgoing_frames: usize,
