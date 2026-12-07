@@ -4535,3 +4535,114 @@ mod boundary_capture_connection_validation_tests {
         assert_eq!(boundary_capture_connection_condition(&[0, 6], 0), None);
     }
 }
+
+
+#[cfg(test)]
+mod frame_matcher_output_estimate_tests {
+    use super::*;
+
+    fn decision(source_offset: u64, disposition: &str, duration: Option<i64>) -> MatcherFrameDecision {
+        MatcherFrameDecision {
+            source_offset,
+            duration_90khz_subticks: duration,
+            disposition: disposition.to_owned(),
+            reason: "test".to_owned(),
+            major_sync: None,
+            output_timing_relation: None,
+            output_start_delta_samples_signed: None,
+            output_interval_overlap_samples: None,
+            effective_output_timing_16: None,
+            effective_output_timing_source: None,
+            pcm_available: true,
+        }
+    }
+
+    fn boundary(
+        outgoing_play_item_index: usize,
+        incoming_play_item_index: usize,
+        pcm: Vec<MatcherFrameDecision>,
+        output_timing: Option<Vec<MatcherFrameDecision>>,
+    ) -> FrameMatchingBoundaryDiagnostic {
+        FrameMatchingBoundaryDiagnostic {
+            codec: "truehd".to_owned(),
+            outgoing_play_item_index,
+            incoming_play_item_index,
+            pcm,
+            output_timing,
+        }
+    }
+
+    #[test]
+    fn output_estimate_deduplicates_a_frame_seen_at_adjacent_boundaries() {
+        let repeated_drop = decision(200, "dropped", Some(100));
+        let diagnostics = FrameMatchingDiagnostics {
+            boundaries: vec![
+                boundary(
+                    1,
+                    2,
+                    vec![decision(100, "kept", Some(100)), repeated_drop.clone()],
+                    None,
+                ),
+                boundary(
+                    2,
+                    3,
+                    vec![repeated_drop, decision(300, "kept", Some(100))],
+                    None,
+                ),
+            ],
+            ..FrameMatchingDiagnostics::default()
+        };
+
+        let estimate = estimate_matcher_output(
+            10, Some(1_000), &diagnostics, StreamCodec::TrueHd, false,
+        ).unwrap();
+
+        assert_eq!(estimate.excluded_frame_count, 1);
+        assert_eq!(estimate.output_frame_count, 9);
+        assert_eq!(estimate.output_duration_90khz_subticks, Some(900));
+    }
+
+    #[test]
+    fn output_estimates_use_each_matchers_own_drop_decisions() {
+        let diagnostics = FrameMatchingDiagnostics {
+            boundaries: vec![boundary(
+                1,
+                2,
+                vec![decision(100, "kept", Some(100)), decision(200, "kept", Some(100))],
+                Some(vec![decision(100, "dropped", Some(100)), decision(200, "kept", Some(100))]),
+            )],
+            ..FrameMatchingDiagnostics::default()
+        };
+
+        let pcm = estimate_matcher_output(
+            10, Some(1_000), &diagnostics, StreamCodec::TrueHd, false,
+        ).unwrap();
+        let output_timing = estimate_matcher_output(
+            10, Some(1_000), &diagnostics, StreamCodec::TrueHd, true,
+        ).unwrap();
+
+        assert_eq!(pcm.excluded_frame_count, 0);
+        assert_eq!(pcm.output_frame_count, 10);
+        assert_eq!(pcm.output_duration_90khz_subticks, Some(1_000));
+        assert_eq!(output_timing.excluded_frame_count, 1);
+        assert_eq!(output_timing.output_frame_count, 9);
+        assert_eq!(output_timing.output_duration_90khz_subticks, Some(900));
+    }
+
+    #[test]
+    fn output_duration_is_unavailable_when_a_dropped_frame_has_no_duration() {
+        let diagnostics = FrameMatchingDiagnostics {
+            boundaries: vec![boundary(
+                1,
+                2,
+                vec![decision(100, "kept", Some(100)), decision(200, "dropped", None)],
+                None,
+            )],
+            ..FrameMatchingDiagnostics::default()
+        };
+
+        assert!(estimate_matcher_output(
+            10, Some(1_000), &diagnostics, StreamCodec::TrueHd, false,
+        ).is_err());
+    }
+}
