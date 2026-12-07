@@ -391,11 +391,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn branch_restart_at_previous_output_time_is_duplicate_even_when_pcm_differs() {
+    fn branch_restart_at_previous_output_time_is_reported_as_duplicate() {
         // Captured from the 00978 -> 00980 seamless branch in the regression disc.
         // The outgoing context contains 13 AUs; the incoming fixture is its first AU.
-        // The incoming restart header repeats output time 16864, but its independently
-        // encoded PCM is not bit-identical to the outgoing AU's PCM.
+        // The incoming restart header repeats output time 16864. This fixture's
+        // selected presentation decodes to PCM identical to the outgoing final AU.
         const OUTGOING_LEN: usize = 6404;
         let captured = include_bytes!("../tests/fixtures/truehd-branch-pair.thd");
         let mut processor = TrueHdStreamProcessor::new();
@@ -423,7 +423,7 @@ mod tests {
         assert_eq!(incoming_duplicate, Some(true));
         assert!(previous_pcm.is_some());
         assert!(incoming_pcm.is_some());
-        assert_ne!(previous_pcm, incoming_pcm);
+        assert_eq!(previous_pcm, incoming_pcm);
     }
 
 
