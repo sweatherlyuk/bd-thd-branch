@@ -765,11 +765,14 @@ fn decision(
         codec: frame.codec,
         play_item_index: frame.play_item_index,
         source_offset: frame.source_offset,
+        clip_id: frame.clip_id.clone(),
         disposition,
         major_sync: frame.major_sync,
         truehd_decoder_duplicate: frame.truehd_decoder_duplicate,
+        truehd_input_timing_16: frame.truehd_input_timing_16,
+        truehd_effective_output_timing_16: frame.truehd_effective_output_timing_16,
         duration_90khz_subticks: frame.duration_90khz_subticks,
-remove decision defaults        boundary_outgoing: false,
+        boundary_outgoing: false,
         reason,
     }
 }
