@@ -1028,6 +1028,7 @@ impl PlaylistDiagnosticCapture {
             "pts_anchor_elementary_offset": anchor_offset,
             "pts_anchor_unwrapped_90khz": anchor_unwrapped,
             "pts_anchor_frame_delta": anchor_delta,
+            "physical_source_spans": frame.provenance.physical_sources,
             "major_sync": frame.major_sync,
             "truehd_decoder_duplicate": frame.truehd_decoder_duplicate,
             "truehd_input_timing_16": frame.truehd_input_timing_16,
@@ -1042,7 +1043,6 @@ impl PlaylistDiagnosticCapture {
     fn observe_strategy_queues(&mut self, frame: &StreamFrame) -> Result<()> {
         let mut compact = frame.clone();
         compact.compressed_bytes.clear();
-        compact.provenance = crate::FrameProvenance::default();
         match frame.codec {
             StreamCodec::TrueHd => {
                 let pcm_decisions = self.pcm_truehd_queue.push(compact.clone(), |_| Ok(()))?;
@@ -1071,6 +1071,9 @@ impl PlaylistDiagnosticCapture {
                         play_item_index: decision.play_item_index,
                         clip_id: decision.clip_id.clone(),
                         source_offset: decision.source_offset,
+                        elementary_start: decision.elementary_start,
+                        elementary_end: decision.elementary_end,
+                        physical_sources: decision.physical_sources.clone(),
                         duration_90khz_subticks: decision.duration_90khz_subticks,
                         decoder_duplicate: decision.truehd_decoder_duplicate,
                         major_sync: decision.major_sync,
@@ -1095,7 +1098,6 @@ impl PlaylistDiagnosticCapture {
         };
         let mut compact = frame.clone();
         compact.compressed_bytes.clear();
-        compact.provenance = crate::FrameProvenance::default();
         if let Some(previous) = previous {
             if frame.play_item_index != previous.play_item_index {
                 ensure!(frame.play_item_index > previous.play_item_index,
@@ -1262,6 +1264,9 @@ fn evaluate_matcher_boundary(
             play_item_index: decision.play_item_index,
             clip_id: decision.clip_id,
             source_offset: decision.source_offset,
+            elementary_start: decision.elementary_start,
+            elementary_end: decision.elementary_end,
+            physical_sources: decision.physical_sources,
             duration_90khz_subticks: decision.duration_90khz_subticks,
             disposition: match decision.disposition {
                 FrameDisposition::Kept => "kept".to_owned(),
@@ -2337,7 +2342,7 @@ fn write_audio_timing_csv_from_stream(
 
     let file = fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
     let mut writer = BufWriter::new(file);
-    writeln!(writer, "codec,play_item_index,clip_id,mpls_in_time_45khz,mpls_out_time_45khz,access_unit_index,source_elementary_offset,byte_length,pts_90khz_subticks,duration_90khz_subticks,major_sync,decoder_duplicate,input_timing_16,restart_output_timings_json,effective_output_timing_16,containing_pes_pts_90khz,containing_pes_unwrapped_pts_90khz,pts_provenance,pts_anchor_pes_index,pts_anchor_elementary_offset,pts_anchor_unwrapped_90khz,pts_anchor_frame_delta,selected_for_output")?;
+    writeln!(writer, "codec,play_item_index,clip_id,mpls_in_time_45khz,mpls_out_time_45khz,access_unit_index,source_elementary_offset,byte_length,pts_90khz_subticks,duration_90khz_subticks,physical_source_spans_json,major_sync,decoder_duplicate,input_timing_16,restart_output_timings_json,effective_output_timing_16,containing_pes_pts_90khz,containing_pes_unwrapped_pts_90khz,pts_provenance,pts_anchor_pes_index,pts_anchor_elementary_offset,pts_anchor_unwrapped_90khz,pts_anchor_frame_delta,selected_for_output")?;
 
     // The observer writes rows immediately in source order. Read that compact
     // metadata stream twice to preserve the long-standing codec-grouped CSV
@@ -2371,6 +2376,7 @@ fn write_audio_timing_csv_from_stream(
                 optional_unsigned("byte_length"),
                 optional_number("pts_90khz_subticks"),
                 optional_number("duration_90khz_subticks"),
+                serde_json::to_string(&value["physical_source_spans"]).unwrap_or_default(),
                 value["major_sync"].as_bool().map(|v| v.to_string()).unwrap_or_default(),
                 value["truehd_decoder_duplicate"].as_bool().map(|v| v.to_string()).unwrap_or_default(),
                 optional_unsigned("truehd_input_timing_16"),
@@ -3371,6 +3377,9 @@ pub struct MatcherFrameDecision {
     pub play_item_index: usize,
     pub clip_id: String,
     pub source_offset: u64,
+    pub elementary_start: u64,
+    pub elementary_end: u64,
+    pub physical_sources: Vec<crate::stream_processor::PhysicalSourceSpan>,
     pub duration_90khz_subticks: Option<i64>,
     pub disposition: String,
     pub reason: String,
@@ -3426,6 +3435,9 @@ pub struct DecoderDuplicateAuDiagnostic {
     pub play_item_index: usize,
     pub clip_id: String,
     pub source_offset: u64,
+    pub elementary_start: u64,
+    pub elementary_end: u64,
+    pub physical_sources: Vec<crate::stream_processor::PhysicalSourceSpan>,
     pub duration_90khz_subticks: Option<i64>,
     pub decoder_duplicate: Option<bool>,
     pub major_sync: Option<bool>,
@@ -4463,6 +4475,9 @@ mod streamed_audio_timing_tests {
             play_item_index: 1,
             source_offset: 116,
             clip_id: "00001".to_owned(),
+            elementary_start: 116,
+            elementary_end: 216,
+            physical_sources: Vec::new(),
             disposition: FrameDisposition::Dropped,
             major_sync: Some(false),
             truehd_decoder_duplicate: None,
@@ -4604,6 +4619,9 @@ mod frame_matcher_output_estimate_tests {
             play_item_index: 2,
             source_offset: 200,
             clip_id: "00002".to_owned(),
+            elementary_start: 200,
+            elementary_end: 275,
+            physical_sources: Vec::new(),
             disposition: FrameDisposition::Dropped,
             major_sync: Some(true),
             truehd_decoder_duplicate: Some(true),
