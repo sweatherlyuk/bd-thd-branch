@@ -590,8 +590,13 @@ impl BoundaryFrameQueue {
                     incoming_decision.output_timing_relation = output_relation;
                     incoming_decision.output_start_delta_samples_signed = output_delta;
                     incoming_decision.output_interval_overlap_samples = output_overlap;
-                    decisions.push(incoming_decision);
-                    if !drop_incoming {
+                    if drop_incoming {
+                        decisions.push(incoming_decision);
+                    } else {
+                        // The incoming frame remains pending: it may itself be the
+                        // outgoing boundary AU of this PlayItem. Defer its final
+                        // selector decision until that is known, avoiding a second
+                        // decision when it is later emitted as an interior frame.
                         self.pending = Some(frame);
                     }
                 } else {
