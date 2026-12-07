@@ -4208,6 +4208,8 @@ pub fn build_playlist_timing_diagnostics_with_strategy_and_boundary_captures(
         ac3_trimmed_frame_count, ac3_trimmed_duration,
         &frame_matching_diagnostics.pcm_ac3_exclusions,
     )?;
+    let truehd_output_duration_90khz_subticks = pcm_truehd_output.output_duration_90khz_subticks;
+    let ac3_output_duration_90khz_subticks = pcm_ac3_output.output_duration_90khz_subticks;
 
     Ok(PlaylistTimingReport {
         play_item_count: scan.items.len(),
@@ -4237,8 +4239,8 @@ pub fn build_playlist_timing_diagnostics_with_strategy_and_boundary_captures(
         ac3_extracted_duration_90khz_subticks: ac3_extracted_duration.and_then(|v| i64::try_from(v).ok()),
         truehd_trimmed_duration_90khz_subticks: truehd_trimmed_duration.and_then(|v| i64::try_from(v).ok()),
         ac3_trimmed_duration_90khz_subticks: ac3_trimmed_duration.and_then(|v| i64::try_from(v).ok()),
-        truehd_output_duration_90khz_subticks: pcm_truehd_output.output_duration_90khz_subticks,
-        ac3_output_duration_90khz_subticks: pcm_ac3_output.output_duration_90khz_subticks,
+        truehd_output_duration_90khz_subticks,
+        ac3_output_duration_90khz_subticks,
         video_extracted_frame_count,
         video_extracted_duration_90khz_subticks: video_extracted_duration.and_then(|v| i64::try_from(v).ok()),
         video_selected_duration_90khz_subticks: video_selected_duration.and_then(|v| i64::try_from(v).ok()),
