@@ -1152,7 +1152,9 @@ fn evaluate_matcher_boundary(
             None
         } else {
             let source = if decision.source_offset == outgoing.source_offset { outgoing } else { incoming };
-            if !source.truehd_restart_output_timings.is_empty() {
+            if source.truehd_effective_output_timing_16.is_none() {
+                None
+            } else if !source.truehd_restart_output_timings.is_empty() {
                 Some("explicit_restart_header".to_owned())
             } else if source.major_sync == Some(false) {
                 Some("inferred_from_preceding_major_sync".to_owned())
