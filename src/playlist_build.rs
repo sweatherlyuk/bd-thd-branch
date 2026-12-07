@@ -3545,6 +3545,8 @@ pub struct PlaylistTimingReport {
     pub ac3_extracted_duration_90khz_subticks: Option<i64>,
     pub truehd_trimmed_duration_90khz_subticks: Option<i64>,
     pub ac3_trimmed_duration_90khz_subticks: Option<i64>,
+    pub truehd_representative_frame_duration_90khz_subticks: Option<i64>,
+    pub ac3_representative_frame_duration_90khz_subticks: Option<i64>,
     pub truehd_output_duration_90khz_subticks: Option<i64>,
     pub ac3_output_duration_90khz_subticks: Option<i64>,
     pub video_extracted_frame_count: Option<usize>,
@@ -4303,6 +4305,8 @@ pub fn build_playlist_timing_diagnostics_with_strategy_and_boundary_captures(
         ac3_extracted_duration_90khz_subticks: ac3_extracted_duration.and_then(|v| i64::try_from(v).ok()),
         truehd_trimmed_duration_90khz_subticks: truehd_trimmed_duration.and_then(|v| i64::try_from(v).ok()),
         ac3_trimmed_duration_90khz_subticks: ac3_trimmed_duration.and_then(|v| i64::try_from(v).ok()),
+        truehd_representative_frame_duration_90khz_subticks: truehd_frame_duration_90khz_subticks,
+        ac3_representative_frame_duration_90khz_subticks: ac3_frame_duration_90khz_subticks,
         truehd_output_duration_90khz_subticks,
         ac3_output_duration_90khz_subticks,
         video_extracted_frame_count,
@@ -4695,7 +4699,7 @@ mod frame_matcher_output_estimate_tests {
     }
 
     #[test]
-    fn exclusion_accumulator_counts_actual_drops_once_and_sums_codec_durations() {
+    fn exclusion_accumulator_counts_actual_drops_once_and_uses_representative_duration() {
         let mut totals = MatcherExclusionAccumulator::new();
         let mut dropped = FrameSelectionDecision {
             codec: StreamCodec::TrueHd,
