@@ -398,13 +398,17 @@ pub struct FrameSelectionDecision {
     pub codec: StreamCodec,
     pub play_item_index: usize,
     pub source_offset: u64,
+    pub clip_id: String,
     pub disposition: FrameDisposition,
     /// TrueHD sync classification retained for diagnostics; absent for AC-3.
     pub major_sync: Option<bool>,
     /// Native TrueHD decoder duplicate-time flag; absent for AC-3 or failed decode.
     pub truehd_decoder_duplicate: Option<bool>,
+    /// Raw timing evidence copied from the AU; it does not drive this decision.
+    pub truehd_input_timing_16: Option<u16>,
+    pub truehd_effective_output_timing_16: Option<u16>,
     pub duration_90khz_subticks: Option<i64>,
-remove interval decision fields    /// True on the outgoing-side record, allowing one count per boundary.
+    /// True on the outgoing-side record, allowing one count per boundary.
     pub boundary_outgoing: bool,
     pub reason: &'static str,
 }
