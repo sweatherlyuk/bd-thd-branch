@@ -5,6 +5,9 @@ on:
   # The TrueHD timing experiment has its own Linux-only push workflow.
   push:
     branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
