@@ -1017,6 +1017,49 @@ mod tests {
         assert_eq!(emitted, vec![0]);
     }
     #[test]
+    fn decoder_duplicate_strategy_scans_all_trimmed_aus_and_drops_flagged_major_sync() {
+        let mut queue = BoundaryFrameQueue::new_with_strategy(
+            StreamCodec::TrueHd, FrameMatchingStrategy::OutputTiming,
+        );
+        let mut emitted = Vec::new();
+
+        let mut first = frame(StreamCodec::TrueHd, 0, 0, 0, Some(false), &[1.0]);
+        first.truehd_decoder_duplicate = Some(true);
+        let mut duplicate_major = frame(StreamCodec::TrueHd, 0, 4, 1, Some(true), &[2.0]);
+        duplicate_major.truehd_decoder_duplicate = Some(true);
+        let mut ordinary_major = frame(StreamCodec::TrueHd, 0, 8, 2, Some(true), &[3.0]);
+        ordinary_major.truehd_decoder_duplicate = Some(false);
+        let mut duplicate_at_join = frame(StreamCodec::TrueHd, 1, 12, 3, Some(true), &[4.0]);
+        duplicate_at_join.connection_condition = Some(6);
+        duplicate_at_join.truehd_decoder_duplicate = Some(true);
+        let mut unavailable = frame(StreamCodec::TrueHd, 1, 16, 4, Some(false), &[5.0]);
+
+        assert!(queue.push(first, |f| { emitted.push(f.source_offset); Ok(()) }).unwrap().is_empty());
+        let first_decision = queue.push(duplicate_major, |f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
+        assert_eq!(first_decision[0].disposition, FrameDisposition::Kept);
+        assert_eq!(first_decision[0].reason, "first_truehd_au_retained_without_predecessor");
+
+        let duplicate_decision = queue.push(ordinary_major, |f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
+        assert_eq!(duplicate_decision[0].disposition, FrameDisposition::Dropped);
+        assert_eq!(duplicate_decision[0].reason, "decoder_identified_duplicate_time_au");
+        assert_eq!(duplicate_decision[0].major_sync, Some(true));
+
+        let ordinary_decision = queue.push(duplicate_at_join, |f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
+        assert_eq!(ordinary_decision[0].disposition, FrameDisposition::Kept);
+        assert_eq!(ordinary_decision[0].reason, "decoder_flag_false");
+
+        let join_decision = queue.push(unavailable, |f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
+        assert_eq!(join_decision[0].disposition, FrameDisposition::Dropped);
+        assert_eq!(join_decision[0].reason, "decoder_identified_duplicate_time_au");
+
+        let final_decision = queue.finish(|f| { emitted.push(f.source_offset); Ok(()) }).unwrap().unwrap();
+        assert_eq!(final_decision.disposition, FrameDisposition::Kept);
+        assert_eq!(final_decision.reason, "decoder_flag_unavailable_retained");
+        assert_eq!(emitted, vec![0, 8, 16]);
+        assert_eq!(queue.pending_frame_count(), 0);
+    }
+
+    #[test]
     fn missing_pts_does_not_block_pcm_confirmed_boundary_removal() {
         let mut queue = BoundaryFrameQueue::new(StreamCodec::Ac3);
         let mut outgoing = frame(StreamCodec::Ac3, 0, 0, 10, None, &[1.0, 2.0]);
