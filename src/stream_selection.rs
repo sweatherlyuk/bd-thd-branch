@@ -968,12 +968,14 @@ mod tests {
         let decisions = queue.push(incoming, |f| {
             emitted.push(f.source_offset); Ok(())
         }).unwrap();
-        assert_eq!(decisions.len(), 2);
+        assert_eq!(decisions.len(), 1);
         assert_eq!(decisions[0].disposition, FrameDisposition::Dropped);
         assert_eq!(decisions[0].reason, "dropped_outgoing_pcm_duplicate");
-        assert_eq!(decisions[1].disposition, FrameDisposition::Kept);
-        assert_eq!(emitted, vec![4]);
+        assert!(emitted.is_empty());
         assert_eq!(queue.pending_frame_count(), 1);
+        let incoming_decision = queue.finish(|f| { emitted.push(f.source_offset); Ok(()) }).unwrap().unwrap();
+        assert_eq!(incoming_decision.disposition, FrameDisposition::Kept);
+        assert_eq!(emitted, vec![4]);
     }
     #[test]
     fn truehd_pcm_duplicate_is_retained_when_both_access_units_are_major_sync() {
