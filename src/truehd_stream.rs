@@ -374,6 +374,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn branch_restart_at_previous_output_time_is_duplicate_even_when_pcm_differs() {
+        // Captured from the 00978 -> 00980 seamless branch in the regression disc.
+        // The outgoing context contains 13 AUs; the incoming fixture is its first AU.
+        // The incoming restart header repeats output time 16864, but its independently
+        // encoded PCM is not bit-identical to the outgoing AU's PCM.
+        const OUTGOING_LEN: usize = 6404;
+        let captured = include_bytes!("../tests/fixtures/truehd-branch-pair.thd");
+        let mut processor = TrueHdStreamProcessor::new();
+        let mut previous_pcm: Option<Vec<[i32; 16]>> = None;
+        let mut incoming_pcm: Option<Vec<[i32; 16]>> = None;
+        let mut incoming_duplicate = None;
+        let mut incoming_restart_time = None;
+
+        processor.push_bytes(captured, |au| {
+            if au.offset < OUTGOING_LEN {
+                if let Some(samples) = au.pcm_samples {
+                    previous_pcm = Some(samples.to_vec());
+                }
+            } else {
+                incoming_duplicate = au.decoder_duplicate;
+                incoming_pcm = au.pcm_samples.map(|samples| samples.to_vec());
+                incoming_restart_time = au.restart_output_timings.first()
+                    .map(|timing| timing.output_timing_16);
+            }
+            Ok(())
+        }).unwrap();
+
+        assert_eq!(processor.summary().access_units, 14);
+        assert_eq!(incoming_restart_time, Some(16864));
+        assert_eq!(incoming_duplicate, Some(true));
+        assert!(previous_pcm.is_some());
+        assert!(incoming_pcm.is_some());
+        assert_ne!(previous_pcm, incoming_pcm);
+    }
+
+
+    #[test]
     fn diagnostic_finish_reports_unclassified_leading_bytes() {
         let mut data = vec![0xaa; 16];
         data.extend_from_slice(truehd::process::EXAMPLE_DATA);
