@@ -1380,7 +1380,7 @@ mod playlist_diagnostic_capture_tests {
     }
 
     #[test]
-    fn all_matchers_evaluate_the_same_boundary_pair_independently() {
+    fn pcm_boundary_diagnostics_retain_decoder_and_raw_clock_evidence() {
         let mut outgoing = boundary_test_frame(1, false, 10);
         let mut incoming = boundary_test_frame(2, false, 20);
         let pcm = crate::PcmFrame {
@@ -1390,24 +1390,24 @@ mod playlist_diagnostic_capture_tests {
         };
         outgoing.pcm = Some(pcm.clone());
         incoming.pcm = Some(pcm);
+        outgoing.truehd_decoder_duplicate = Some(false);
+        incoming.truehd_decoder_duplicate = Some(true);
         outgoing.truehd_effective_output_timing_16 = Some(100);
         incoming.truehd_effective_output_timing_16 = Some(102);
 
-        let pcm_result = evaluate_matcher_boundary(FrameMatchingStrategy::Pcm, &outgoing, &incoming).unwrap();
-        let timing_result = evaluate_matcher_boundary(FrameMatchingStrategy::OutputTiming, &outgoing, &incoming).unwrap();
-
+        let pcm_result = evaluate_matcher_boundary(&outgoing, &incoming).unwrap();
         assert_eq!(pcm_result[0].disposition, "dropped");
         assert_eq!(pcm_result[0].reason, "dropped_outgoing_pcm_duplicate");
-        assert_eq!(timing_result[0].disposition, "kept");
-        assert_eq!(timing_result[1].disposition, "kept");
-        assert_eq!(timing_result[0].output_timing_relation.as_deref(), Some("partial_output_interval_overlap"));
-        assert_eq!(timing_result[0].effective_output_timing_source.as_deref(), Some("inferred_from_preceding_major_sync"));
+        assert_eq!(pcm_result[0].truehd_decoder_duplicate, Some(false));
+        assert_eq!(pcm_result[1].truehd_decoder_duplicate, Some(true));
+        assert_eq!(pcm_result[0].effective_output_timing_16, Some(100));
+        assert_eq!(pcm_result[0].effective_output_timing_source.as_deref(), Some("inferred_from_preceding_major_sync"));
 
         let mut ac3_outgoing = outgoing.clone();
         let mut ac3_incoming = incoming.clone();
         ac3_outgoing.codec = StreamCodec::Ac3;
         ac3_incoming.codec = StreamCodec::Ac3;
-        let ac3_result = evaluate_matcher_boundary(FrameMatchingStrategy::Pcm, &ac3_outgoing, &ac3_incoming).unwrap();
+        let ac3_result = evaluate_matcher_boundary(&ac3_outgoing, &ac3_incoming).unwrap();
         assert_eq!(ac3_result[0].disposition, "dropped");
         assert_eq!(ac3_result[0].reason, "dropped_outgoing_pcm_duplicate");
     }
@@ -4477,13 +4477,13 @@ mod streamed_audio_timing_tests {
             codec: StreamCodec::TrueHd,
             play_item_index: 1,
             source_offset: 116,
+            clip_id: "00001".to_owned(),
             disposition: FrameDisposition::Dropped,
             major_sync: Some(false),
             truehd_decoder_duplicate: None,
+            truehd_input_timing_16: None,
+            truehd_effective_output_timing_16: None,
             duration_90khz_subticks: Some(100),
-            output_timing_relation: None,
-            output_start_delta_samples_signed: None,
-            output_interval_overlap_samples: None,
             boundary_outgoing: false,
             reason: "dropped_outgoing_pcm_duplicate",
         }];
