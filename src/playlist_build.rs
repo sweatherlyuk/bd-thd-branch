@@ -4170,7 +4170,7 @@ pub fn build_playlist_timing_diagnostics_with_strategy_and_boundary_captures(
     drop(audio_timing_stream_file);
     let audio_selection_json_path = output_dir.join("audio-selection.json");
     crate::write_json(&serde_json::json!({
-        "note": "This legacy all-frame selection summary reflects the PCM reference pass used to decode PCM evidence for every matcher. Strategy-specific boundary decisions for both PCM and TrueHD output timing are reported independently in frame-matching.json using the same BoundaryFrameQueue implementation.",
+        "note": "This legacy all-frame selection summary reflects the PCM reference pass used to decode PCM evidence for every strategy. PCM join decisions and per-AU TrueHD decoder duplicate-time results are reported independently in frame-matching.json using the same BoundaryFrameQueue implementation.",
         "decision_counts": {
             "truehd": {
                 "total": truehd_decision_count,
