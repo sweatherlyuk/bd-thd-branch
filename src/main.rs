@@ -288,12 +288,9 @@ fn run()->Result<()> {
             println!("Final TrueHD size: {} frames (length {})",
                 report.truehd_trimmed_access_unit_count.saturating_sub(report.duplicate_truehd_aus_removed),
                 format_stream_length(report.truehd_output_duration_90khz_subticks));
-            match strategy {
-                FrameMatchingStrategy::Pcm => println!("Final AC-3 stream size: {} frames (length {})",
-                    report.ac3_trimmed_frame_count.saturating_sub(report.duplicate_ac3_frames_removed),
-                    format_stream_length(report.ac3_output_duration_90khz_subticks)),
-                FrameMatchingStrategy::OutputTiming => println!("Final AC-3 stream: not generated (output-timing strategy is TrueHD-only)"),
-            }
+            println!("Final AC-3 stream size: {} frames (length {})",
+                report.ac3_trimmed_frame_count.saturating_sub(report.duplicate_ac3_frames_removed),
+                format_stream_length(report.ac3_output_duration_90khz_subticks));
             println!("Timing reports: {}",output_dir.display());
             println!("PUSI/PES continuation: {}, {}",report.pusi_prefix_json,report.pusi_prefix_csv);
             println!("Frame provenance: {}",report.frame_provenance_json);
@@ -308,11 +305,9 @@ fn run()->Result<()> {
                 println!("TrueHD internal-clock reports: omitted (use --truehd-internal-timing or --full-truehd-internal-timing).");
             }
             if !full_audio_timing { println!("Full audio timing CSV: omitted (use --full-audio-timing)."); }
-            if strategy == FrameMatchingStrategy::Pcm {
-                println!("TrueHD PCM boundaries: {}",report.truehd_pcm_boundary_json);
-                if !report.ac3_pcm_boundary_json.is_empty() { println!("AC-3 PCM boundaries: {}",report.ac3_pcm_boundary_json); }
-                if !report.ac3_branch_timing_json.is_empty() { println!("AC-3 branch timing: {}, {}",report.ac3_branch_timing_json,report.ac3_branch_timing_csv); }
-            }
+            println!("TrueHD PCM boundaries: {}",report.truehd_pcm_boundary_json);
+            if !report.ac3_pcm_boundary_json.is_empty() { println!("AC-3 PCM boundaries: {}",report.ac3_pcm_boundary_json); }
+            if !report.ac3_branch_timing_json.is_empty() { println!("AC-3 branch timing: {}, {}",report.ac3_branch_timing_json,report.ac3_branch_timing_csv); }
             println!("A/V boundaries: {}",report.av_boundaries_json);
         }
     }
