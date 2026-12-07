@@ -1177,7 +1177,6 @@ fn accumulate_matcher_summary(
         summary.duplicate_candidates = summary.duplicate_candidates.saturating_add(1);
     } else if reason.contains("sync_safety") || reason.contains("major_sync_or_unknown") {
         summary.duplicate_candidates = summary.duplicate_candidates.saturating_add(1);
-        summary.retained_for_sync_safety = summary.retained_for_sync_safety.saturating_add(1);
     }
     if output_timing {
         match relation {
