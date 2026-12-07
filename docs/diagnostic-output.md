@@ -6,19 +6,19 @@ Diagnostics must scale with the number of PlayItems and meaningful boundary/erro
 
 - **Do not create `audio-source-provenance.jsonl`.** It duplicated high-volume PES/frame information already available in focused reports and is not needed for ordinary runs.
 - Keep exact PES anchors attached to live frame provenance internally for PTS reconstruction and boundary diagnostics. Do not serialize every timestamp-bearing PES start as a separate default report row.
-- Record actual dropped-frame decisions in the legacy `audio-selection.json` summary for the PCM reference pass. The always-produced `frame-matching.json` contains independent per-boundary PCM TrueHD, PCM AC-3, and output-timing TrueHD evidence and keep/drop outcomes, all evaluated from the same source traversal through the shared boundary queue.
+- Record actual dropped-frame decisions in the legacy `audio-selection.json` summary for the PCM reference pass. The always-produced `frame-matching.json` contains per-boundary PCM TrueHD/AC-3 evidence plus per-AU TrueHD decoder duplicate-time evidence, all evaluated from the same source traversal through the shared selector queue.
 - Retain bounded boundary context only: the first and last two trimmed AUs per PlayItem, together with the metadata and PCM needed to explain decisions involving those frames.
 - Stream per-AU timing rows to disk-backed scratch metadata files. Produce the all-frame `audio-timing.csv` only when `--full-audio-timing` is requested; otherwise remove the scratch file after ordinary summaries have been written. The optional TrueHD internal-clock report also processes AUs incrementally, retaining only four boundary records per PlayItem unless its explicit full mode is requested.
 - Map extractor errors incrementally from a small recent source-mapping window per PlayItem. Do not retain a source-mapping tuple for every AU in anticipation of a possible later error.
 - Aggregate leading unanchored/PUSI payload byte and packet counts per PlayItem in the prefix diagnostics.
 - Keep parser/extractor failures and incomplete-tail evidence in the dedicated bounded error report.
-- Use the branch-timing and PCM-boundary reports for the small before/after windows around seamless joins. `diagnose` gathers PCM and effective output-clock evidence together; `process --frame-matching output-timing` remains TrueHD-only and does not generate AC-3 matching reports.
+- Use the branch-timing and PCM-boundary reports for the small before/after windows around seamless joins. Raw TrueHD input/output clock values remain diagnostic evidence; they do not form a second duplicate-time comparison. `process --frame-matching output-timing` remains TrueHD-only and does not generate AC-3 matching reports.
 
 ## Per-strategy potential output estimates
 
-The default `diagnose` console summary reports a separate hypothetical output count and duration for each implemented matcher: PCM TrueHD, TrueHD output timing, and PCM AC-3. Each estimate starts from the corresponding stream after MPLS PlayItem IN/OUT trimming. It subtracts only frames whose decision is `dropped` by that matcher; a duplicate candidate retained for sync safety is not subtracted. The estimate is independent per strategy and does not combine matcher results.
+The default `diagnose` console summary reports a separate hypothetical output count and duration for each implemented matcher: PCM TrueHD, decoder-flag TrueHD, and PCM AC-3. Each estimate starts from the corresponding stream after MPLS PlayItem IN/OUT trimming. It subtracts only AUs/frames actually marked `dropped` by that strategy's shared selector; a decoder-flagged first AU retained because it has no preceding trimmed AU is not subtracted.
 
-Boundary frames are identified by PlayItem index and source offset when accumulating exclusions, so an AU/frame observed at two adjacent joins is counted only once. The potential output duration is the MPLS-trimmed duration minus the decoded/header-derived durations of those distinct excluded frames. If a required dropped-frame duration is unavailable or inconsistent, the duration is reported as unavailable rather than approximated by a fixed frame rate. These are estimates for comparison only: `diagnose` does not remove frames or create output streams.
+Exclusions are accumulated as the selectors make their decisions. PCM TrueHD and PCM AC-3 count the actual frames excluded at PlayItem joins; decoder-flag TrueHD counts the actual AUs excluded across the complete trimmed stream. The potential output duration is the MPLS-trimmed duration minus the codec-derived durations of those excluded frames/AUs. Duration is reported as unavailable if the input duration or any excluded frame duration is unknown; no fixed-rate approximation or second boundary-decision pass is used. These are estimates for comparison only: `diagnose` does not remove frames or create output streams.
 
 ## Explicit high-volume modes
 
@@ -35,17 +35,17 @@ Detailed all-frame timing is available only when explicitly requested with `--fu
 
 ## Explicit and inferred TrueHD output clocks
 
-A major-sync restart header supplies an explicit output-timing value. Minor-sync AUs do not carry that field; their effective output clock is inferred from the preceding major-sync value plus decoded sample progression. Compact and full internal-clock diagnostics label each AU as `explicit_restart_header`, `inferred_from_preceding_major_sync`, or `unavailable`. An inferred value is usable for boundary interval comparison when the sample-rate and clock-epoch assumptions are compatible; a missing explicit field on a minor-sync AU is not by itself an unavailable comparison.
+A major-sync restart header supplies an explicit output-timing value. Minor-sync AUs do not carry that field; their effective output clock is inferred from the preceding major-sync value plus decoded sample progression. Compact and full internal-clock diagnostics label each AU as `explicit_restart_header`, `inferred_from_preceding_major_sync`, or `unavailable`. These values are retained as raw timing/provenance evidence only; this diagnostic does not compare output intervals to make a duplicate-time classification.
 
 - `audio-selection.json` remains a legacy whole-stream summary of the PCM reference pass. It is not the all-strategy result; use `frame-matching.json` for independent per-strategy boundary outcomes.
 
 ## Guardrails
 
-- `process` requires an explicit `--frame-matching pcm|output-timing` choice. `diagnose` has no strategy flag: one streaming pass gathers the same trimmed boundary frames and evaluates PCM TrueHD, PCM AC-3, and output-timing TrueHD independently through the same `BoundaryFrameQueue` implementation used by processing. AC-3 output-timing is not applicable.
+- `process` requires an explicit `--frame-matching pcm|output-timing` choice. `diagnose` has no strategy flag: one streaming pass evaluates PCM TrueHD and PCM AC-3 at PlayItem joins and decoder-flag TrueHD for every trimmed AU, using the same `BoundaryFrameQueue` implementation as processing. AC-3 output-timing is not applicable.
 - The diagnostic boundary observer retains only the latest trimmed frame per codec and releases it after the next PlayItem's first trimmed frame has been compared. The report retains compact decision metadata per join, not a playlist-wide frame or PCM store.
-- A PCM or output-interval candidate is not automatically a removal. Each strategy's keep/drop result applies its own sync-safety rule; partial output-interval overlaps are reported but are not exact duplicates.
+- PCM similarity is not automatically a removal: the PCM selector applies its codec-specific safety rules. For decoder-flag TrueHD, `au.decoder_duplicate == true` is the sole duplicate-time candidate signal; `false` and unavailable values are retained. The first trimmed AU is retained because no preceding trimmed AU exists. Major-sync status does not veto removal of a later decoder-identified duplicate.
 - Retained frame metadata and PCM boundary context must remain bounded by PlayItem count, not playlist duration.
-- Selector decision counts must include both kept and dropped decisions. Dropped-frame details are retained for either strategy; output-timing boundary comparisons are additionally retained once per outgoing boundary.
+- Selector decision counts must include both kept and dropped decisions. Dropped-frame details for decoder-flag TrueHD retain the PlayItem, clip, source offset, AU duration, decoder flag, major-sync classification, and raw input/effective-output timing evidence. PCM boundary records retain the raw timing and PTS provenance for their outgoing/incoming frames.
 - The timing scratch file must be streamed and cleaned up after use, including when the optional full CSV is not requested.
 - The default run must not create `audio-source-provenance.jsonl`. Only `process` requires an explicit `--frame-matching pcm|output-timing` value; `diagnose` always evaluates all implemented matchers.
 - A regression test should cover large synthetic frame counts without a playlist-wide frame metadata collection or selected-index list.
