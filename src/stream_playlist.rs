@@ -852,6 +852,26 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn minor_sync_effective_output_clock_is_inferred_from_major_sync_and_wraps() {
+        let mut state = TrueHdOutputClockState::default();
+        let restart = crate::audio_split::TrueHdRestartTiming {
+            presentation_index: 0,
+            block_index: 0,
+            restart_sync_word: 0xf872,
+            output_timing_16: 65_530,
+        };
+        assert_eq!(state.observe(true, &[restart], Some(10)), Some(65_530));
+        assert_eq!(state.observe(false, &[], Some(20)), Some(4));
+        assert_eq!(state.observe(false, &[], Some(5)), Some(24));
+    }
+
+    #[test]
+    fn minor_sync_clock_is_unavailable_without_a_preceding_major_sync() {
+        let mut state = TrueHdOutputClockState::default();
+        assert_eq!(state.observe(false, &[], Some(10)), None);
+    }
+
     fn merge_frame(codec: StreamCodec, item: usize, offset: u64, pts: i64, byte: u8) -> StreamFrame {
         StreamFrame {
             codec,
