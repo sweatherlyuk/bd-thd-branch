@@ -518,14 +518,17 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
     ) -> Result<Vec<FrameSelectionDecision>> {
         ensure!(!self.finished, "cannot feed frames after playlist writer EOF");
         ensure!(self.codec == StreamCodec::TrueHd, "TrueHD AU sent to a non-TrueHD playlist writer");
-        let (item, play_item_index) = self.item_for_provenance(&provenance)?;
+        let (clip_id, connection_condition, play_item_index) = {
+            let (item, play_item_index) = self.item_for_provenance(&provenance)?;
+            (item.clip_id.clone(), item.connection_condition, play_item_index)
+        };
         let effective_output_timing_16 = self.truehd_output_clock_states
             .entry(play_item_index)
             .or_default()
             .observe(au.major_sync, &au.restart_output_timings, au.decoded_samples);
         let mut frame = StreamFrame::from_truehd(
-            au, provenance, play_item_index, item.clip_id.clone(),
-            item.connection_condition, None,
+            au, provenance, play_item_index, clip_id,
+            connection_condition, None,
         )?;
         frame.truehd_effective_output_timing_16 = effective_output_timing_16;
         frame.assign_playlist_pts(&mut self.mapper)?;
