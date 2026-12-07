@@ -1,9 +1,10 @@
 //! Playlist-level TrueHD and AC-3 stream construction.
 //! Strategy estimates are accumulated from the same live selector decisions.
 //!
-//! TrueHD branch selection is based on decoded PCM duplicate detection. Retained
-//! compressed access units are copied unchanged; lossless-check repair and output
-//! validation run before the candidate elementary stream is published.
+//! PCM matching compares decoded audio at PlayItem joins; the TrueHD output-timing
+//! strategy uses the native decoder's duplicate-time flag for every trimmed AU.
+//! Retained compressed access units are copied unchanged; lossless-check repair
+//! and output validation run before the candidate elementary stream is published.
 
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
