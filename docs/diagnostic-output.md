@@ -27,9 +27,15 @@ Detailed all-frame timing is available only when explicitly requested with `--fu
 - The playlist-level `video_frame_count` is the sum of confirmed selected frames and is absent if any PlayItem is incomplete or unconfirmed. The CLI reports the number of timestamp-anchored coded pictures separately when a complete frame count cannot be established.
 - `--decoder-video-validation` optionally invokes FFmpeg for each PlayItem's primary-video PID and counts decoded output frames whose clip-relative presentation timestamps fall in the exact half-open MPLS interval `[IN, OUT)`. The per-PlayItem decoder count and status are stored in `video-timing.json`; the playlist report and CLI show the aggregate count and whether it matches the native parser. This performs an additional source read and decode, so it is opt-in. FFmpeg is not required for normal diagnostics.
 
+## Explicit and inferred TrueHD output clocks
+
+A major-sync restart header supplies an explicit output-timing value. Minor-sync AUs do not carry that field; their effective output clock is inferred from the preceding major-sync value plus decoded sample progression. Compact and full internal-clock diagnostics must label each AU as `explicit_restart_header`, `inferred_from_preceding_major_sync`, or `unavailable`. The inferred value is valid for boundary interval comparison when the sample-rate and clock-epoch assumptions are compatible. A missing explicit field on a minor-sync AU is not itself an unavailable comparison.
+
 ## Guardrails
 
-- The shared streaming selector remains authoritative. TrueHD decisions consume the native decoder's `is_duplicate` flag; AC-3 decisions use the PCM comparison. Diagnostics must consume the shared decisions and must never run an independent keep/drop algorithm.
+- `process` requires one explicit `--frame-matching` strategy and uses that strategy's shared boundary selector for output. `diagnose` does not accept `--frame-matching`: it evaluates PCM/TrueHD, PCM/AC-3, and output-timing/TrueHD independently from the same trimmed boundary-frame evidence gathered during one source traversal. Each pair is evaluated through the same `BoundaryFrameQueue` logic used by processing; no second Blu-ray read or playlist-wide frame collection is permitted.
+- Output-timing is TrueHD-only. AC-3 is reported as not applicable for that strategy. PCM and output-timing candidates remain distinct from actual removals: each evaluation must apply its own safety rule, and diagnostics must report kept/dropped outcomes separately from overlap or similarity evidence.
+- The `frame-matching.json` report is always produced by `diagnose`. It contains compact per-boundary decisions and strategy summaries. Retain only one latest trimmed frame per codec while traversing a PlayItem; after the next PlayItem's first trimmed frame arrives, evaluate the pair and release the prior payload. Retained PCM boundary evidence must scale with join count, not playlist duration.
 - Retained frame metadata and PCM boundary context must remain bounded by PlayItem count, not playlist duration.
 - Selector decision counts must include both kept and dropped decisions, while only dropped-frame details are retained.
 - The timing scratch file must be streamed and cleaned up after use, including when the optional full CSV is not requested.
