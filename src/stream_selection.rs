@@ -516,7 +516,7 @@ impl BoundaryFrameQueue {
                 if let Some(outgoing) = self.pending.take() {
                     // The selected strategy is authoritative for both the
                     // processing writer and its diagnostic observer.
-                    let boundary_condition = matches!(frame.connection_condition, Some(5 | 6));
+                    let boundary_condition = frame.connection_condition == Some(5);
                     let mut output_delta = None;
                     let mut output_overlap = None;
                     let mut output_relation = None;
