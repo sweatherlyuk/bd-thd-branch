@@ -1269,6 +1269,39 @@ mod playlist_diagnostic_capture_tests {
     }
 
     #[test]
+    fn all_matchers_evaluate_the_same_boundary_pair_independently() {
+        let mut outgoing = boundary_test_frame(1, false, 10);
+        let mut incoming = boundary_test_frame(2, false, 20);
+        let pcm = crate::PcmFrame {
+            sample_rate_hz: 48_000,
+            channel_count: 1,
+            samples: vec![0.0, 1.0, 2.0, 3.0],
+        };
+        outgoing.pcm = Some(pcm.clone());
+        incoming.pcm = Some(pcm);
+        outgoing.truehd_effective_output_timing_16 = Some(100);
+        incoming.truehd_effective_output_timing_16 = Some(102);
+
+        let pcm_result = evaluate_matcher_boundary(FrameMatchingStrategy::Pcm, &outgoing, &incoming).unwrap();
+        let timing_result = evaluate_matcher_boundary(FrameMatchingStrategy::OutputTiming, &outgoing, &incoming).unwrap();
+
+        assert_eq!(pcm_result[0].disposition, "dropped");
+        assert_eq!(pcm_result[0].reason, "dropped_outgoing_pcm_duplicate");
+        assert_eq!(timing_result[0].disposition, "kept");
+        assert_eq!(timing_result[1].disposition, "kept");
+        assert_eq!(timing_result[0].output_timing_relation.as_deref(), Some("partial_output_interval_overlap"));
+        assert_eq!(timing_result[0].effective_output_timing_source.as_deref(), Some("inferred_from_preceding_major_sync"));
+
+        let mut ac3_outgoing = outgoing.clone();
+        let mut ac3_incoming = incoming.clone();
+        ac3_outgoing.codec = StreamCodec::Ac3;
+        ac3_incoming.codec = StreamCodec::Ac3;
+        let ac3_result = evaluate_matcher_boundary(FrameMatchingStrategy::Pcm, &ac3_outgoing, &ac3_incoming).unwrap();
+        assert_eq!(ac3_result[0].disposition, "dropped");
+        assert_eq!(ac3_result[0].reason, "dropped_outgoing_pcm_duplicate");
+    }
+
+    #[test]
     fn boundary_capture_starts_at_latest_outgoing_major_sync_and_caps_incoming_to_four_aus() {
         let mut capture = TrueHdBoundaryRawCapture::new(2, 3);
         capture.observe_outgoing_context(&boundary_test_frame(2, false, 1), 0, 0, 100_000, 200, 1_000).unwrap();
