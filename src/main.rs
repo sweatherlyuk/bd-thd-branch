@@ -116,6 +116,20 @@ fn format_stream_length(subticks: Option<i64>) -> String {
     format!("{hours:02}:{minutes:02}:{seconds:02}.{milliseconds:03}")
 }
 
+fn format_count(value: usize) -> String {
+    let digits = value.to_string();
+    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, character) in digits.chars().rev().enumerate() {
+        if index > 0 && index % 3 == 0 { grouped.push(','); }
+        grouped.push(character);
+    }
+    grouped.chars().rev().collect()
+}
+
+fn format_optional_count(value: Option<usize>) -> String {
+    value.map(format_count).unwrap_or_else(|| "N/A".to_owned())
+}
+
 fn main(){ if let Err(error)=run(){ eprintln!("error: {error:#}"); std::process::exit(2); } }
 
 fn run()->Result<()> {
@@ -199,120 +213,117 @@ fn run()->Result<()> {
                 FrameMatchingStrategy::Pcm,&truehd_boundary_capture,
             ).with_context(||format!("diagnosing playlist {}",playlist.display()))?;
             println!("Playlist: {}",playlist.display());
-            println!("PlayItems: {}",report.play_item_count);
-            match report.video_extracted_frame_count {
-                Some(count) => println!("Video frames extracted before MPLS IN/OUT trimming (native parser): {count} (estimated length {})",
-                    format_stream_length(report.video_extracted_duration_90khz_subticks)),
-                None => println!("Video frames extracted before MPLS IN/OUT trimming (native parser): unavailable (picture units are not confirmed as frames; estimated length {})",
-                    format_stream_length(report.video_extracted_duration_90khz_subticks)),
-            }
-            match report.video_frame_count {
-                Some(count) => println!("Video frames retained after MPLS IN/OUT trimming (native parser): {count} (length {})",
-                    format_stream_length(report.video_selected_duration_90khz_subticks)),
-                None => println!("Video frames retained after MPLS IN/OUT trimming (native parser): unavailable (incomplete picture timing); {} timestamp-anchored coded pictures counted (length {})",
-                    report.video_timestamp_anchored_picture_count,
-                    format_stream_length(report.video_selected_duration_90khz_subticks)),
-            }
-            match (report.video_decoder_frame_count, report.video_decoder_validation_status.as_str()) {
-                (Some(count), "match") => println!("FFmpeg decoder cross-check: {count} selected frames (length {}; matches native parser)", format_stream_length(report.video_selected_duration_90khz_subticks)),
-                (Some(count), "mismatch") => println!("WARNING: FFmpeg decoder counted {count} selected frames (length {}); this differs from the native parser count", format_stream_length(report.video_selected_duration_90khz_subticks)),
-                (Some(count), _) => println!("FFmpeg decoder counted {count} selected frames (length {}); native parser count is incomplete", format_stream_length(report.video_selected_duration_90khz_subticks)),
-                (None, "not_requested") => println!("FFmpeg decoder cross-check: not run (use --decoder-video-validation)"),
-                (None, status) => println!("FFmpeg decoder cross-check: unavailable ({status})"),
-            }
-            println!("TrueHD access units extracted before MPLS IN/OUT trimming: {} (length {})",
-                report.truehd_access_unit_count, format_stream_length(report.truehd_extracted_duration_90khz_subticks));
-            println!("TrueHD access units retained after MPLS IN/OUT trimming: {} (length {})",
-                report.truehd_trimmed_access_unit_count, format_stream_length(report.truehd_trimmed_duration_90khz_subticks));
-            println!("AC-3 frames extracted before MPLS IN/OUT trimming: {} (length {})",
-                report.ac3_frame_count, format_stream_length(report.ac3_extracted_duration_90khz_subticks));
-            println!("AC-3 frames retained after MPLS IN/OUT trimming: {} (length {})",
-                report.ac3_trimmed_frame_count, format_stream_length(report.ac3_trimmed_duration_90khz_subticks));
+            println!("PlayItems: {}",format_count(report.play_item_count));
+            println!();
+            println!("STREAM EXTRACTION");
+            println!("=================");
+            println!();
+
+            println!("Video:");
+            println!("  Frames extracted before MPLS IN/OUT trimming: {:>9} (Duration {})",
+                format_optional_count(report.video_extracted_frame_count),
+                format_stream_length(report.video_extracted_duration_90khz_subticks));
+            println!("  Frames retained after MPLS IN/OUT trimming:   {:>9} (Duration {})",
+                format_optional_count(report.video_frame_count),
+                format_stream_length(report.video_selected_duration_90khz_subticks));
+            println!();
+
+            println!("TrueHD:");
+            println!("  Access units extracted before MPLS IN/OUT trimming: {:>9} (Duration {})",
+                format_count(report.truehd_access_unit_count),
+                format_stream_length(report.truehd_extracted_duration_90khz_subticks));
+            println!("  Access units retained after MPLS IN/OUT trimming:   {:>9} (Duration {})",
+                format_count(report.truehd_trimmed_access_unit_count),
+                format_stream_length(report.truehd_trimmed_duration_90khz_subticks));
+            println!();
+
+            println!("AC-3:");
+            println!("  Frames extracted before MPLS IN/OUT trimming: {:>9} (Duration {})",
+                format_count(report.ac3_frame_count),
+                format_stream_length(report.ac3_extracted_duration_90khz_subticks));
+            println!("  Frames retained after MPLS IN/OUT trimming:   {:>9} (Duration {})",
+                format_count(report.ac3_trimmed_frame_count),
+                format_stream_length(report.ac3_trimmed_duration_90khz_subticks));
+            println!();
+            println!("FRAME MATCHING RESULTS");
+            println!("======================");
+            println!();
+
             let matching = &report.frame_matching_diagnostics;
-            println!("Frame matching diagnostics (one shared source pass):");
-            println!("  PCM / TrueHD: {} comparisons; {} duplicates identified; {} no duplicate identified",
-                matching.pcm_truehd.boundary_comparisons,
-                matching.pcm_truehd.duplicate_candidates,
-                matching.pcm_truehd.no_duplicate_identified);
-            println!("  PCM / AC-3: {} comparisons; {} duplicates identified; {} no duplicate identified",
-                matching.pcm_ac3.boundary_comparisons,
-                matching.pcm_ac3.duplicate_candidates,
-                matching.pcm_ac3.no_duplicate_identified);
-            println!("  Output timing / TrueHD: {} AUs examined; {} decoder flags true; {} excluded after safety checks; {} retained by safety checks; {} retained because the flag was false; {} retained because the flag was unavailable",
-                matching.output_timing_truehd.aus_examined,
-                matching.output_timing_truehd.decoder_flag_true,
-                matching.output_timing_truehd.excluded_after_safety_checks,
-                matching.output_timing_truehd.retained_for_safety_checks,
-                matching.output_timing_truehd.retained_flag_false,
-                matching.output_timing_truehd.retained_flag_unavailable);
-            println!("  Output timing / AC-3: not applicable (native duplicate-time flag is TrueHD-specific)");
-            println!("Frame-matching detail report: {}", report.frame_matching_json);
-            println!("TrueHD extractor/parse/decode errors: {}/{}/{}",
-                report.truehd_extractor_errors,report.truehd_parse_errors,report.truehd_decode_errors);
-            println!("TrueHD extractor error details: {}", report.truehd_extractor_error_json);
-            let prefix_bytes: usize = report.pusi_prefix_play_items.iter()
-                .map(|row| row.leading_unanchored_bytes).sum();
-            let prefix_aus: usize = report.pusi_prefix_play_items.iter()
-                .map(|row| row.truehd_access_units_overlapping_prefix).sum();
-            let prefix_bytes_before_first_au: usize = report.pusi_prefix_play_items.iter()
-                .filter_map(|row| row.prefix_bytes_before_first_truehd_au).sum();
-            println!("Leading unanchored PUSI=0 payload (no active PES): {} bytes across {} PlayItems; {} TrueHD AUs overlap those prefixes; {} prefix bytes precede the first complete AU",
-                prefix_bytes,
-                report.pusi_prefix_play_items.iter()
-                    .filter(|row| row.leading_unanchored_bytes > 0).count(),
-                prefix_aus,
-                prefix_bytes_before_first_au);
+            println!("PCM duplicate detection");
+            println!("-----------------------");
+            println!("  {:<35} {}", "TrueHD comparisons made:", format_count(matching.pcm_truehd.boundary_comparisons));
+            println!("  {:<35} {}", "TrueHD duplicate AUs identified:", format_count(matching.pcm_truehd.duplicate_candidates));
+            println!("  {:<35} {}", "AC-3 comparisons made:", format_count(matching.pcm_ac3.boundary_comparisons));
+            println!();
+            println!("  {:<35} {}", "AC-3 duplicate frames identified:", format_count(matching.pcm_ac3.duplicate_candidates));
+            println!("  {:<35} {} (Duration {})", "TrueHD AUs retained after duplicate removal:",
+                format_count(report.pcm_truehd_output.output_frame_count),
+                format_stream_length(report.pcm_truehd_output.output_duration_90khz_subticks));
+            println!("  {:<35} {} (Duration {})", "AC-3 frames retained after duplicate removal:",
+                format_count(report.pcm_ac3_output.output_frame_count),
+                format_stream_length(report.pcm_ac3_output.output_duration_90khz_subticks));
+            println!();
+            println!("Output_timing comparison");
+            println!("------------------------");
+            println!("  {:<35} {}", "TrueHD comparisons made:", format_count(matching.output_timing_truehd.aus_examined));
+            println!("  {:<35} {}", "TrueHD duplicate AUs identified:", format_count(matching.output_timing_truehd.excluded_after_safety_checks));
+            println!("  {:<35} {}", "AC-3 comparisons made:", "N/A (native duplicate-time flag is TrueHD-specific)");
+            println!("  {:<35} {}", "AC-3 duplicate frames identified:", "N/A (native duplicate-time flag is TrueHD-specific)");
+            println!();
+            println!("  {:<35} {} (Duration {})", "TrueHD AUs retained after duplicate removal:",
+                format_count(report.output_timing_truehd_output.output_frame_count),
+                format_stream_length(report.output_timing_truehd_output.output_duration_90khz_subticks));
+            println!("  {:<35} {}", "AC-3 frames retained after duplicate removal:",
+                "N/A (native duplicate-time flag is TrueHD-specific)");
+            println!();
+            println!();
+            println!("EXTRACTION AND BOUNDARY DIAGNOSTICS");
+            println!("==================================");
+            println!();
+            println!("TrueHD extractor / parser / decoder errors: {} / {} / {}",
+                format_count(report.truehd_extractor_errors),
+                format_count(report.truehd_parse_errors),
+                format_count(report.truehd_decode_errors));
+            println!("TrueHD frames crossing PlayItem / M2TS boundaries: {} / {}",
+                format_count(report.truehd_frame_provenance.frames_crossing_play_item_boundaries),
+                format_count(report.truehd_frame_provenance.frames_crossing_physical_m2ts_boundaries));
+            println!("AC-3 frames crossing PlayItem / M2TS boundaries: {} / {}",
+                format_count(report.ac3_frame_provenance.frames_crossing_play_item_boundaries),
+                format_count(report.ac3_frame_provenance.frames_crossing_physical_m2ts_boundaries));
             let continued_pes_bytes: usize = report.pusi_prefix_play_items.iter()
                 .map(|row| row.pes_started_in_previous_play_item_payload_bytes).sum();
-            let continued_pes_packets: usize = report.pusi_prefix_play_items.iter()
-                .map(|row| row.pes_started_in_previous_play_item_payload_packets).sum();
-            println!("PES payload continued from an earlier PlayItem: {} bytes in {} TS payload packets",
-                continued_pes_bytes, continued_pes_packets);
-            println!("Frames crossing PlayItem / physical M2TS boundaries (TrueHD): {} / {}",
-                report.truehd_frame_provenance.frames_crossing_play_item_boundaries,
-                report.truehd_frame_provenance.frames_crossing_physical_m2ts_boundaries);
-            println!("Frames crossing PlayItem / physical M2TS boundaries (AC-3): {} / {}",
-                report.ac3_frame_provenance.frames_crossing_play_item_boundaries,
-                report.ac3_frame_provenance.frames_crossing_physical_m2ts_boundaries);
-            match report.video_frame_count {
-                Some(count) => println!("Final video stream size: {count} frames (length {})",
-                    format_stream_length(report.video_selected_duration_90khz_subticks)),
-                None => println!("Final video stream size: unavailable (length {})",
-                    format_stream_length(report.video_selected_duration_90khz_subticks)),
-            }
-            println!("Potential output after PCM / TrueHD matching:");
-            println!("  Access units: {} ({} would be excluded)",
-                report.pcm_truehd_output.output_frame_count,
-                report.pcm_truehd_output.excluded_frame_count);
-            println!("  Duration: {}", format_stream_length(report.pcm_truehd_output.output_duration_90khz_subticks));
-            println!("Potential output after output-timing / TrueHD matching:");
-            println!("  Access units: {} ({} would be excluded)",
-                report.output_timing_truehd_output.output_frame_count,
-                report.output_timing_truehd_output.excluded_frame_count);
-            println!("  Duration: {}", format_stream_length(report.output_timing_truehd_output.output_duration_90khz_subticks));
-            println!("Potential output after PCM / AC-3 matching:");
-            println!("  Frames: {} ({} would be excluded)",
-                report.pcm_ac3_output.output_frame_count,
-                report.pcm_ac3_output.excluded_frame_count);
-            println!("  Duration: {}", format_stream_length(report.pcm_ac3_output.output_duration_90khz_subticks));
-            println!("Timing reports: {}",output_dir.display());
-            println!("PUSI/PES continuation: {}, {}",report.pusi_prefix_json,report.pusi_prefix_csv);
-            println!("Frame provenance: {}",report.frame_provenance_json);
-            println!("Video: {}, {}",report.video_timing_json,report.video_timing_boundaries_csv);
-            println!("Audio timing summary: {}",report.audio_timing_json);
-            if !report.audio_timing_csv.is_empty() { println!("Full audio timing CSV: {}",report.audio_timing_csv); }
-            println!("TrueHD branch: {}, {}",report.truehd_branch_timing_json,report.truehd_branch_timing_csv);
-            if include_truehd_internal_timing {
-                println!("TrueHD internal clocks: {}, {}, {}",report.truehd_internal_timing_json,report.truehd_internal_timing_csv,report.truehd_internal_boundaries_csv);
-                if full_truehd_internal_timing { println!("Full per-AU TrueHD internal timing enabled."); }
+            println!("PES continuation from earlier PlayItem: {} bytes", format_count(continued_pes_bytes));
+            let unanchored_prefix_bytes: usize = report.pusi_prefix_play_items.iter()
+                .map(|row| row.leading_unanchored_bytes).sum();
+            println!("Unanchored PUSI prefix: {} bytes", format_count(unanchored_prefix_bytes));
+            println!();
+            println!("DETAILED REPORTS");
+            println!("================");
+            println!();
+            println!("Frame matching:           {}", report.frame_matching_json);
+            println!("Audio timing:             {}", report.audio_timing_json);
+            println!("Video timing:             {}", report.video_timing_json);
+            println!("TrueHD branch timing:     {}", report.truehd_branch_timing_json);
+            if report.truehd_internal_timing_json.is_empty() {
+                println!("TrueHD internal timing:   N/A (not requested)");
             } else {
-                println!("TrueHD internal-clock reports: omitted (use --truehd-internal-timing or --full-truehd-internal-timing).");
+                println!("TrueHD internal timing:   {}", report.truehd_internal_timing_json);
             }
-            if !full_audio_timing { println!("Full audio timing CSV: omitted (use --full-audio-timing)."); }
-            println!("TrueHD PCM boundaries: {}",report.truehd_pcm_boundary_json);
-            if !report.ac3_pcm_boundary_json.is_empty() { println!("AC-3 PCM boundaries: {}",report.ac3_pcm_boundary_json); }
-            if !report.ac3_branch_timing_json.is_empty() { println!("AC-3 branch timing: {}, {}",report.ac3_branch_timing_json,report.ac3_branch_timing_csv); }
-            println!("A/V boundaries: {}",report.av_boundaries_json);
+            println!("TrueHD PCM boundaries:    {}", report.truehd_pcm_boundary_json);
+            if report.ac3_branch_timing_json.is_empty() {
+                println!("AC-3 branch timing:       N/A");
+            } else {
+                println!("AC-3 branch timing:       {}", report.ac3_branch_timing_json);
+            }
+            if report.ac3_pcm_boundary_json.is_empty() {
+                println!("AC-3 PCM boundaries:      N/A");
+            } else {
+                println!("AC-3 PCM boundaries:      {}", report.ac3_pcm_boundary_json);
+            }
+            println!("A/V boundaries:           {}", report.av_boundaries_json);
+            println!();
+            println!("Additional diagnostic files: {}/",output_dir.display());
         }
     }
     Ok(())
