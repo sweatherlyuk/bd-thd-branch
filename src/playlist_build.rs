@@ -1173,6 +1173,15 @@ impl PlaylistDiagnosticCapture {
         ensure!(self.output_timing_truehd_summary.excluded_after_safety_checks
             == self.output_timing_truehd_exclusions.excluded_frame_count,
             "decoder duplicate selector exclusion count does not match its output estimate accumulator");
+        ensure!(self.output_timing_truehd_summary.decoder_flag_true
+            == self.output_timing_truehd_summary.excluded_after_safety_checks
+                + self.output_timing_truehd_summary.retained_for_safety_checks,
+            "TrueHD decoder-flag-true AUs are not fully accounted for");
+        ensure!(self.output_timing_truehd_summary.aus_examined
+            == self.output_timing_truehd_summary.decoder_flag_true
+                + self.output_timing_truehd_summary.retained_flag_false
+                + self.output_timing_truehd_summary.retained_flag_unavailable,
+            "TrueHD decoder duplicate summary does not account for every examined AU");
         ensure!(
             self.truehd_frame_provenance.frame_payload_bytes == self.truehd_frame_provenance.source_span_bytes,
             "TrueHD frame provenance accounted {} payload bytes but {} source-span bytes",
