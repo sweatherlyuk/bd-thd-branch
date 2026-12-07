@@ -53,7 +53,7 @@ fn estimate_matcher_output(
         StreamCodec::TrueHd => "truehd",
         StreamCodec::Ac3 => "ac3",
     };
-    let mut dropped = HashMap::<(usize, u64), i64>::new();
+    let mut dropped = HashMap::<(usize, u64), Option<i64>>::new();
     for boundary in diagnostics.boundaries.iter().filter(|boundary| boundary.codec == codec_name) {
         let decisions = if output_timing {
             boundary.output_timing.as_deref()
@@ -68,8 +68,7 @@ fn estimate_matcher_output(
                 1 => boundary.incoming_play_item_index,
                 _ => anyhow::bail!("matcher boundary contains more than two frame decisions"),
             };
-            let duration = decision.duration_90khz_subticks
-                .context("matcher dropped-frame decision has no duration")?;
+            let duration = decision.duration_90khz_subticks;
             if let Some(previous) = dropped.insert((play_item_index, decision.source_offset), duration) {
                 ensure!(previous == duration,
                     "matcher reported conflicting durations for PlayItem {play_item_index} frame at source offset {}",
@@ -85,7 +84,7 @@ fn estimate_matcher_output(
         .and_then(|duration| i64::try_from(duration).ok())
         .and_then(|total| {
             let excluded_duration = dropped.values().try_fold(0i64, |sum, duration|
-                crate::stream_playlist::checked_accumulate_duration(sum, *duration)
+                crate::stream_playlist::checked_accumulate_duration(sum, (*duration)?)
             )?;
             crate::stream_playlist::checked_remove_duration(total, excluded_duration)
         });
@@ -4641,8 +4640,10 @@ mod frame_matcher_output_estimate_tests {
             ..FrameMatchingDiagnostics::default()
         };
 
-        assert!(estimate_matcher_output(
+        let estimate = estimate_matcher_output(
             10, Some(1_000), &diagnostics, StreamCodec::TrueHd, false,
-        ).is_err());
+        ).unwrap();
+        assert_eq!(estimate.output_frame_count, 9);
+        assert_eq!(estimate.output_duration_90khz_subticks, None);
     }
 }
