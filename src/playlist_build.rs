@@ -39,6 +39,64 @@ fn output_duration_after_duplicate_removal(
     crate::stream_playlist::checked_remove_duration(trimmed_duration, dropped_duration)
 }
 
+/// Estimate a strategy's hypothetical output from its independent boundary decisions.
+/// A boundary AU can be observed at two adjacent joins, so dropped frames are
+/// deduplicated by (PlayItem, source offset) before counts and durations are summed.
+fn estimate_matcher_output(
+    input_frame_count: usize,
+    input_duration: Option<i128>,
+    diagnostics: &FrameMatchingDiagnostics,
+    codec: StreamCodec,
+    output_timing: bool,
+) -> Result<FrameMatcherOutputEstimate> {
+    let codec_name = match codec {
+        StreamCodec::TrueHd => "truehd",
+        StreamCodec::Ac3 => "ac3",
+    };
+    let mut dropped = HashMap::<(usize, u64), i64>::new();
+    for boundary in diagnostics.boundaries.iter().filter(|boundary| boundary.codec == codec_name) {
+        let decisions = if output_timing {
+            boundary.output_timing.as_deref()
+        } else {
+            Some(boundary.pcm.as_slice())
+        };
+        let Some(decisions) = decisions else { continue; };
+        for (index, decision) in decisions.iter().enumerate() {
+            if decision.disposition != "dropped" { continue; }
+            let play_item_index = match index {
+                0 => boundary.outgoing_play_item_index,
+                1 => boundary.incoming_play_item_index,
+                _ => anyhow::bail!("matcher boundary contains more than two frame decisions"),
+            };
+            let duration = decision.duration_90khz_subticks
+                .context("matcher dropped-frame decision has no duration")?;
+            if let Some(previous) = dropped.insert((play_item_index, decision.source_offset), duration) {
+                ensure!(previous == duration,
+                    "matcher reported conflicting durations for PlayItem {play_item_index} frame at source offset {}",
+                    decision.source_offset);
+            }
+        }
+    }
+
+    let excluded_frame_count = dropped.len();
+    let output_frame_count = input_frame_count.checked_sub(excluded_frame_count)
+        .context("matcher dropped-frame count exceeds the MPLS-trimmed input frame count")?;
+    let output_duration_90khz_subticks = input_duration
+        .and_then(|duration| i64::try_from(duration).ok())
+        .and_then(|total| {
+            let excluded_duration = dropped.values().try_fold(0i64, |sum, duration|
+                crate::stream_playlist::checked_accumulate_duration(sum, *duration)
+            )?;
+            crate::stream_playlist::checked_remove_duration(total, excluded_duration)
+        });
+
+    Ok(FrameMatcherOutputEstimate {
+        excluded_frame_count,
+        output_frame_count,
+        output_duration_90khz_subticks,
+    })
+}
+
 /// Apply decisions from PlaylistStreamWriter to the compact legacy diagnostic
 /// timeline. This does not re-run PCM matching: source offset + PlayItem index
 /// identify the exact frame that the authoritative selector kept or dropped.
@@ -1151,6 +1209,7 @@ fn evaluate_matcher_boundary(
     }
     Ok(decisions.into_iter().map(|decision| MatcherFrameDecision {
         source_offset: decision.source_offset,
+        duration_90khz_subticks: decision.duration_90khz_subticks,
         disposition: match decision.disposition {
             FrameDisposition::Kept => "kept".to_owned(),
             FrameDisposition::Dropped => "dropped".to_owned(),
@@ -3295,6 +3354,7 @@ pub struct PlayItemTrueHdExtractorErrorDiagnostic {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MatcherFrameDecision {
     pub source_offset: u64,
+    pub duration_90khz_subticks: Option<i64>,
     pub disposition: String,
     pub reason: String,
     pub major_sync: Option<bool>,
@@ -3304,6 +3364,16 @@ pub struct MatcherFrameDecision {
     pub effective_output_timing_16: Option<u16>,
     pub effective_output_timing_source: Option<String>,
     pub pcm_available: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct FrameMatcherOutputEstimate {
+    /// Number of distinct trimmed frames this strategy would exclude.
+    pub excluded_frame_count: usize,
+    /// Number of frames that would remain after this strategy's decisions.
+    pub output_frame_count: usize,
+    /// Sum of retained frame durations; unavailable if any required duration is unknown.
+    pub output_duration_90khz_subticks: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -3345,6 +3415,9 @@ pub struct PlaylistTimingReport {
     pub frame_matching_strategy: String,
     pub frame_matching_diagnostics: FrameMatchingDiagnostics,
     pub frame_matching_json: String,
+    pub pcm_truehd_output: FrameMatcherOutputEstimate,
+    pub output_timing_truehd_output: FrameMatcherOutputEstimate,
+    pub pcm_ac3_output: FrameMatcherOutputEstimate,
     pub output_timing_boundary_count: usize,
     pub output_timing_overlap_boundary_count: usize,
     pub output_timing_exact_duplicate_boundary_count: usize,
@@ -4068,11 +4141,27 @@ pub fn build_playlist_timing_diagnostics_with_strategy_and_boundary_captures(
     let av_timing_json_path = output_dir.join("av-boundaries.json");
     crate::write_json(&av_timing, &av_timing_json_path)?;
 
+    let pcm_truehd_output = estimate_matcher_output(
+        truehd_trimmed_access_unit_count, truehd_trimmed_duration,
+        &frame_matching_diagnostics, StreamCodec::TrueHd, false,
+    )?;
+    let output_timing_truehd_output = estimate_matcher_output(
+        truehd_trimmed_access_unit_count, truehd_trimmed_duration,
+        &frame_matching_diagnostics, StreamCodec::TrueHd, true,
+    )?;
+    let pcm_ac3_output = estimate_matcher_output(
+        ac3_trimmed_frame_count, ac3_trimmed_duration,
+        &frame_matching_diagnostics, StreamCodec::Ac3, false,
+    )?;
+
     Ok(PlaylistTimingReport {
         play_item_count: scan.items.len(),
         frame_matching_strategy: "all".to_owned(),
         frame_matching_diagnostics: frame_matching_diagnostics.clone(),
         frame_matching_json: frame_matching_json_path.display().to_string(),
+        pcm_truehd_output,
+        output_timing_truehd_output,
+        pcm_ac3_output,
         output_timing_boundary_count: frame_matching_diagnostics.output_timing_truehd.boundary_comparisons,
         output_timing_overlap_boundary_count: frame_matching_diagnostics.output_timing_truehd.partial_overlaps
             + frame_matching_diagnostics.output_timing_truehd.duplicate_candidates,
