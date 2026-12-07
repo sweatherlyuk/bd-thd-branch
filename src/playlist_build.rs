@@ -3734,23 +3734,30 @@ pub fn build_playlist_timing_diagnostics_with_strategy_and_boundary_captures(
     write_truehd_branch_timing_csv(&truehd_branch_timing, &truehd_branch_timing_csv_path)?;
 
     let truehd_pcm_boundary_json_path = output_dir.join("truehd-pcm-boundary.json");
-    crate::write_json(&serde_json::json!({
-        "note": "PCM was decoded in source-clip AU order with TrueHD decoder state carried through each clip. For every playlist join, this report includes the complete decoded PCM sample matrices for the final two timeline AUs of the outgoing PlayItem and initial two timeline AUs of the incoming PlayItem, regardless of whether branch selection retained or dropped them. Each AU includes source/timing identity and selected_for_output. The 16-slot matrices are sample-major in decoder channel order and are not speaker-remapped. AUs are intentionally repeated when they participate in adjacent joins. This is a waveform diagnostic, not a perceptual or player-level pass/fail oracle.",
-        "connections": &truehd_pcm_boundary
-    }), &truehd_pcm_boundary_json_path)?;
-
     let ac3_pcm_boundary_json_path = output_dir.join("ac3-pcm-boundary.json");
-    if let Some(boundaries) = &ac3_pcm_boundary {
-        crate::write_json(&serde_json::json!({
-            "note": "AC-3 boundary frames are decoded independently with a fresh native decoder for each frame, so comparisons measure frame-coded PCM without preceding-frame overlap history. The duplicate test uses the same relative RMS < 0.001 and Pearson correlation > 0.999 thresholds as TrueHD. On a match the outgoing frame is dropped and the incoming frame retained. The report includes the final two outgoing and first two incoming frames with source offsets, timestamps, selection state, decode errors, and decoded PCM in planar WAV/SMPTE channel order.",
-            "duplicate_ac3_frames_removed": duplicate_ac3_frames_removed,
-            "connections": boundaries
-        }), &ac3_pcm_boundary_json_path)?;
-    }
-
     let ac3_branch_timing_json_path = output_dir.join("ac3-branch-timing.json");
     let ac3_branch_timing_csv_path = output_dir.join("ac3-branch-timing.csv");
-    if let Some(diagnostics) = &ac3_branch_timing {
+    if frame_matching_strategy == FrameMatchingStrategy::Pcm {
+        crate::write_json(&serde_json::json!({
+            "note": "PCM was decoded in source-clip AU order with TrueHD decoder state carried through each clip. For every playlist join, this report includes the complete decoded PCM sample matrices for the final two timeline AUs of the outgoing PlayItem and initial two timeline AUs of the incoming PlayItem, regardless of whether branch selection retained or dropped them. Each AU includes source/timing identity and selected_for_output. The 16-slot matrices are sample-major in decoder channel order and are not speaker-remapped. AUs are intentionally repeated when they participate in adjacent joins. This is a waveform diagnostic, not a perceptual or player-level pass/fail oracle.",
+            "connections": &truehd_pcm_boundary
+        }), &truehd_pcm_boundary_json_path)?;
+        if let Some(boundaries) = &ac3_pcm_boundary {
+            crate::write_json(&serde_json::json!({
+                "note": "AC-3 boundary frames are decoded independently with a fresh native decoder for each frame, so comparisons measure frame-coded PCM without preceding-frame overlap history. The duplicate test uses the same relative RMS < 0.001 and Pearson correlation > 0.999 thresholds as TrueHD. On a match the outgoing frame is dropped and the incoming frame retained. The report includes the final two outgoing and first two incoming frames with source offsets, timestamps, selection state, decode errors, and decoded PCM in planar WAV/SMPTE channel order.",
+                "duplicate_ac3_frames_removed": duplicate_ac3_frames_removed,
+                "connections": boundaries
+            }), &ac3_pcm_boundary_json_path)?;
+        }
+    } else {
+        remove_optional_report_if_present(&truehd_pcm_boundary_json_path)?;
+        remove_optional_report_if_present(&ac3_pcm_boundary_json_path)?;
+        remove_optional_report_if_present(&ac3_branch_timing_json_path)?;
+        remove_optional_report_if_present(&ac3_branch_timing_csv_path)?;
+    }
+
+    if frame_matching_strategy == FrameMatchingStrategy::Pcm {
+        if let Some(diagnostics) = &ac3_branch_timing {
         crate::write_json(&serde_json::json!({
             "note": "AC-3 frame timing at each adjacent PlayItem connection. A_m and B_n are raw offsets from the MPLS OUT/IN boundaries; outgoing_excess is duration minus A_m. These are diagnostic values only and do not drive PCM duplicate selection.",
             "timing_definitions": {
@@ -3761,7 +3768,8 @@ pub fn build_playlist_timing_diagnostics_with_strategy_and_boundary_captures(
             },
             "connections": diagnostics
         }), &ac3_branch_timing_json_path)?;
-        write_ac3_branch_timing_csv(diagnostics, &ac3_branch_timing_csv_path)?;
+            write_ac3_branch_timing_csv(diagnostics, &ac3_branch_timing_csv_path)?;
+        }
     }
 
     let av_timing = crate::av_timing::build(
@@ -3824,9 +3832,9 @@ pub fn build_playlist_timing_diagnostics_with_strategy_and_boundary_captures(
         ac3_frame_count,
         duplicate_truehd_aus_removed,
         duplicate_ac3_frames_removed,
-        ac3_pcm_boundary_json: ac3_plan.as_ref().map(|_| ac3_pcm_boundary_json_path.display().to_string()).unwrap_or_default(),
-        ac3_branch_timing_json: ac3_plan.as_ref().map(|_| ac3_branch_timing_json_path.display().to_string()).unwrap_or_default(),
-        ac3_branch_timing_csv: ac3_plan.as_ref().map(|_| ac3_branch_timing_csv_path.display().to_string()).unwrap_or_default(),
+        ac3_pcm_boundary_json: if frame_matching_strategy == FrameMatchingStrategy::Pcm && ac3_plan.is_some() { ac3_pcm_boundary_json_path.display().to_string() } else { String::new() },
+        ac3_branch_timing_json: if frame_matching_strategy == FrameMatchingStrategy::Pcm && ac3_plan.is_some() { ac3_branch_timing_json_path.display().to_string() } else { String::new() },
+        ac3_branch_timing_csv: if frame_matching_strategy == FrameMatchingStrategy::Pcm && ac3_plan.is_some() { ac3_branch_timing_csv_path.display().to_string() } else { String::new() },
         truehd_extractor_errors,
         truehd_extractor_error_json: truehd_extractor_error_json_path.display().to_string(),
         truehd_extractor_error_events,
@@ -3867,7 +3875,7 @@ pub fn build_playlist_timing_diagnostics_with_strategy_and_boundary_captures(
         audio_selection_json: audio_selection_json_path.display().to_string(),
         truehd_branch_timing_json: truehd_branch_timing_json_path.display().to_string(),
         truehd_branch_timing_csv: truehd_branch_timing_csv_path.display().to_string(),
-        truehd_pcm_boundary_json: truehd_pcm_boundary_json_path.display().to_string(),
+        truehd_pcm_boundary_json: if frame_matching_strategy == FrameMatchingStrategy::Pcm { truehd_pcm_boundary_json_path.display().to_string() } else { String::new() },
         truehd_internal_timing_json: if include_truehd_internal_timing { truehd_internal_timing_json_path.display().to_string() } else { String::new() },
         truehd_internal_timing_csv: if include_truehd_internal_timing { truehd_internal_timing_csv_path.display().to_string() } else { String::new() },
         truehd_internal_boundaries_csv: if include_truehd_internal_timing { truehd_internal_boundaries_csv_path.display().to_string() } else { String::new() },
