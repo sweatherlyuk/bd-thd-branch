@@ -94,6 +94,21 @@ fn apply_stream_selection_decisions(
 
 
 
+/// Write one JSONL record to the full TrueHD internal-timing scratch spool.
+/// The returned length includes the terminating LF byte.
+fn write_truehd_internal_timing_spool_record<W: Write>(
+    writer: &mut W,
+    range: &crate::audio_split::TrueHdRange,
+) -> Result<usize> {
+    let encoded = serde_json::to_vec(range)
+        .context("serializing streamed TrueHD internal-timing metadata")?;
+    writer.write_all(&encoded)
+        .context("writing streamed TrueHD internal-timing metadata")?;
+    writer.write_all(b"\n")
+        .context("terminating streamed TrueHD internal-timing metadata row")?;
+    Ok(encoded.len() + 1)
+}
+
 fn retain_first_last_two<T>(frames: &mut Vec<T>, frame_index: usize, frame: T) {
     if frame_index < 2 { frames.push(frame); }
     else { if frames.len() == 4 { frames.remove(2); } frames.push(frame); }
@@ -796,14 +811,9 @@ impl PlaylistDiagnosticCapture {
                     ..crate::audio_split::TrueHdRange::default()
                 };
                 if let Some(writer) = self.truehd_internal_timing_writer.as_mut() {
-                    let encoded = serde_json::to_vec(&range)
-                        .context("serializing streamed TrueHD internal-timing metadata")?;
-                    writer.write_all(&encoded)
-                        .context("writing streamed TrueHD internal-timing metadata")?;
-                    writer.write_all(b"\n")
-                        .context("terminating streamed TrueHD internal-timing metadata row")?;
+                    let record_len = write_truehd_internal_timing_spool_record(writer, &range)?;
                     let start = self.truehd_internal_spool_offset;
-                    let end = start.checked_add(encoded.len() as u64 + 1)
+                    let end = start.checked_add(record_len as u64)
                         .context("TrueHD internal-timing scratch offset overflow")?;
                     if let Some((_, item_end)) = &mut self.truehd_internal_item_ranges[item_index] {
                         *item_end = end;
