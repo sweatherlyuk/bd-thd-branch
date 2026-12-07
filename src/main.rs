@@ -220,19 +220,19 @@ fn run()->Result<()> {
             println!();
 
             println!("Video:");
-            println!("  Frames extracted before MPLS IN/OUT trimming: {:>9} (Duration {})",
+            println!("  Frames extracted before MPLS IN/OUT trimming: {} (Duration {})",
                 format_optional_count(report.video_extracted_frame_count),
                 format_stream_length(report.video_extracted_duration_90khz_subticks));
-            println!("  Frames retained after MPLS IN/OUT trimming:   {:>9} (Duration {})",
+            println!("  Frames retained after MPLS IN/OUT trimming:   {} (Duration {})",
                 format_optional_count(report.video_frame_count),
                 format_stream_length(report.video_selected_duration_90khz_subticks));
             println!();
 
             println!("TrueHD:");
-            println!("  Access units extracted before MPLS IN/OUT trimming: {:>9} (Duration {})",
+            println!("  Access units extracted before MPLS IN/OUT trimming: {} (Duration {})",
                 format_count(report.truehd_access_unit_count),
                 format_stream_length(report.truehd_extracted_duration_90khz_subticks));
-            println!("  Access units retained after MPLS IN/OUT trimming:   {:>9} (Duration {})",
+            println!("  Access units retained after MPLS IN/OUT trimming:   {} (Duration {})",
                 format_count(report.truehd_trimmed_access_unit_count),
                 format_stream_length(report.truehd_trimmed_duration_90khz_subticks));
             println!();
@@ -252,7 +252,7 @@ fn run()->Result<()> {
             let matching = &report.frame_matching_diagnostics;
             println!("PCM duplicate detection");
             println!("-----------------------");
-            println!("  {:<35} {}", "TrueHD comparisons made:", format_count(matching.pcm_truehd.boundary_comparisons));
+            println!("  {:<34} {}", "TrueHD comparisons made:", format_count(matching.pcm_truehd.boundary_comparisons));
             println!("  {:<35} {}", "TrueHD duplicate AUs identified:", format_count(matching.pcm_truehd.duplicate_candidates));
             println!("  {:<35} {}", "AC-3 comparisons made:", format_count(matching.pcm_ac3.boundary_comparisons));
             println!();
