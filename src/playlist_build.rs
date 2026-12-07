@@ -15,7 +15,7 @@ use crate::{
     DiscScanReport, DiscPlayItemReport, PlaylistFrameSelectionPlan, PlayItemFrameSelection,
     ConnectionPlanEntry, PTS_SUBTICKS_PER_TICK, PlaylistStreamPlan,
     PlaylistStreamSourceItem, PlayItemTiming, PlaylistFrameObserver,
-    FrameSelectionDecision, FrameDisposition, StreamCodec, StreamFrame,
+    FrameSelectionDecision, FrameDisposition, FrameMatchingStrategy, StreamCodec, StreamFrame,
 };
 
 
@@ -1991,6 +1991,10 @@ pub struct PlaylistBuildReport {
     pub interleaved_output: Option<String>,
     pub duplicate_truehd_aus_removed: usize,
     pub duplicate_ac3_frames_removed: usize,
+    pub output_timing_boundary_count: usize,
+    pub output_timing_overlap_boundary_count: usize,
+    pub output_timing_exact_duplicate_boundary_count: usize,
+    pub output_timing_disjoint_boundary_count: usize,
     pub truehd_assembly: AssembledTrackReport,
     pub ac3_assembly: Option<AssembledTrackReport>,
     pub truehd_inspection_performed: bool,
@@ -2736,6 +2740,20 @@ pub fn build_playlist_candidates(
     audio_layout: &str,
     skip_output_file_validation: bool,
 ) -> Result<PlaylistBuildReport> {
+    build_playlist_candidates_with_strategy(
+        disc_root, playlist, output_dir, audio_layout, skip_output_file_validation,
+        FrameMatchingStrategy::Pcm,
+    )
+}
+
+pub fn build_playlist_candidates_with_strategy(
+    disc_root: &Path,
+    playlist: &Path,
+    output_dir: &Path,
+    audio_layout: &str,
+    skip_output_file_validation: bool,
+    frame_matching_strategy: FrameMatchingStrategy,
+) -> Result<PlaylistBuildReport> {
     ensure!(matches!(audio_layout, "separate" | "interleaved" | "both"),
         "invalid audio layout {audio_layout:?}; expected separate, interleaved, or both");
     let scan = scan_disc_folder(disc_root, playlist)?;
@@ -2743,8 +2761,9 @@ pub fn build_playlist_candidates(
         .with_context(|| format!("creating output directory {}", output_dir.display()))?;
     cleanup_stale_work_directories(output_dir)?;
 
-    let write_separate = matches!(audio_layout, "separate" | "both");
-    let write_interleaved = matches!(audio_layout, "interleaved" | "both");
+    let output_timing_only = frame_matching_strategy == FrameMatchingStrategy::OutputTiming;
+    let write_separate = output_timing_only || matches!(audio_layout, "separate" | "both");
+    let write_interleaved = !output_timing_only && matches!(audio_layout, "interleaved" | "both");
     let play_item_count = scan.items.len();
     let stream_items = scan.items.iter().map(|item| {
         ensure!(item.stream_exists, "PlayItem {} references missing M2TS {}",
@@ -2766,7 +2785,7 @@ pub fn build_playlist_candidates(
             video_coding_type: None,
         })
     }).collect::<Result<Vec<_>>>()?;
-    let stream_plan = PlaylistStreamPlan::new(stream_items)
+    let stream_plan = PlaylistStreamPlan::new_with_strategy(stream_items, frame_matching_strategy)
         .context("constructing playlist-wide streaming plan")?;
 
     // Observe the selected primary-video PID in the same transport traversal as
@@ -2896,9 +2915,14 @@ pub fn build_playlist_candidates(
     let ac3_counts = &stream_report.ac3_writer.per_play_item_frame_counts;
     ensure!(ac3_counts.len() == play_item_count,
         "streamed AC-3 writer did not report every PlayItem");
-    let ac3_presence = ac3_counts.first().is_some_and(|count| *count > 0);
-    ensure!(ac3_counts.iter().all(|count| (*count > 0) == ac3_presence),
-        "AC-3 core presence differs between PlayItems; refusing to assemble an incomplete playlist AC-3 track");
+    let ac3_presence = if output_timing_only {
+        false
+    } else {
+        let present = ac3_counts.first().is_some_and(|count| *count > 0);
+        ensure!(ac3_counts.iter().all(|count| (*count > 0) == present),
+            "AC-3 core presence differs between PlayItems; refusing to assemble an incomplete playlist AC-3 track");
+        present
+    };
     let (ac3_assembly_report, ac3_crc_valid) = if ac3_presence {
         (Some(assembled_report_from_stream(
             &stream_report.ac3_writer, play_item_count, "AC-3",
@@ -3005,7 +3029,7 @@ pub fn build_playlist_candidates(
 
     Ok(PlaylistBuildReport {
         disc_scan: scan,
-        audio_layout: audio_layout.to_string(),
+        audio_layout: if output_timing_only { "truehd-only".to_string() } else { audio_layout.to_string() },
         truehd_output,
         ac3_output,
         interleaved_output,
@@ -3015,6 +3039,10 @@ pub fn build_playlist_candidates(
         } else {
             0
         },
+        output_timing_boundary_count: stream_report.truehd_writer.output_timing_boundary_count,
+        output_timing_overlap_boundary_count: stream_report.truehd_writer.output_timing_overlap_boundary_count,
+        output_timing_exact_duplicate_boundary_count: stream_report.truehd_writer.output_timing_exact_duplicate_boundary_count,
+        output_timing_disjoint_boundary_count: stream_report.truehd_writer.output_timing_disjoint_boundary_count,
         truehd_assembly: truehd_assembly_report,
         ac3_assembly: ac3_assembly_report,
         truehd_inspection_performed: truehd_validation.is_some(),
@@ -3036,7 +3064,11 @@ pub fn build_playlist_candidates(
         final_truehd_duration_90khz_subticks: stream_report.truehd_writer.selected_duration_90khz_subticks,
         final_ac3_frame_count: ac3_presence.then_some(stream_report.ac3_writer.selected_frame_count),
         final_ac3_duration_90khz_subticks: ac3_presence.then_some(stream_report.ac3_writer.selected_duration_90khz_subticks).flatten(),
-        warning: "TrueHD and AC-3 selection removes only confirmed PCM-matching boundary duplicates. Retained compressed frame/AU bytes and embedded timing fields are not retimed. AC-3 boundary PCM is decoded with a fresh decoder per frame; reference-disc and player interoperability have not yet been validated.".to_string(),
+        warning: if output_timing_only {
+            "WARNING: --frame-matching output-timing produces a TrueHD-only elementary stream. The requested --audio-layout is ignored and no AC-3 output is generated. Only exact same-output-interval boundary pairs are candidates; partial overlaps and unsafe major-sync combinations are retained.".to_string()
+        } else {
+            "PCM matching is applied independently to TrueHD and AC-3 boundary pairs. Retained compressed frame/AU bytes and embedded timing fields are not retimed. AC-3 boundary PCM is decoded with a fresh decoder per frame; reference-disc and player interoperability have not yet been validated.".to_string()
+        },
     })
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
