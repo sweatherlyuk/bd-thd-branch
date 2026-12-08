@@ -1381,7 +1381,7 @@ impl PlaylistDiagnosticCapture {
                 ] {
                     let [before, after] = self.mpls_trim_counts[index].for_codec(codec);
                     ensure!(input == before + after + retained,
-                        "{} PlayItem {} MPLS trim accounting mismatch: input={input}, before_in={before}, after_out={after}, retained={retained}", item.index);
+                        "{} PlayItem {} MPLS trim accounting mismatch: input={input}, before_in={before}, after_out={after}, retained={retained}", stream, item.index);
                     writeln!(writer, "SUMMARY,{},{},{},all_frames,,,,,,,,,{},{},{},{}",
                         stream, item.index, csv_field(&item.clip_id), before, after, retained, input)
                         .context("writing audio MPLS trimming summary")?;
