@@ -163,6 +163,21 @@ fn write_truehd_internal_timing_spool_record<W: Write>(
     Ok(encoded.len() + 1)
 }
 
+/// Explicitly close and remove the full-report scratch spool once it has been
+/// consumed. NamedTempFile also cleans up on drop; close makes successful-run
+/// cleanup immediate and reports filesystem errors instead of silently
+/// leaving a large diagnostic artifact behind.
+fn close_truehd_internal_timing_spool(
+    spool: Option<tempfile::NamedTempFile>,
+) -> Result<()> {
+    if let Some(spool) = spool {
+        let path = spool.path().to_path_buf();
+        spool.close()
+            .with_context(|| format!("removing TrueHD internal-timing scratch file {}", path.display()))?;
+    }
+    Ok(())
+}
+
 fn retain_first_last_two<T>(frames: &mut Vec<T>, frame_index: usize, frame: T) {
     if frame_index < 2 { frames.push(frame); }
     else { if frames.len() == 4 { frames.remove(2); } frames.push(frame); }
@@ -4503,6 +4518,10 @@ pub fn build_playlist_timing_diagnostics_with_strategy_and_boundary_captures(
         }
         writer.finish(&truehd_plan, &truehd_timelines)?;
     }
+    // The full-report spool can be hundreds of megabytes. Remove it as soon as
+    // report generation has consumed it, rather than retaining it until the
+    // end of this long diagnostics function.
+    close_truehd_internal_timing_spool(truehd_internal_timing_spool)?;
 
     let ac3_pcm_boundary = ac3_plan.as_ref().map(|plan|
         build_ac3_pcm_boundary_diagnostics(&ac3_timelines, plan, &ac3_pcm_edges)
@@ -4963,6 +4982,18 @@ mod streamed_audio_timing_tests {
 #[cfg(test)]
 mod truehd_internal_timing_spool_tests {
     use super::*;
+
+    #[test]
+    fn full_report_spool_is_removed_when_closed() {
+        let directory = tempfile::tempdir().unwrap();
+        let spool = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
+        let path = spool.path().to_path_buf();
+        assert!(path.exists());
+
+        close_truehd_internal_timing_spool(Some(spool)).unwrap();
+
+        assert!(!path.exists(), "scratch spool should be removed immediately");
+    }
 
     #[test]
     fn spool_records_are_separate_newline_terminated_json_lines() {
