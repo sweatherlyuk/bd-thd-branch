@@ -457,7 +457,7 @@ impl BoundaryCaptureRawCapture {
         let output = output_dir.join(format!("boundary-capture-{:03}-to-{:03}.zip",
             self.outgoing_play_item, self.incoming_play_item));
         let metadata = serde_json::json!({
-            "schema_version": 2,
+            "schema_version": 3,
             "description": "Codec-independent frame-aligned boundary capture from the authoritative playlist diagnostic pipeline",
             "playlist": playlist_path.display().to_string(),
             "outgoing": {
@@ -483,11 +483,11 @@ impl BoundaryCaptureRawCapture {
                     "payload_bytes": self.playlist_start.bytes.len(),
                     "payload_file": "playlist-start-before-in.frames"
                 },
-                "end_after_out": {
+                "end_out_tail_and_after_out": {
                     "included": self.incoming_play_item == self.total_play_items,
                     "frame_count": self.playlist_end.frames.len(),
                     "payload_bytes": self.playlist_end.bytes.len(),
-                    "payload_file": "playlist-end-after-out.frames",
+                    "payload_file": "playlist-end-out-tail-and-after-out.frames",
                     "in_window_tail_frames_per_codec": BOUNDARY_CAPTURE_PLAYLIST_END_FRAMES_PER_CODEC
                 }
             },
@@ -509,7 +509,7 @@ impl BoundaryCaptureRawCapture {
             "outgoing": self.outgoing.frames,
             "incoming": self.incoming.frames,
             "playlist_start_before_in": self.playlist_start.frames,
-            "playlist_end_after_out": self.playlist_end.frames
+            "playlist_end_out_tail_and_after_out": self.playlist_end.frames
         });
         let mut entries = vec![
             ("capture.json", serde_json::to_vec_pretty(&metadata)?),
@@ -521,7 +521,7 @@ impl BoundaryCaptureRawCapture {
             entries.push(("playlist-start-before-in.frames", self.playlist_start.bytes));
         }
         if self.incoming_play_item == self.total_play_items {
-            entries.push(("playlist-end-after-out.frames", self.playlist_end.bytes));
+            entries.push(("playlist-end-out-tail-and-after-out.frames", self.playlist_end.bytes));
         }
         crate::fragment_extract::write_zip(&output, entries)?;
         Ok(output)
