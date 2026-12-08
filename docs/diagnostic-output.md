@@ -1,6 +1,6 @@
 # Diagnostic output
 
-Diagnostics must scale with the number of PlayItems and meaningful boundary/error events, not with the number of transport packets or audio access units in the playlist. This is an observability requirement only: it must not change frame extraction, PTS reconstruction, trimming, or the authoritative selector's decisions.
+Diagnostics must scale with the number of PlayItems and meaningful boundary/error events, not with the number of transport packets or audio access units in the playlist. Diagnostic observers must not make independent selection decisions: processing and diagnostics share the same playlist-global frame eligibility and authoritative selector decisions.
 
 ## Default diagnostic output
 
@@ -16,9 +16,9 @@ Diagnostics must scale with the number of PlayItems and meaningful boundary/erro
 
 ## Per-strategy potential output estimates
 
-The default `diagnose` console summary reports a separate hypothetical output count and duration for each implemented matcher: PCM TrueHD, decoder-flag TrueHD, and PCM AC-3. Each estimate starts from the corresponding stream after MPLS PlayItem IN/OUT trimming. It subtracts only AUs/frames actually marked `dropped` by that strategy's shared selector; a decoder-flagged first AU retained because it has no preceding trimmed AU is not subtracted.
+The default `diagnose` console summary reports a separate hypothetical output count and duration for each implemented matcher: PCM TrueHD, decoder-flag TrueHD, and PCM AC-3. Each estimate starts from the corresponding stream after playlist-global MPLS interval trimming. A compressed frame is eligible when its half-open presentation interval `[PTS, PTS + duration)` overlaps any valid PlayItem interval after mapping into concatenated playlist time. Consequently, incoming pre-IN frames can be retained when they fill the preceding PlayItem's timeline, and a frame that straddles the first IN or final OUT remains eligible. A frame is trimmed only when its complete interval is outside the playlist's valid presentation intervals. It subtracts only AUs/frames actually marked `dropped` by that strategy's shared selector; a decoder-flagged first AU retained because it has no preceding eligible AU is not subtracted.
 
-Exclusions are accumulated as the selectors make their decisions. PCM TrueHD and PCM AC-3 count the actual frames excluded at PlayItem joins; decoder-flag TrueHD counts the actual AUs excluded across the complete trimmed stream. The potential output duration is the MPLS-trimmed duration minus the codec-derived durations of those excluded frames/AUs. Duration is reported as unavailable if the input duration or any excluded frame duration is unknown; no fixed-rate approximation or second boundary-decision pass is used. These are estimates for comparison only: `diagnose` does not remove frames or create output streams.
+Exclusions are accumulated as the selectors make their decisions. PCM TrueHD and PCM AC-3 count the actual frames excluded at PlayItem joins; decoder-flag TrueHD counts the actual AUs excluded across the complete playlist-eligible stream. The potential output duration is the MPLS-trimmed duration minus the codec-derived durations of those excluded frames/AUs. Duration is reported as unavailable if the input duration or any excluded frame duration is unknown; no fixed-rate approximation or second boundary-decision pass is used. These are estimates for comparison only: `diagnose` does not remove frames or create output streams.
 
 ## Explicit high-volume modes
 
