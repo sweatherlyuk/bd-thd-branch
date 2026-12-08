@@ -178,8 +178,8 @@ struct PlaylistDiagnosticItemCapture {
 
 impl PlaylistDiagnosticItemCapture {
     /// Return a codec-local index that advances only for frames delivered after
-    /// MPLS IN/OUT trimming. Candidate frames outside the PlayItem window must
-    /// never consume one of the first-two PCM boundary slots.
+    /// playlist-global MPLS interval trimming. Candidates wholly outside the
+    /// playlist timeline must never consume one of the first-two PCM edge slots.
     fn next_trimmed_frame_index(&mut self, codec: StreamCodec) -> usize {
         let counter = match codec {
             StreamCodec::TrueHd => &mut self.truehd_trimmed_frames,
