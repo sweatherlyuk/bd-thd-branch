@@ -4,6 +4,8 @@ Reconstruct playlist-level TrueHD and AC-3 audio from an explicitly selected pla
 
 The tool does not decrypt discs or circumvent DRM. It preserves compressed audio payloads and uses an explicitly selected frame-matching strategy for processing. Diagnostics evaluate all implemented strategies in one source traversal. Retained TrueHD output is integrity-checked and repaired when required.
 
+**Core correctness rule:** audio frames are trimmed against their complete presentation intervals on the concatenated playlist timeline, not merely by comparing a frame's clip-local start PTS with its source PlayItem's IN/OUT. This preserves incoming preroll that fills the preceding PlayItem's timeline and complete frames that straddle the playlist's first IN or final OUT. Timeline eligibility is separate from duplicate detection. See [Playlist timeline and frame eligibility](docs/playlist-timeline-and-frame-eligibility.md) for the normative rule, rationale, implementation pointers and regression requirements.
+
 ## Commands
 
 ### Process audio
