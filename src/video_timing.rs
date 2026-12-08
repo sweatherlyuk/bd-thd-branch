@@ -745,13 +745,13 @@ fn probe_clip_reader<R: Read>(
                     if let Ok(pts_subticks) = i64::try_from(i128::from(raw_pts) * 1_568) {
                         timeline.push(pts_subticks);
                         let selected_pts = unwrap_near(pts_subticks, input);
-                        let reason = if selected_pts < input {
-                            mpls_before_in += 1; "before_in"
+                        if selected_pts < input {
+                            mpls_before_in += 1;
                         } else if selected_pts >= output {
-                            mpls_after_out += 1; "after_out"
+                            mpls_after_out += 1;
                         } else {
-                            mpls_retained += 1; "retained"
-                        };
+                            mpls_retained += 1;
+                        }
                         mpls_input += 1;
                     }
                 }
@@ -777,13 +777,13 @@ fn probe_clip_reader<R: Read>(
                 if let Ok(pts_subticks) = i64::try_from(i128::from(raw_pts) * 1_568) {
                     timeline.push(pts_subticks);
                     let selected_pts = unwrap_near(pts_subticks, input);
-                    let reason = if selected_pts < input {
-                        mpls_before_in += 1; "before_in"
+                    if selected_pts < input {
+                        mpls_before_in += 1;
                     } else if selected_pts >= output {
-                        mpls_after_out += 1; "after_out"
+                        mpls_after_out += 1;
                     } else {
-                        mpls_retained += 1; "retained"
-                    };
+                        mpls_retained += 1;
+                    }
                     mpls_input += 1;
                 }
             }
