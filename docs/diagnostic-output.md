@@ -14,6 +14,20 @@ Diagnostics must scale with the number of PlayItems and meaningful boundary/erro
 - Keep parser/extractor failures and incomplete-tail evidence in the dedicated bounded error report.
 - Use the branch-timing and PCM-boundary reports for the small before/after windows around seamless joins. Raw TrueHD input/output clock values remain diagnostic evidence; they do not form a second duplicate-time comparison. `process --frame-matching output-timing` remains TrueHD-only and does not generate AC-3 matching reports.
 
+## Per-PlayItem audio counts in audio-timing.json
+
+Each codec/PlayItem record in `audio-timing.json` exposes three counts so playlist eligibility is not confused with duplicate removal:
+
+- `playlist_eligible_access_unit_count`: complete AUs/frames remaining after playlist-global MPLS interval trimming, before duplicate selection.
+- `post_duplicate_access_unit_count`: AUs/frames remaining after the selected duplicate-matching strategy.
+- `duplicate_removed_access_unit_count`: AUs/frames actually excluded by that strategy.
+
+The counts reconcile as:
+
+`playlist_eligible_access_unit_count = post_duplicate_access_unit_count + duplicate_removed_access_unit_count`
+
+The first count corresponds to the pre-duplicate playlist-eligible timeline; the latter two describe the selector result. These are per-PlayItem counts and should be summed by codec for playlist totals.
+
 ## Per-strategy potential output estimates
 
 The default `diagnose` console summary reports a separate hypothetical output count and duration for each implemented matcher: PCM TrueHD, decoder-flag TrueHD, and PCM AC-3. Each estimate starts from the corresponding stream after playlist-global MPLS interval trimming. A compressed frame is eligible when its half-open presentation interval `[PTS, PTS + duration)` overlaps any valid PlayItem interval after mapping into concatenated playlist time. Consequently, incoming pre-IN frames can be retained when they fill the preceding PlayItem's timeline, and a frame that straddles the first IN or final OUT remains eligible. A frame is trimmed only when its complete interval is outside the playlist's valid presentation intervals. It subtracts only AUs/frames actually marked `dropped` by that strategy's shared selector; a decoder-flagged first AU retained because it has no preceding eligible AU is not subtracted.
