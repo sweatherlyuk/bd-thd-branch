@@ -674,13 +674,11 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
         // Without a known duration we cannot prove that a frame beginning before
         // the playlist start is wholly outside it. Retain it rather than make an
         // unsafe trim; a frame beginning at/after final OUT is certainly outside.
-        let first_start = self.playlist_windows.first()
-            .context("playlist has no presentation windows")?.0;
         let last_end = self.playlist_windows.last()
             .context("playlist has no presentation windows")?.1;
-        Ok(pts < first_start
-            || self.playlist_windows.iter().any(|(start, end)| pts >= *start && pts < *end)
-            || pts < last_end)
+        // The mapper constructs adjacent, gapless playlist intervals. Without
+        // a duration, every start before final OUT is conservatively retained.
+        Ok(pts < last_end)
     }
 
     fn finish_window(&mut self) -> Result<Vec<FrameSelectionDecision>> {
