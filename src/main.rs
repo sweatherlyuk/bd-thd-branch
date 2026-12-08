@@ -116,23 +116,25 @@ fn format_stream_length(subticks: Option<i64>) -> String {
     format!("{hours:02}:{minutes:02}:{seconds:02}.{milliseconds:03}")
 }
 
-/// Compare accumulated codec-derived audio duration with the matching video stage.
-/// The sign is determined from exact subticks; only the displayed difference is rounded to ms.
-fn format_duration_comparison(audio_subticks: Option<i64>, video_subticks: Option<i64>) -> String {
+/// Convert a codec-derived duration to the same nearest-millisecond value shown in stdout.
+fn rounded_duration_millis(subticks: i64) -> i128 {
     const SUBTICKS_PER_SECOND: i128 = 90_000 * 1_568;
+    (i128::from(subticks) * 1_000 + SUBTICKS_PER_SECOND / 2) / SUBTICKS_PER_SECOND
+}
+
+/// Compare the displayed audio and video durations, not their hidden sub-millisecond remainders.
+fn format_duration_comparison(audio_subticks: Option<i64>, video_subticks: Option<i64>) -> String {
     let (Some(audio), Some(video)) = (audio_subticks, video_subticks) else {
         return "video duration comparison unavailable".to_owned();
     };
-    let difference = i128::from(audio) - i128::from(video);
-    if difference == 0 {
+    let difference_millis = rounded_duration_millis(audio) - rounded_duration_millis(video);
+    if difference_millis == 0 {
         return "matches video duration".to_owned();
     }
-    let milliseconds = (difference.abs() * 1_000 + SUBTICKS_PER_SECOND / 2)
-        / SUBTICKS_PER_SECOND;
-    if difference > 0 {
-        format!("overruns video duration by {milliseconds}ms")
+    if difference_millis > 0 {
+        format!("overruns video duration by {difference_millis}ms")
     } else {
-        format!("underruns video duration by {milliseconds}ms")
+        format!("underruns video duration by {}ms", difference_millis.abs())
     }
 }
 
@@ -405,13 +407,25 @@ mod tests {
     }
 
     #[test]
-    fn audio_duration_comparison_reports_overrun_underrun_and_match() {
-        const MS: i64 = 90 * 1_568;
-        let video = 1_000 * MS;
+    fn audio_duration_comparison_uses_the_displayed_millisecond_values() {
+        const TENTH_MS: i64 = 9 * 1_568;
+        let video = 7_216 * TENTH_MS; // 721.6ms is displayed as 722ms.
+        let audio = 7_694 * TENTH_MS; // 769.4ms is displayed as 769ms.
         assert_eq!(
-            super::format_duration_comparison(Some(video + 47 * MS), Some(video)),
+            super::format_duration_comparison(Some(audio), Some(video)),
             "overruns video duration by 47ms",
         );
+
+        // Hidden sub-millisecond remainders differ, but both durations display as 722ms.
+        let audio = 7_224 * TENTH_MS; // 722.4ms
+        let video = 7_221 * TENTH_MS; // 722.1ms
+        assert_eq!(
+            super::format_duration_comparison(Some(audio), Some(video)),
+            "matches video duration",
+        );
+
+        const MS: i64 = 90 * 1_568;
+        let video = 1_000 * MS;
         assert_eq!(
             super::format_duration_comparison(Some(video - 22 * MS), Some(video)),
             "underruns video duration by 22ms",
