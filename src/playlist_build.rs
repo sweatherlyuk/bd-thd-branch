@@ -1825,14 +1825,20 @@ mod playlist_diagnostic_capture_tests {
         let mut final_in_window = boundary_test_frame(2, false, 9);
         final_in_window.codec = StreamCodec::TrueHd;
         capture.observe_playlist_edge_context(&final_in_window, 9, 90, 3_135_950, 200, 1_000).unwrap();
+        let mut final_in_window_ac3 = boundary_test_frame(2, false, 10);
+        final_in_window_ac3.codec = StreamCodec::Ac3;
+        capture.observe_playlist_edge_context(&final_in_window_ac3, 10, 100, 3_135_960, 200, 1_000).unwrap();
         let mut final_post_out = boundary_test_frame(2, false, 8);
         final_post_out.codec = StreamCodec::Ac3;
         capture.observe_playlist_edge_context(&final_post_out, 8, 80, 4_000_000, 200, 1_000).unwrap();
         assert_eq!(capture.playlist_start.bytes, vec![7]);
-        assert_eq!(capture.playlist_end.bytes, vec![9, 8]);
+        assert_eq!(capture.playlist_end.bytes, vec![9, 10, 8]);
         assert_eq!(capture.playlist_start.frames[0].region, "playlist_start_before_or_at_in");
         assert_eq!(capture.playlist_end.frames[0].region, "playlist_end_out_tail_context");
-        assert_eq!(capture.playlist_end.frames[1].region, "playlist_end_after_out");
+        assert_eq!(capture.playlist_end.frames[1].region, "playlist_end_out_tail_context");
+        assert_eq!(capture.playlist_end.frames[2].region, "playlist_end_after_out");
+        assert_eq!(capture.playlist_end.frames[0].codec, "truehd");
+        assert_eq!(capture.playlist_end.frames[1].codec, "ac3");
         let tail = &capture.playlist_end.frames[0];
         let out_pts = i128::from(tail.out_time_45khz) * 2 * i128::from(PTS_SUBTICKS_PER_TICK);
         assert!(i128::from(tail.local_pts_90khz_subticks)
