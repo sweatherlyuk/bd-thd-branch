@@ -205,15 +205,15 @@ fn run()->Result<()> {
             let playlist=resolve_playlist_argument(&disc_root,&playlist);
             let report=extract_truehd_fragment(&disc_root,&playlist,play_item,&output)
                 .with_context(||format!("extracting TrueHD fragment for PlayItem {play_item} from {}",playlist.display()))?;
-            println!("Playlist: {}",report.playlist_path);
-            println!("PlayItem: {}",report.play_item);
-            println!("Clip: {}",report.clip_id);
-            println!("Source M2TS: {}",report.source_m2ts);
-            println!("TrueHD PID: 0x{:04x}",report.truehd_pid);
-            println!("Demultiplexed elementary stream: {} bytes across {} PES packets",report.elementary_stream_bytes,report.pes_packet_count);
-            println!("Transport packet size: {} bytes",report.packet_size);
-            println!("Continuity errors: {}; transport errors: {}",report.continuity_errors,report.transport_errors);
-            println!("Fragment archive: {}",report.output_zip);
+            println!("Playlist:  {}",report.playlist_path);
+            println!("PlayItem:  {}",report.play_item);
+            println!("Clip:  {}",report.clip_id);
+            println!("Source M2TS:  {}",report.source_m2ts);
+            println!("TrueHD PID:  0x{:04x}",report.truehd_pid);
+            println!("Demultiplexed elementary stream:  {} bytes across {} PES packets",report.elementary_stream_bytes,report.pes_packet_count);
+            println!("Transport packet size:  {} bytes",report.packet_size);
+            println!("Continuity errors:  {}; transport errors: {}",report.continuity_errors,report.transport_errors);
+            println!("Fragment archive:  {}",report.output_zip);
         }
         Command::Diagnose{disc_root,playlist,output_dir,truehd_internal_timing,full_truehd_internal_timing,full_audio_timing,decoder_video_validation,boundary_capture}=>{
             let playlist=resolve_playlist_argument(&disc_root,&playlist);
@@ -223,39 +223,36 @@ fn run()->Result<()> {
                 full_truehd_internal_timing,full_audio_timing,decoder_video_validation,
                 FrameMatchingStrategy::Pcm,&boundary_capture,
             ).with_context(||format!("diagnosing playlist {}",playlist.display()))?;
-            println!("Playlist: {}",playlist.display());
-            println!("PlayItems: {}",format_count(report.play_item_count));
+            println!("Playlist:  {}",playlist.display());
+            println!("PlayItems:  {}",format_count(report.play_item_count));
             println!();
             println!("STREAM EXTRACTION");
             println!("=================");
             println!();
 
             println!("Video:");
-            println!("  Pictures scanned across selected PlayItem sources: {} (Duration {})",
+            println!("  Pictures scanned across selected PlayItem sources:  {} (Duration {})",
                 format_optional_count(report.video_extracted_frame_count),
                 format_stream_length(report.video_extracted_duration_90khz_subticks));
-            println!("  Playlist-eligible picture candidates:            {} (Duration {})",
+            println!("  Playlist-eligible picture candidates:               {} (Duration {})",
                 format_optional_count(report.video_frame_count),
                 format_stream_length(report.video_selected_duration_90khz_subticks));
-            println!("  Eligibility uses complete picture intervals on the concatenated playlist timeline.");
-            println!("  Counts are per-PlayItem candidates; overlaps are not deduplicated and decode dependencies are not analysed.");
-            println!("  Outside-window pictures are not thereby proven safe to remove from a decodable stream.");
             println!();
 
             println!("TrueHD:");
-            println!("  Access units extracted before MPLS IN/OUT trimming: {} (Duration {})",
+            println!("  Access units extracted before MPLS IN/OUT trimming:  {} (Duration {})",
                 format_count(report.truehd_access_unit_count),
                 format_stream_length(report.truehd_extracted_duration_90khz_subticks));
-            println!("  Access units retained after MPLS IN/OUT trimming:   {} (Duration {})",
+            println!("  Access units retained after MPLS IN/OUT trimming:    {} (Duration {})",
                 format_count(report.truehd_trimmed_access_unit_count),
                 format_stream_length(report.truehd_trimmed_duration_90khz_subticks));
             println!();
 
             println!("AC-3:");
-            println!("  Frames extracted before MPLS IN/OUT trimming: {} (Duration {})",
+            println!("  Frames extracted before MPLS IN/OUT trimming:  {} (Duration {})",
                 format_count(report.ac3_frame_count),
                 format_stream_length(report.ac3_extracted_duration_90khz_subticks));
-            println!("  Frames retained after MPLS IN/OUT trimming:   {} (Duration {})",
+            println!("  Frames retained after MPLS IN/OUT trimming:    {} (Duration {})",
                 format_count(report.ac3_trimmed_frame_count),
                 format_stream_length(report.ac3_trimmed_duration_90khz_subticks));
             println!();
@@ -271,10 +268,10 @@ fn run()->Result<()> {
             println!("  {:<34} {}", "AC-3 comparisons made:", format_count(matching.pcm_ac3.boundary_comparisons));
             println!("  {:<34} {}", "AC-3 duplicate frames identified:", format_count(matching.pcm_ac3.duplicate_candidates));
             println!();
-            println!("  {:<34} {} (Duration {})", "TrueHD AUs retained after duplicate removal:",
+            println!("  {:<46} {} (Duration {})", "TrueHD AUs retained after duplicate removal:",
                 format_count(report.pcm_truehd_output.output_frame_count),
                 format_stream_length(report.pcm_truehd_output.output_duration_90khz_subticks));
-            println!("  {:<34} {} (Duration {})", "AC-3 frames retained after duplicate removal:",
+            println!("  {:<46} {} (Duration {})", "AC-3 frames retained after duplicate removal:",
                 format_count(report.pcm_ac3_output.output_frame_count),
                 format_stream_length(report.pcm_ac3_output.output_duration_90khz_subticks));
             println!();
@@ -285,23 +282,23 @@ fn run()->Result<()> {
             println!("  {:<34} {}", "AC-3 comparisons made:", "N/A (native duplicate-time flag is TrueHD-specific)");
             println!("  {:<34} {}", "AC-3 duplicate frames identified:", "N/A (native duplicate-time flag is TrueHD-specific)");
             println!();
-            println!("  {:<34} {} (Duration {})", "TrueHD AUs retained after duplicate removal:",
+            println!("  {:<46} {} (Duration {})", "TrueHD AUs retained after duplicate removal:",
                 format_count(report.output_timing_truehd_output.output_frame_count),
                 format_stream_length(report.output_timing_truehd_output.output_duration_90khz_subticks));
-            println!("  {:<34} {}", "AC-3 frames retained after duplicate removal:",
+            println!("  {:<46} {}", "AC-3 frames retained after duplicate removal:",
                 "N/A (native duplicate-time flag is TrueHD-specific)");
             println!();
             println!("EXTRACTION AND BOUNDARY DIAGNOSTICS");
             println!("====================================");
             println!();
-            println!("TrueHD extractor / parser / decoder errors: {} / {} / {}",
+            println!("TrueHD extractor / parser / decoder errors:  {} / {} / {}",
                 format_count(report.truehd_extractor_errors),
                 format_count(report.truehd_parse_errors),
                 format_count(report.truehd_decode_errors));
-            println!("TrueHD frames crossing PlayItem / M2TS boundaries: {} / {}",
+            println!("TrueHD frames crossing PlayItem / M2TS boundaries:  {} / {}",
                 format_count(report.truehd_frame_provenance.frames_crossing_play_item_boundaries),
                 format_count(report.truehd_frame_provenance.frames_crossing_physical_m2ts_boundaries));
-            println!("AC-3 frames crossing PlayItem / M2TS boundaries: {} / {}",
+            println!("AC-3 frames crossing PlayItem / M2TS boundaries:  {} / {}",
                 format_count(report.ac3_frame_provenance.frames_crossing_play_item_boundaries),
                 format_count(report.ac3_frame_provenance.frames_crossing_physical_m2ts_boundaries));
             let continued_pes_bytes: usize = report.pusi_prefix_play_items.iter()
@@ -314,29 +311,29 @@ fn run()->Result<()> {
             println!("DETAILED REPORTS");
             println!("================");
             println!();
-            println!("Frame matching:           {}", report.frame_matching_json);
-            println!("Audio timing:             {}", report.audio_timing_json);
-            println!("Video timing:             {}", report.video_timing_json);
-            println!("TrueHD branch timing:     {}", report.truehd_branch_timing_json);
+            println!("Frame matching:          {}", report.frame_matching_json);
+            println!("Audio timing:            {}", report.audio_timing_json);
+            println!("Video timing:            {}", report.video_timing_json);
+            println!("TrueHD branch timing:    {}", report.truehd_branch_timing_json);
             if report.truehd_internal_timing_json.is_empty() {
-                println!("TrueHD internal timing:   N/A (not requested)");
+                println!("TrueHD internal timing:  N/A (not requested)");
             } else {
-                println!("TrueHD internal timing:   {}", report.truehd_internal_timing_json);
+                println!("TrueHD internal timing:  {}", report.truehd_internal_timing_json);
             }
-            println!("TrueHD PCM boundaries:    {}", report.truehd_pcm_boundary_json);
+            println!("TrueHD PCM boundaries:   {}", report.truehd_pcm_boundary_json);
             if report.ac3_branch_timing_json.is_empty() {
-                println!("AC-3 branch timing:       N/A");
+                println!("AC-3 branch timing:      N/A");
             } else {
-                println!("AC-3 branch timing:       {}", report.ac3_branch_timing_json);
+                println!("AC-3 branch timing:      {}", report.ac3_branch_timing_json);
             }
             if report.ac3_pcm_boundary_json.is_empty() {
-                println!("AC-3 PCM boundaries:      N/A");
+                println!("AC-3 PCM boundaries:     N/A");
             } else {
-                println!("AC-3 PCM boundaries:      {}", report.ac3_pcm_boundary_json);
+                println!("AC-3 PCM boundaries:     {}", report.ac3_pcm_boundary_json);
             }
-            println!("A/V boundaries:           {}", report.av_boundaries_json);
+            println!("A/V boundaries:          {}", report.av_boundaries_json);
             println!();
-            println!("Additional diagnostic files: {}", format_diagnostic_directory(&output_dir));
+            println!("Additional diagnostic files:  {}", format_diagnostic_directory(&output_dir));
         }
     }
     Ok(())
