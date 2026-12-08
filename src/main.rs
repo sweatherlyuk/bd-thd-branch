@@ -231,12 +231,15 @@ fn run()->Result<()> {
             println!();
 
             println!("Video:");
-            println!("  Frames extracted before MPLS IN/OUT trimming: {} (Duration {})",
+            println!("  Pictures scanned across selected PlayItem sources: {} (Duration {})",
                 format_optional_count(report.video_extracted_frame_count),
                 format_stream_length(report.video_extracted_duration_90khz_subticks));
-            println!("  Frames retained after MPLS IN/OUT trimming:   {} (Duration {})",
+            println!("  Playlist-eligible picture candidates:            {} (Duration {})",
                 format_optional_count(report.video_frame_count),
                 format_stream_length(report.video_selected_duration_90khz_subticks));
+            println!("  Eligibility uses complete picture intervals on the concatenated playlist timeline.");
+            println!("  Counts are per-PlayItem candidates; overlaps are not deduplicated and decode dependencies are not analysed.");
+            println!("  Outside-window pictures are not thereby proven safe to remove from a decodable stream.");
             println!();
 
             println!("TrueHD:");
