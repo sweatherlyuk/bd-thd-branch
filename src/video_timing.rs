@@ -425,6 +425,7 @@ pub struct VideoPlayItemDiagnostic {
     /// Number of coded pictures with an exact PES PTS anchor mapped inside the playlist window.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selected_timestamp_anchored_access_unit_count: Option<usize>,
+    /// Number of complete picture intervals overlapping the playlist-global presentation window.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selected_picture_count: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -438,7 +439,7 @@ pub struct VideoPlayItemDiagnostic {
     /// Confirmed complete frames whose presentation intervals overlap the playlist timeline.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selected_video_frame_count: Option<usize>,
-    /// Optional independent decoder output-frame count for this exact MPLS interval.
+    /// Optional independent FFmpeg count for this source clip's own [IN, OUT) interval.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decoder_selected_frame_count: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -567,7 +568,8 @@ pub struct VideoTimingReport {
     pub cross_play_item_eligible_picture_count: Option<usize>,
     /// Coded pictures with exact PES PTS anchors inside the playlist timeline.
     pub timestamp_anchored_picture_count: usize,
-    /// Sum of independent decoder output frames, if every PlayItem was decoded successfully.
+    /// Sum of clip-local FFmpeg counts for each source's own [IN, OUT) interval.
+    /// This is not a playlist-global picture eligibility count.
     pub decoder_selected_frame_count: Option<u64>,
     pub decoder_validation_status: String,
     pub play_items: Vec<VideoPlayItemDiagnostic>,
@@ -854,17 +856,6 @@ fn probe_clip_reader<R: Read>(
 
     let timing = crate::native_video::codec_timing(&codec_probe, codec);
     let timeline = timeline.finish();
-    if let Some(writer) = writers.mpls_trimming.as_mut() {
-        writeln!(writer, "SUMMARY,VIDEO,{},{},playlist_global_picture_intervals,{},{},{},{},{},{}",
-            item.index, csv_escape_video(&item.clip_id),
-            timeline.trimmed_before_playlist_start_count,
-            timeline.trimmed_after_playlist_end_count,
-            timeline.selected_picture_count,
-            timeline.timestamped_picture_count,
-            timeline.unknown_duration_retained_count,
-            timeline.cross_play_item_eligible_count)
-            .context("writing playlist-global video interval summary")?;
-    }
     let frame_structure_is_progressive = timing.picture_units_are_frames == Some(true);
     let picture_timing_complete = access_unit_count > 0
         && timeline.timestamped_picture_count as u64 == access_unit_count
@@ -886,6 +877,19 @@ fn probe_clip_reader<R: Read>(
     } else {
         "complete_pes_pts_anchor_per_progressive_picture"
     }.to_owned();
+
+    if let Some(writer) = writers.mpls_trimming.as_mut() {
+        writeln!(writer, "SUMMARY,VIDEO,{},{},playlist_global_picture_intervals,{},{},{},{},{},{},{}",
+            item.index, csv_escape_video(&item.clip_id),
+            if picture_timing_complete { timeline.trimmed_before_playlist_start_count.to_string() } else { String::new() },
+            if picture_timing_complete { timeline.trimmed_after_playlist_end_count.to_string() } else { String::new() },
+            if picture_timing_complete { timeline.selected_picture_count.to_string() } else { String::new() },
+            timeline.timestamped_picture_count,
+            if picture_timing_complete { timeline.unknown_duration_retained_count.to_string() } else { String::new() },
+            if picture_timing_complete { timeline.cross_play_item_eligible_count.to_string() } else { String::new() },
+            picture_timing_complete)
+            .context("writing playlist-global video interval summary")?;
+    }
 
     let frame_rate = if picture_timing_complete { timeline.frame_rate.clone() } else { None };
     let median_interval = if picture_timing_complete { timeline.median_interval_estimate } else { None };
@@ -1053,10 +1057,10 @@ fn diagnostic_for_item(item: &crate::DiscPlayItemReport, pid: u16, probe: &ClipV
         selected_timestamped_video_pes_count: Some(probe.selected_timestamped_pes_count),
         selected_timestamp_anchored_access_unit_count: Some(probe.selected_picture_count),
         selected_picture_count: if probe.picture_timing_complete { Some(probe.selected_picture_count) } else { None },
-        trimmed_before_playlist_start_picture_count: Some(probe.trimmed_before_playlist_start_count),
-        trimmed_after_playlist_end_picture_count: Some(probe.trimmed_after_playlist_end_count),
-        unknown_duration_retained_picture_count: Some(probe.unknown_duration_retained_count),
-        cross_play_item_eligible_picture_count: Some(probe.cross_play_item_eligible_count),
+        trimmed_before_playlist_start_picture_count: probe.picture_timing_complete.then_some(probe.trimmed_before_playlist_start_count),
+        trimmed_after_playlist_end_picture_count: probe.picture_timing_complete.then_some(probe.trimmed_after_playlist_end_count),
+        unknown_duration_retained_picture_count: probe.picture_timing_complete.then_some(probe.unknown_duration_retained_count),
+        cross_play_item_eligible_picture_count: probe.picture_timing_complete.then_some(probe.cross_play_item_eligible_count),
         selected_video_frame_count: if probe.picture_timing_complete { Some(probe.selected_picture_count) } else { None },
         decoder_selected_frame_count: probe.decoder_selected_frame_count,
         decoder_validation_status: probe.decoder_validation_status.clone(),
@@ -1356,7 +1360,7 @@ fn collect_from_packet_channel(
     if let Some(path) = mpls_trimming_csv {
         let file = std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
         let mut writer = std::io::BufWriter::new(file);
-        writeln!(writer, "record_type,stream,play_item_index,clip_id,unit_type,before_playlist_start,after_playlist_end,eligible_candidates,input_total,unknown_duration_retained,cross_play_item_candidates")?;
+        writeln!(writer, "record_type,stream,play_item_index,clip_id,unit_type,before_playlist_start,after_playlist_end,eligible_candidates,input_total,unknown_duration_retained,cross_play_item_candidates,picture_timing_complete")?;
         writers.mpls_trimming = Some(writer);
     }
     if let Some(path) = pes_csv {
