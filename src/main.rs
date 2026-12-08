@@ -170,16 +170,16 @@ fn run()->Result<()> {
         Command::Process{disc_root,playlist,output_dir,audio_layout,frame_matching,skip_output_file_validation}=>{
             let playlist=resolve_playlist_argument(&disc_root,&playlist);
             let strategy=parse_frame_matching_strategy(&frame_matching);
-            println!("Frame matching strategy: {}",frame_matching_label(strategy));
+            println!("Frame matching strategy:  {}",frame_matching_label(strategy));
             if strategy == FrameMatchingStrategy::OutputTiming {
                 println!("WARNING: output-timing matching uses native decoder duplicate-time flags across the trimmed TrueHD stream and produces a TrueHD-only elementary stream. The first trimmed AU is retained; --audio-layout is ignored and no AC-3 or interleaved output will be generated.");
             }
             let report=build_playlist_candidates_with_strategy(
                 &disc_root,&playlist,&output_dir,&audio_layout,skip_output_file_validation,strategy,
             ).with_context(||format!("processing playlist {}",playlist.display()))?;
-            println!("Playlist: {}",playlist.display());
-            println!("PlayItems: {}",report.disc_scan.play_item_count);
-            println!("Audio layout: {}",report.audio_layout);
+            println!("Playlist:  {}",playlist.display());
+            println!("PlayItems:  {}",report.disc_scan.play_item_count);
+            println!("Audio layout:  {}",report.audio_layout);
             match strategy {
                 FrameMatchingStrategy::Pcm => {
                     println!("Removed {} PCM-matching duplicate TrueHD AUs.",report.duplicate_truehd_aus_removed);
@@ -195,16 +195,16 @@ fn run()->Result<()> {
             if let Some(path)=&report.interleaved_output {println!("Interleaved output: {path}");}
             if report.output_file_validation_skipped { println!("TrueHD output validation: skipped by request"); }
             else if report.truehd_inspection_performed {
-                println!("TrueHD parser errors: {}",report.truehd_parse_errors.unwrap_or(0));
-                println!("TrueHD decoder errors: {}",report.truehd_decode_errors.unwrap_or(0));
-                println!("Lossless checks: {} examined; {} mismatches before repair; {} after repair",
+                println!("TrueHD parser errors:  {}",report.truehd_parse_errors.unwrap_or(0));
+                println!("TrueHD decoder errors:  {}",report.truehd_decode_errors.unwrap_or(0));
+                println!("Lossless checks:  {} examined; {} mismatches before repair; {} after repair",
                     report.truehd_lossless_check_count.unwrap_or(0),
                     report.truehd_lossless_check_mismatches_before_repair.unwrap_or(0),
                     report.truehd_lossless_check_mismatch_count.unwrap_or(0));
-                println!("Restart headers repaired: {}",report.truehd_restart_headers_repaired.unwrap_or(0));
+                println!("Restart headers repaired:  {}",report.truehd_restart_headers_repaired.unwrap_or(0));
             }
             if let Some(check)=&report.ac3_decode_check {
-                println!("AC-3 decode validation: {}",check.status);
+                println!("AC-3 decode validation:  {}",check.status);
                 if let Some(detail)=&check.detail {println!("{detail}");}
             }
             match report.final_video_frame_count {
@@ -213,7 +213,7 @@ fn run()->Result<()> {
                 None => println!("Final video stream size: unavailable (length {})",
                     format_stream_length(report.final_video_duration_90khz_subticks)),
             }
-            println!("Final TrueHD size: {} frames (length {}, {})",
+            println!("Final TrueHD size:  {} frames (length {}, {})",
                 report.final_truehd_frame_count,
                 format_stream_length(report.final_truehd_duration_90khz_subticks),
                 format_duration_comparison(
@@ -242,7 +242,7 @@ fn run()->Result<()> {
             println!("TrueHD PID:  0x{:04x}",report.truehd_pid);
             println!("Demultiplexed elementary stream:  {} bytes across {} PES packets",report.elementary_stream_bytes,report.pes_packet_count);
             println!("Transport packet size:  {} bytes",report.packet_size);
-            println!("Continuity errors:  {}; transport errors: {}",report.continuity_errors,report.transport_errors);
+            println!("Continuity errors:  {}; transport errors:  {}",report.continuity_errors,report.transport_errors);
             println!("Fragment archive:  {}",report.output_zip);
         }
         Command::Diagnose{disc_root,playlist,output_dir,truehd_internal_timing,full_truehd_internal_timing,full_audio_timing,decoder_video_validation,boundary_capture}=>{
@@ -361,10 +361,10 @@ fn run()->Result<()> {
                 format_count(report.ac3_frame_provenance.frames_crossing_physical_m2ts_boundaries));
             let continued_pes_bytes: usize = report.pusi_prefix_play_items.iter()
                 .map(|row| row.pes_started_in_previous_play_item_payload_bytes).sum();
-            println!("PES continuation from earlier PlayItem: {} bytes", format_count(continued_pes_bytes));
+            println!("PES continuation from earlier PlayItem:  {} bytes", format_count(continued_pes_bytes));
             let unanchored_prefix_bytes: usize = report.pusi_prefix_play_items.iter()
                 .map(|row| row.leading_unanchored_bytes).sum();
-            println!("Unanchored PUSI prefix: {} bytes", format_count(unanchored_prefix_bytes));
+            println!("Unanchored PUSI prefix:  {} bytes", format_count(unanchored_prefix_bytes));
             println!();
             println!("DETAILED REPORTS");
             println!("================");
