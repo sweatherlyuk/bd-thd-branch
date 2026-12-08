@@ -5050,12 +5050,11 @@ mod frame_matcher_output_estimate_tests {
     use super::*;
 
     #[test]
-    fn median_frame_duration_uses_the_middle_duration_and_requires_complete_coverage() {
-        let odd = BTreeMap::from([(10, 1), (20, 3), (30, 1)]);
-        assert_eq!(median_frame_duration(&odd, 5), Some(20));
-        let even = BTreeMap::from([(10, 1), (20, 1), (30, 1), (40, 1)]);
-        assert_eq!(median_frame_duration(&even, 4), Some(25));
-        assert_eq!(median_frame_duration(&even, 5), None);
+    fn audio_duration_totals_sum_each_codec_derived_frame_duration() {
+        let mixed = BTreeMap::from([(10, 1), (20, 3), (30, 1)]);
+        assert_eq!(sum_frame_durations(&mixed, 5), Some(100));
+        assert_eq!(sum_frame_durations(&mixed, 4), None);
+        assert_eq!(sum_frame_durations(&BTreeMap::new(), 0), Some(0));
     }
 
     #[test]
@@ -5066,37 +5065,37 @@ mod frame_matcher_output_estimate_tests {
     }
 
     #[test]
-    fn frame_count_duration_uses_one_representative_frame_duration() {
+    fn video_frame_count_duration_uses_codec_fixed_duration() {
         assert_eq!(duration_for_frame_count(12, Some(3_000)), Some(36_000));
         assert_eq!(duration_for_frame_count(0, None), Some(0));
         assert_eq!(duration_for_frame_count(1, None), None);
     }
 
     #[test]
-    fn matcher_output_estimate_uses_output_count_times_one_frame_duration() {
+    fn matcher_output_estimate_subtracts_exact_dropped_frame_durations() {
         let exclusions = MatcherExclusionSummary {
             excluded_frame_count: 2,
             excluded_duration_90khz_subticks: Some(150),
         };
-        let estimate = estimate_matcher_output(10, Some(75), &exclusions).unwrap();
+        let estimate = estimate_matcher_output(10, Some(750), &exclusions).unwrap();
         assert_eq!(estimate.excluded_frame_count, 2);
         assert_eq!(estimate.output_frame_count, 8);
         assert_eq!(estimate.output_duration_90khz_subticks, Some(600));
     }
 
     #[test]
-    fn matcher_output_duration_uses_the_representative_duration_not_drop_measurements() {
+    fn matcher_output_duration_is_unavailable_when_any_dropped_duration_is_unknown() {
         let exclusions = MatcherExclusionSummary {
             excluded_frame_count: 1,
             excluded_duration_90khz_subticks: None,
         };
-        let estimate = estimate_matcher_output(10, Some(75), &exclusions).unwrap();
+        let estimate = estimate_matcher_output(10, Some(750), &exclusions).unwrap();
         assert_eq!(estimate.output_frame_count, 9);
-        assert_eq!(estimate.output_duration_90khz_subticks, Some(675));
+        assert_eq!(estimate.output_duration_90khz_subticks, None);
     }
 
     #[test]
-    fn exclusion_accumulator_counts_actual_drops_once_and_uses_representative_duration() {
+    fn exclusion_accumulator_sums_actual_dropped_frame_durations_once() {
         let mut totals = MatcherExclusionAccumulator::new();
         let mut dropped = FrameSelectionDecision {
             codec: StreamCodec::TrueHd,
@@ -5119,7 +5118,7 @@ mod frame_matcher_output_estimate_tests {
         totals.observe(&dropped);
         dropped.disposition = FrameDisposition::Kept;
         totals.observe(&dropped);
-        assert_eq!(totals.report(Some(75)).excluded_frame_count, 1);
-        assert_eq!(totals.report(Some(75)).excluded_duration_90khz_subticks, Some(75));
+        assert_eq!(totals.report().excluded_frame_count, 1);
+        assert_eq!(totals.report().excluded_duration_90khz_subticks, Some(75));
     }
 }
