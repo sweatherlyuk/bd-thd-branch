@@ -4592,7 +4592,7 @@ pub fn build_playlist_timing_diagnostics_with_strategy_and_boundary_captures(
     );
     let audio_timing_json_path = output_dir.join("audio-timing.json");
     crate::write_json(&serde_json::json!({
-        "note": if full_audio_timing { "Per-PlayItem audio timing summaries. The optional companion CSV contains one row per trimmed TrueHD/AC-3 AU." } else { "Per-PlayItem audio timing summaries. The all-frame audio-timing.csv is omitted unless --full-audio-timing is requested." },
+        "note": if full_audio_timing { "Per-PlayItem audio timing summaries. playlist_eligible_access_unit_count is measured after playlist-global MPLS interval trimming and before duplicate selection; post_duplicate_access_unit_count and duplicate_removed_access_unit_count report the selected strategy outcome. The optional companion CSV contains one row per trimmed TrueHD/AC-3 AU." } else { "Per-PlayItem audio timing summaries. playlist_eligible_access_unit_count is measured after playlist-global MPLS interval trimming and before duplicate selection; post_duplicate_access_unit_count and duplicate_removed_access_unit_count report the selected strategy outcome. The all-frame audio-timing.csv is omitted unless --full-audio-timing is requested." },
         "timebase": av_timing.timebase,
         "truehd": av_timing.audio_play_items.iter().filter(|row| row.codec == "TrueHD").collect::<Vec<_>>(),
         "ac3": av_timing.audio_play_items.iter().filter(|row| row.codec == "AC-3").collect::<Vec<_>>()
