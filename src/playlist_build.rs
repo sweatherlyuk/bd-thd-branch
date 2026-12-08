@@ -222,16 +222,20 @@ struct BoundaryCapturePendingFrame {
     in_time_45khz: u64, out_time_45khz: u64,
 }
 struct BoundaryCaptureRawCapture {
-    outgoing_play_item: usize, incoming_play_item: usize, outgoing_started: bool,
-    outgoing: BoundaryCaptureSideCapture, incoming: BoundaryCaptureSideCapture,
+    outgoing_play_item: usize, incoming_play_item: usize, total_play_items: usize,
+    outgoing_started: bool, outgoing: BoundaryCaptureSideCapture,
+    incoming: BoundaryCaptureSideCapture, playlist_start: BoundaryCaptureSideCapture,
+    playlist_end: BoundaryCaptureSideCapture,
     outgoing_ac3_tail: VecDeque<BoundaryCapturePendingFrame>, incoming_post_in_count: [usize; 2],
 }
 impl BoundaryCaptureRawCapture {
-    fn new(outgoing_play_item: usize, incoming_play_item: usize) -> Self {
+    fn new(outgoing_play_item: usize, incoming_play_item: usize, total_play_items: usize) -> Self {
         Self {
-            outgoing_play_item, incoming_play_item, outgoing_started: false,
+            outgoing_play_item, incoming_play_item, total_play_items, outgoing_started: false,
             outgoing: BoundaryCaptureSideCapture::default(),
             incoming: BoundaryCaptureSideCapture::default(),
+            playlist_start: BoundaryCaptureSideCapture::default(),
+            playlist_end: BoundaryCaptureSideCapture::default(),
             outgoing_ac3_tail: VecDeque::new(), incoming_post_in_count: [0; 2],
         }
     }
@@ -359,6 +363,30 @@ impl BoundaryCaptureRawCapture {
         }
         Ok(())
     }
+    /// Also capture the outer playlist edges when this capture set includes
+    /// the first or final internal join. These are distinct from join context.
+    fn observe_playlist_edge_context(
+        &mut self, frame: &StreamFrame, frame_index: usize, local_offset: usize,
+        local_pts: i64, in_time_45khz: u64, out_time_45khz: u64,
+    ) -> Result<()> {
+        let in_pts = i128::from(in_time_45khz) * 2 * i128::from(PTS_SUBTICKS_PER_TICK);
+        let out_pts = i128::from(out_time_45khz) * 2 * i128::from(PTS_SUBTICKS_PER_TICK);
+        let pts = i128::from(local_pts);
+        if self.outgoing_play_item == 1 && frame.play_item_index == 1 && pts <= in_pts {
+            Self::push_frame(&mut self.playlist_start, frame, frame_index, local_offset,
+                local_pts, in_time_45khz, out_time_45khz, "playlist_start_before_or_at_in",
+                MAX_BOUNDARY_CAPTURE_INCOMING_BYTES)?;
+        }
+        if self.incoming_play_item == self.total_play_items
+            && frame.play_item_index == self.total_play_items && pts > out_pts
+        {
+            Self::push_frame(&mut self.playlist_end, frame, frame_index, local_offset,
+                local_pts, in_time_45khz, out_time_45khz, "playlist_end_after_out",
+                MAX_BOUNDARY_CAPTURE_OUTGOING_BYTES)?;
+        }
+        Ok(())
+    }
+
     fn write_archive(mut self, items: &[DiscPlayItemReport], output_dir: &Path, playlist_path: &Path) -> Result<PathBuf> {
         self.flush_outgoing_ac3_tail()?;
         let outgoing = items.get(self.outgoing_play_item - 1).context("outgoing capture PlayItem is unavailable")?;
@@ -385,6 +413,20 @@ impl BoundaryCaptureRawCapture {
                 "pre_in_frames_are_uncapped": true,
                 "post_in_frame_limit_per_codec": BOUNDARY_CAPTURE_INCOMING_POST_IN_FRAMES
             },
+            "playlist_edges": {
+                "start_before_in": {
+                    "included": self.outgoing_play_item == 1,
+                    "frame_count": self.playlist_start.frames.len(),
+                    "payload_bytes": self.playlist_start.bytes.len(),
+                    "payload_file": "playlist-start-before-in.frames"
+                },
+                "end_after_out": {
+                    "included": self.incoming_play_item == self.total_play_items,
+                    "frame_count": self.playlist_end.frames.len(),
+                    "payload_bytes": self.playlist_end.bytes.len(),
+                    "payload_file": "playlist-end-after-out.frames"
+                }
+            },
             "payload_layout": {
                 "outgoing": "outgoing.frames", "incoming": "incoming.frames",
                 "offset_semantics": "payload_offset and payload_length address complete compressed frames in the corresponding side file"
@@ -398,13 +440,25 @@ impl BoundaryCaptureRawCapture {
                 "Capture bytes are diagnostic only and do not participate in frame selection, trimming, or output assembly."
             ]
         });
-        let frames = serde_json::json!({"outgoing": self.outgoing.frames, "incoming": self.incoming.frames});
-        crate::fragment_extract::write_zip(&output, vec![
+        let frames = serde_json::json!({
+            "outgoing": self.outgoing.frames,
+            "incoming": self.incoming.frames,
+            "playlist_start_before_in": self.playlist_start.frames,
+            "playlist_end_after_out": self.playlist_end.frames
+        });
+        let mut entries = vec![
             ("capture.json", serde_json::to_vec_pretty(&metadata)?),
             ("frames.json", serde_json::to_vec_pretty(&frames)?),
             ("outgoing.frames", self.outgoing.bytes),
             ("incoming.frames", self.incoming.bytes),
-        ])?;
+        ];
+        if self.outgoing_play_item == 1 {
+            entries.push(("playlist-start-before-in.frames", self.playlist_start.bytes));
+        }
+        if self.incoming_play_item == self.total_play_items {
+            entries.push(("playlist-end-after-out.frames", self.playlist_end.bytes));
+        }
+        crate::fragment_extract::write_zip(&output, entries)?;
         Ok(output)
     }
 }
@@ -593,7 +647,7 @@ impl PlaylistDiagnosticCapture {
             truehd_internal_spool_offset: 0,
             audio_timing_writer,
             boundary_captures: boundary_capture_outgoing.iter()
-                .map(|&outgoing| BoundaryCaptureRawCapture::new(outgoing, outgoing + 1))
+                .map(|&outgoing| BoundaryCaptureRawCapture::new(outgoing, outgoing + 1, count))
                 .collect(),
         })
     }
@@ -602,7 +656,9 @@ impl PlaylistDiagnosticCapture {
         let total = self.boundary_captures.iter().try_fold(0usize, |total, capture| {
             total.checked_add(capture.outgoing.bytes.len())
                 .and_then(|value| value.checked_add(capture.incoming.bytes.len()))
-                .context("aggregate TrueHD boundary capture byte count overflow")
+                .and_then(|value| value.checked_add(capture.playlist_start.bytes.len()))
+                .and_then(|value| value.checked_add(capture.playlist_end.bytes.len()))
+                .context("aggregate boundary capture byte count overflow")
         })?;
         ensure!(total <= MAX_BOUNDARY_CAPTURE_TOTAL_BYTES,
             "requested boundary captures exceeded the aggregate {} MiB in-memory safety limit; no partial archive set was written",
@@ -916,6 +972,10 @@ impl PlaylistDiagnosticCapture {
                 self.items[item_index].in_time_45khz, self.items[item_index].out_time_45khz,
             )?;
             capture.observe_incoming_context(
+                frame, frame_index, local_offset, local_pts,
+                self.items[item_index].in_time_45khz, self.items[item_index].out_time_45khz,
+            )?;
+            capture.observe_playlist_edge_context(
                 frame, frame_index, local_offset, local_pts,
                 self.items[item_index].in_time_45khz, self.items[item_index].out_time_45khz,
             )?;
@@ -1644,7 +1704,7 @@ mod playlist_diagnostic_capture_tests {
 
     #[test]
     fn boundary_capture_keeps_truehd_restart_context_and_all_incoming_pre_in_frames() {
-        let mut capture = BoundaryCaptureRawCapture::new(2, 3);
+        let mut capture = BoundaryCaptureRawCapture::new(2, 3, 3);
         capture.observe_outgoing_context(&boundary_test_frame(2, false, 1), 0, 0, 100_000, 200, 1_000).unwrap();
         capture.observe_outgoing_context(&boundary_test_frame(2, true, 2), 1, 10, 200_000, 200, 1_000).unwrap();
         capture.observe_outgoing_context(&boundary_test_frame(2, false, 3), 2, 20, 300_000, 200, 1_000).unwrap();
@@ -1664,7 +1724,7 @@ mod playlist_diagnostic_capture_tests {
     }
     #[test]
     fn boundary_capture_records_ac3_pre_in_post_out_and_tail_frames() {
-        let mut capture = BoundaryCaptureRawCapture::new(1, 2);
+        let mut capture = BoundaryCaptureRawCapture::new(1, 2, 2);
         for byte in 1..=25 {
             let mut frame = boundary_test_frame(1, false, byte);
             frame.codec = StreamCodec::Ac3;
@@ -1688,8 +1748,23 @@ mod playlist_diagnostic_capture_tests {
         assert!(capture.incoming.frames.iter().all(|f| f.codec == "ac3"));
     }
     #[test]
+    fn boundary_capture_includes_outer_playlist_in_and_out_edges() {
+        let mut capture = BoundaryCaptureRawCapture::new(1, 2, 2);
+        let mut first_pre_in = boundary_test_frame(1, false, 7);
+        first_pre_in.codec = StreamCodec::Ac3;
+        capture.observe_playlist_edge_context(&first_pre_in, 7, 70, 100, 200, 1_000).unwrap();
+        let mut final_post_out = boundary_test_frame(2, false, 8);
+        final_post_out.codec = StreamCodec::Ac3;
+        capture.observe_playlist_edge_context(&final_post_out, 8, 80, 4_000_000, 200, 1_000).unwrap();
+        assert_eq!(capture.playlist_start.bytes, vec![7]);
+        assert_eq!(capture.playlist_end.bytes, vec![8]);
+        assert_eq!(capture.playlist_start.frames[0].region, "playlist_start_before_or_at_in");
+        assert_eq!(capture.playlist_end.frames[0].region, "playlist_end_after_out");
+    }
+
+    #[test]
     fn boundary_capture_without_truehd_major_sync_still_reports_no_restart_context() {
-        let mut capture = BoundaryCaptureRawCapture::new(1, 2);
+        let mut capture = BoundaryCaptureRawCapture::new(1, 2, 2);
         capture.observe_outgoing_context(&boundary_test_frame(1, false, 1), 0, 0, 0, 0, 1_000).unwrap();
         assert!(!capture.outgoing_started);
         assert!(capture.outgoing.frames.is_empty());
