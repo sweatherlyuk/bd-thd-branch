@@ -62,10 +62,8 @@ impl TrueHdOutputClockState {
 
 struct WindowState {
     play_item_index: usize,
-    start_candidate: Option<StreamFrame>,
-    started: bool,
-    last_eligible: Option<StreamFrame>,
-    ended: bool,
+    /// Number of this item's frames whose presentation intervals overlap the
+    /// concatenated MPLS playlist timeline.
     eligible_count: usize,
     previous_pts: Option<i64>,
 }
@@ -430,11 +428,12 @@ fn record_continuity_interval(
 
 /// A single-codec streaming playlist writer.
 ///
-/// Frames arrive from the live mixed-stream processor in elementary-stream
-/// order. Exact PES-start timestamps are mapped independently for this codec,
-/// then the same frame-window convention as trim_playitem_timeline is applied:
-/// retain the last frame at/before IN through the last frame at/before OUT.
-/// Frames outside that window are still parsed/decoded, but are not emitted.
+/// Frames arrive in elementary-stream order and are mapped into concatenated
+/// playlist time. A frame is temporally eligible when its half-open presentation
+/// interval overlaps any valid PlayItem interval. This deliberately allows an
+/// incoming clip's pre-IN frames to fill the preceding PlayItem's playlist
+/// interval, and allows a frame straddling the final OUT to be retained. A frame
+/// is trimmed only when its complete interval is outside the playlist timeline.
 ///
 /// The writer then applies the bounded adjacent-PlayItem PCM selector and writes
 /// accepted compressed bytes directly to the supplied writer. No frame timeline
@@ -602,10 +601,6 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
             observer.on_frame(&frame)?;
         }
 
-        let item_position = *self.item_positions.get(&frame.play_item_index)
-            .context("streamed frame PlayItem is absent from playlist metadata")?;
-        let (in_pts, out_pts) = self.playlist_windows[item_position];
-
         let mut decisions = Vec::new();
         if self.window.as_ref().is_some_and(|window|
             frame.play_item_index != window.play_item_index
@@ -616,10 +611,6 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
         if self.window.is_none() {
             self.window = Some(WindowState {
                 play_item_index: frame.play_item_index,
-                start_candidate: None,
-                started: false,
-                last_eligible: None,
-                ended: false,
                 eligible_count: 0,
                 previous_pts: None,
             });
@@ -635,81 +626,69 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
         }
         window.previous_pts = Some(pts);
 
-        if !window.ended {
-            if !window.started {
-                if pts <= in_pts {
-                    if let Some(previous) = window.start_candidate.replace(frame) {
-                        if let Some(observer) = self.observer.as_mut() {
-                            observer.on_mpls_trimmed_out(&previous, MplsTrimReason::BeforeIn)?;
-                        }
+        if self.frame_overlaps_playlist_windows(pts, frame.duration_90khz_subticks)? {
+            self.window.as_mut().expect("window exists").eligible_count += 1;
+            decisions.extend(self.queue_frame(frame)?);
+        } else {
+            let first_start = self.playlist_windows.first()
+                .context("playlist has no presentation windows")?.0;
+            let reason = match frame.duration_90khz_subticks {
+                Some(duration) => {
+                    let end = pts.checked_add(duration)
+                        .context("frame presentation interval overflow")?;
+                    if end <= first_start {
+                        MplsTrimReason::BeforeIn
+                    } else {
+                        MplsTrimReason::AfterOut
                     }
-                } else {
-                    window.started = true;
-                    if let Some(candidate) = window.start_candidate.take() {
-                        window.eligible_count += 1;
-                        window.last_eligible = Some(candidate);
-                    }
-                    self.accept_window_frame(frame, out_pts, &mut decisions)?;
                 }
-            } else {
-                self.accept_window_frame(frame, out_pts, &mut decisions)?;
+                None => MplsTrimReason::AfterOut,
+            };
+            if let Some(observer) = self.observer.as_mut() {
+                observer.on_mpls_trimmed_out(&frame, reason)?;
             }
-        } else if let Some(observer) = self.observer.as_mut() {
-            observer.on_mpls_trimmed_out(&frame, MplsTrimReason::AfterOut)?;
         }
 
         self.update_pending_high_water();
         Ok(decisions)
     }
 
-    fn accept_window_frame(
-        &mut self,
-        frame: StreamFrame,
-        out_pts: i64,
-        decisions: &mut Vec<FrameSelectionDecision>,
-    ) -> Result<()> {
-        let pts = frame.pts_90khz_subticks.expect("mapped PTS checked by caller");
-        if pts <= out_pts {
-            let previous = self.window.as_mut()
-                .expect("window exists")
-                .last_eligible.take();
-            if let Some(previous) = previous {
-                decisions.extend(self.queue_frame(previous)?);
-            }
-            let window = self.window.as_mut().expect("window exists");
-            window.last_eligible = Some(frame);
-            window.eligible_count += 1;
-        } else {
-            if let Some(observer) = self.observer.as_mut() {
-                observer.on_mpls_trimmed_out(&frame, MplsTrimReason::AfterOut)?;
-            }
-            let last = self.window.as_mut()
-                .expect("window exists")
-                .last_eligible.take();
-            if let Some(last) = last {
-                decisions.extend(self.queue_frame(last)?);
-            }
-            self.window.as_mut().expect("window exists").ended = true;
+    /// Test the complete half-open frame interval against every valid playlist
+    /// interval. The mapper expresses all PlayItems in one concatenated time
+    /// domain; using only the source item's own IN/OUT would incorrectly discard
+    /// valid incoming preroll (or outgoing tail) that overlaps an adjacent item.
+    fn frame_overlaps_playlist_windows(
+        &self,
+        pts: i64,
+        duration: Option<i64>,
+    ) -> Result<bool> {
+        if let Some(duration) = duration {
+            ensure!(duration > 0, "frame duration must be positive for playlist trimming");
+            let frame_end = pts.checked_add(duration)
+                .context("frame presentation interval overflow")?;
+            return Ok(self.playlist_windows.iter().any(|(window_start, window_end)|
+                pts < *window_end && frame_end > *window_start
+            ));
         }
-        Ok(())
+
+        // Without a known duration we cannot prove that a frame beginning before
+        // the playlist start is wholly outside it. Retain it rather than make an
+        // unsafe trim; a frame beginning at/after final OUT is certainly outside.
+        let first_start = self.playlist_windows.first()
+            .context("playlist has no presentation windows")?.0;
+        let last_end = self.playlist_windows.last()
+            .context("playlist has no presentation windows")?.1;
+        Ok(pts < first_start
+            || self.playlist_windows.iter().any(|(start, end)| pts >= *start && pts < *end)
+            || pts < last_end)
     }
 
     fn finish_window(&mut self) -> Result<Vec<FrameSelectionDecision>> {
-        let Some(mut window) = self.window.take() else { return Ok(Vec::new()); };
-        if !window.started {
-            if let Some(candidate) = window.start_candidate.take() {
-                window.last_eligible = Some(candidate);
-                window.eligible_count += 1;
-            }
-        }
-        ensure!(window.eligible_count >= 2,
-            "PlayItem {} has only {} frame(s) in its streamed IN/OUT window; at least two are required",
-            window.play_item_index, window.eligible_count);
-        let mut decisions = Vec::new();
-        if let Some(last) = window.last_eligible.take() {
-            decisions.extend(self.queue_frame(last)?);
-        }
-        Ok(decisions)
+        let Some(window) = self.window.take() else { return Ok(Vec::new()); };
+        ensure!(window.eligible_count > 0,
+            "PlayItem {} has no frame interval overlapping the playlist presentation timeline",
+            window.play_item_index);
+        Ok(Vec::new())
     }
 
     fn queue_frame(&mut self, frame: StreamFrame) -> Result<Vec<FrameSelectionDecision>> {
@@ -761,19 +740,11 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
     }
 
     fn update_pending_high_water(&mut self) {
-        let window_frames = self.window.as_ref().map_or(0, |window|
-            usize::from(window.start_candidate.is_some())
-                + usize::from(window.last_eligible.is_some())
-        );
-        let window_bytes = self.window.as_ref().map_or(0, |window|
-            window.start_candidate.as_ref().map_or(0, |frame| frame.compressed_bytes.len())
-                + window.last_eligible.as_ref().map_or(0, |frame| frame.compressed_bytes.len())
-        );
         self.report.max_pending_frames = self.report.max_pending_frames.max(
-            window_frames + self.queue.pending_frame_count()
+            self.queue.pending_frame_count()
         );
         self.report.max_pending_payload_bytes = self.report.max_pending_payload_bytes.max(
-            window_bytes + self.queue.pending_payload_bytes()
+            self.queue.pending_payload_bytes()
         );
     }
 
@@ -1120,8 +1091,62 @@ mod tests {
         assert!(report.max_pending_payload_bytes <= 4);
         assert_eq!(
             output.chunks_exact(2).map(|bytes| (bytes[0], bytes[1])).collect::<Vec<_>>(),
-            (1u8..=2).flat_map(|item| (0u8..=10).map(move |index| (item, index))).collect::<Vec<_>>()
+            (0u8..=11).map(|index| (1u8, index))
+                .chain((0u8..=9).map(|index| (2u8, index)))
+                .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn retains_preroll_and_boundary_straddling_frames_but_trims_wholly_external_intervals() {
+        let items = vec![
+            StreamPlaylistItem {
+                timing: PlayItemTiming {
+                    play_item_index: 1,
+                    in_time_45khz: 100,
+                    out_time_45khz: 200,
+                },
+                clip_id: "clip-1".into(),
+                connection_condition: Some(5),
+                frame_matching_strategy: FrameMatchingStrategy::Pcm,
+            },
+            StreamPlaylistItem {
+                timing: PlayItemTiming {
+                    play_item_index: 2,
+                    in_time_45khz: 300,
+                    out_time_45khz: 400,
+                },
+                clip_id: "clip-2".into(),
+                connection_condition: Some(5),
+                frame_matching_strategy: FrameMatchingStrategy::Pcm,
+            },
+        ];
+        let mut writer = PlaylistStreamWriter::new(StreamCodec::TrueHd, items, Vec::new()).unwrap();
+
+        // PlayItem 1 maps local PTS 170 to -30 ticks (wholly before the
+        // playlist), while local PTS 190 maps to -10 and its 20-tick AU
+        // straddles playlist start. The latter must be retained.
+        for (index, pts) in [170, 190, 200, 220].into_iter().enumerate() {
+            writer.push_frame(frame(1, index, pts)).unwrap();
+        }
+
+        // PlayItem 2 starts at playlist PTS 200. Its local PTS 590 maps to
+        // playlist PTS 190, so this frame is valid preroll filling the prior
+        // item's final 10 ticks. Local PTS 790 maps to 390 and straddles
+        // final OUT at 400; local PTS 800 starts exactly at OUT and is dropped.
+        for (index, pts) in [590, 600, 780, 790, 800].into_iter().enumerate() {
+            writer.push_frame(frame(2, index, pts)).unwrap();
+        }
+
+        writer.finish().unwrap();
+        let output = writer.into_inner().unwrap();
+        let selected = output.chunks_exact(2)
+            .map(|bytes| (bytes[0], bytes[1]))
+            .collect::<Vec<_>>();
+        assert_eq!(selected, vec![
+            (1, 1), (1, 2), (1, 3),
+            (2, 0), (2, 1), (2, 2), (2, 3),
+        ]);
     }
 
     #[test]
@@ -1187,7 +1212,7 @@ mod tests {
         for item in 1..=2 {
             for index in 0..=11 {
                 let mut candidate = frame(item, index, index as i64 * 20);
-                if (item == 1 && index == 10) || (item == 2 && index == 0) {
+                if (item == 1 && index == 11) || (item == 2 && index == 0) {
                     candidate.pcm = Some(crate::PcmFrame {
                         sample_rate_hz: 48_000,
                         channel_count: 1,
@@ -1210,7 +1235,11 @@ mod tests {
         assert_eq!(frames.len(), 24, "observer sees all mapped candidates, including OUT-window frames");
         assert!(frames.iter().any(|(item, offset, _)| *item == 1 && *offset == 10_022));
         assert_eq!(trimmed.len(), 22, "trimmed observer excludes both OUT-window candidates");
-        assert!(trimmed.iter().all(|(_, offset)| *offset != 10_022));
+        assert!(trimmed.iter().any(|(item, offset)| *item == 1 && *offset == 10_022),
+            "the outgoing tail frame remains eligible because its interval is inside the playlist timeline");
+        assert!(trimmed.iter().all(|(item, offset)|
+            !(*item == 2 && (*offset == 20_020 || *offset == 20_022))
+        ), "only incoming frames starting at or beyond the final playlist OUT are trimmed");
         assert_eq!(decisions.len(), 22, "each of the 22 in-window frames receives one selector decision");
         assert!(decisions.iter().any(|(_, disposition, reason)|
             *disposition == FrameDisposition::Dropped
