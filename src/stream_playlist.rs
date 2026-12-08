@@ -98,11 +98,11 @@ pub enum MplsTrimReason { BeforeIn, AfterOut }
 pub trait PlaylistFrameObserver {
     fn on_frame(&mut self, _frame: &StreamFrame) -> Result<()> { Ok(()) }
 
-    /// Reports a complete frame rejected by the writer's exact MPLS window policy.
+    /// Reports a complete frame rejected by the writer's playlist-global MPLS interval policy.
     fn on_mpls_trimmed_out(&mut self, _frame: &StreamFrame, _reason: MplsTrimReason) -> Result<()> { Ok(()) }
 
-    /// Called only for frames that survived the writer's exact IN/OUT window
-    /// convention, immediately before the shared boundary selector sees them.
+    /// Called only for frames whose presentation intervals overlap the valid
+    /// playlist timeline, immediately before the shared boundary selector sees them.
     fn on_trimmed_frame(&mut self, _frame: &StreamFrame) -> Result<()> { Ok(()) }
 
     fn on_selection_decision(&mut self, _decision: &FrameSelectionDecision) -> Result<()> { Ok(()) }
