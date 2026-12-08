@@ -3909,8 +3909,12 @@ pub struct PlaylistTimingReport {
     pub truehd_output_duration_90khz_subticks: Option<i64>,
     pub ac3_output_duration_90khz_subticks: Option<i64>,
     pub video_extracted_frame_count: Option<usize>,
+    /// Codec-defined fixed picture duration multiplied by extracted/eligible picture counts.
     pub video_extracted_duration_90khz_subticks: Option<i64>,
+    /// Codec-defined fixed picture duration multiplied by playlist-eligible picture counts.
     pub video_selected_duration_90khz_subticks: Option<i64>,
+    /// Explains the codec-derived basis, or why codec-duration totals are unavailable.
+    pub video_duration_basis: String,
     pub truehd_frame_provenance: FrameProvenanceSummary,
     pub ac3_frame_provenance: FrameProvenanceSummary,
     pub duplicate_truehd_aus_removed: usize,
@@ -4406,13 +4410,13 @@ pub fn build_playlist_timing_diagnostics_with_strategy_and_boundary_captures(
     let video_extracted_duration = video_timing.play_items.iter().try_fold(0i128, |total, item| {
         if item.picture_units_are_frames != Some(true) { return None; }
         let count = usize::try_from(item.whole_clip_video_access_unit_count?).ok()?;
-        let duration = duration_for_frame_count(count, item.median_picture_interval_90khz_subticks)?;
+        let duration = duration_for_frame_count(count, item.codec_frame_duration_90khz_subticks)?;
         total.checked_add(i128::from(duration))
     });
     let video_selected_duration = video_timing.play_items.iter().try_fold(0i128, |total, item| {
         if item.picture_units_are_frames != Some(true) { return None; }
         let count = item.selected_video_frame_count?;
-        let duration = duration_for_frame_count(count, item.median_picture_interval_90khz_subticks)?;
+        let duration = duration_for_frame_count(count, item.codec_frame_duration_90khz_subticks)?;
         total.checked_add(i128::from(duration))
     });
     let video_timestamp_anchored_picture_count = video_timing.timestamp_anchored_picture_count;
@@ -4683,6 +4687,11 @@ pub fn build_playlist_timing_diagnostics_with_strategy_and_boundary_captures(
         video_extracted_frame_count,
         video_extracted_duration_90khz_subticks: video_extracted_duration.and_then(|v| i64::try_from(v).ok()),
         video_selected_duration_90khz_subticks: video_selected_duration.and_then(|v| i64::try_from(v).ok()),
+        video_duration_basis: if video_timing.play_items.iter().all(|item| item.picture_units_are_frames == Some(true) && item.codec_frame_duration_90khz_subticks.is_some()) {
+            "codec_signalled_fixed_picture_duration_times_picture_count; PTS_interval_estimates_are_diagnostic_only".to_owned()
+        } else {
+            "unavailable: at least one PlayItem lacks an unambiguous codec_signalled_fixed_picture_duration".to_owned()
+        },
         truehd_frame_provenance,
         ac3_frame_provenance,
         pusi_prefix_json: pusi_prefix_json_path.display().to_string(),
@@ -5037,6 +5046,13 @@ mod frame_matcher_output_estimate_tests {
         let even = BTreeMap::from([(10, 1), (20, 1), (30, 1), (40, 1)]);
         assert_eq!(median_frame_duration(&even, 4), Some(25));
         assert_eq!(median_frame_duration(&even, 5), None);
+    }
+
+    #[test]
+    fn video_frame_count_duration_uses_exact_codec_cadence_not_pts_estimates() {
+        let duration = duration_for_frame_count(149_316, Some(5_885_880)).unwrap();
+        let seconds = duration as f64 / (90_000.0 * 1_568.0);
+        assert!((seconds - 6_227.7215).abs() < 1e-9);
     }
 
     #[test]
