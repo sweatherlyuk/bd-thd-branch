@@ -346,7 +346,7 @@ mod tests {
     fn diagnostic_directory_has_no_trailing_separator() {
         assert_eq!(super::format_diagnostic_directory(Path::new("output/mu-diag/")), "output/mu-diag");
         assert_eq!(super::format_diagnostic_directory(Path::new("output/mu-diag")), "output/mu-diag");
-        assert_eq!(super::format_diagnostic_directory(Path::new("/")), "/");
+        assert_eq!(super::format_diagnostic_directory(Path::new("/")), std::path::MAIN_SEPARATOR.to_string());
     }
 
     #[test]
