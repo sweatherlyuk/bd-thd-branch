@@ -60,9 +60,9 @@ enum Command {
         /// displayed frames inside the exact MPLS IN/OUT interval (can be slow).
         #[arg(long)]
         decoder_video_validation: bool,
-        /// Export AU-aligned raw TrueHD data for one or more joins (comma-separated outgoing PlayItem numbers).
+        /// Export complete TrueHD/AC-3 frame data for one or more joins (comma-separated outgoing PlayItem numbers).
         #[arg(long, value_delimiter = ',')]
-        truehd_boundary_capture: Vec<usize>,
+        boundary_capture: Vec<usize>,
     },
     /// Extract small raw fragments and PES timing metadata for one selected TrueHD PlayItem.
     ExtractFragment {
@@ -215,13 +215,13 @@ fn run()->Result<()> {
             println!("Continuity errors: {}; transport errors: {}",report.continuity_errors,report.transport_errors);
             println!("Fragment archive: {}",report.output_zip);
         }
-        Command::Diagnose{disc_root,playlist,output_dir,truehd_internal_timing,full_truehd_internal_timing,full_audio_timing,decoder_video_validation,truehd_boundary_capture}=>{
+        Command::Diagnose{disc_root,playlist,output_dir,truehd_internal_timing,full_truehd_internal_timing,full_audio_timing,decoder_video_validation,boundary_capture}=>{
             let playlist=resolve_playlist_argument(&disc_root,&playlist);
             let include_truehd_internal_timing = truehd_internal_timing || full_truehd_internal_timing;
             let report=build_playlist_timing_diagnostics_with_strategy_and_boundary_captures(
                 &disc_root,&playlist,&output_dir,include_truehd_internal_timing,
                 full_truehd_internal_timing,full_audio_timing,decoder_video_validation,
-                FrameMatchingStrategy::Pcm,&truehd_boundary_capture,
+                FrameMatchingStrategy::Pcm,&boundary_capture,
             ).with_context(||format!("diagnosing playlist {}",playlist.display()))?;
             println!("Playlist: {}",playlist.display());
             println!("PlayItems: {}",format_count(report.play_item_count));
@@ -367,11 +367,11 @@ mod tests {
         assert!(matches!(parsed.command,Command::ExtractFragment{play_item:1,..}));
         assert!(Cli::try_parse_from(["bd-thd-branch","extract-fragment","/disc","00945","--output","fragment.zip"]).is_err());
     }
-    #[test] fn truehd_boundary_capture_option_is_accepted(){
-        let parsed=Cli::try_parse_from(["bd-thd-branch","diagnose","/disc","00945","--output-dir","out","--truehd-boundary-capture","131"]).unwrap();
-        match parsed.command {Command::Diagnose{truehd_boundary_capture,..}=>assert_eq!(truehd_boundary_capture,vec![131]),_=>panic!()}
-        let parsed=Cli::try_parse_from(["bd-thd-branch","diagnose","/disc","00945","--output-dir","out","--truehd-boundary-capture","3,7,131"]).unwrap();
-        match parsed.command {Command::Diagnose{truehd_boundary_capture,..}=>assert_eq!(truehd_boundary_capture,vec![3,7,131]),_=>panic!()}
+    #[test] fn boundary_capture_option_is_accepted(){
+        let parsed=Cli::try_parse_from(["bd-thd-branch","diagnose","/disc","00945","--output-dir","out","--boundary-capture","131"]).unwrap();
+        match parsed.command {Command::Diagnose{boundary_capture,..}=>assert_eq!(boundary_capture,vec![131]),_=>panic!()}
+        let parsed=Cli::try_parse_from(["bd-thd-branch","diagnose","/disc","00945","--output-dir","out","--boundary-capture","3,7,131"]).unwrap();
+        match parsed.command {Command::Diagnose{boundary_capture,..}=>assert_eq!(boundary_capture,vec![3,7,131]),_=>panic!()}
     }
     #[test] fn process_requires_audio_layout(){
         let e=Cli::try_parse_from(["bd-thd-branch","process","/disc","00800","--output-dir","out","--frame-matching","pcm"]).unwrap_err().to_string();

@@ -49,22 +49,22 @@ Exact PES anchors remain attached to live frame provenance for PTS reconstructio
 
 Video timing remains a separate codec-specific analysis, but `diagnose` observes selected primary-video PID packets during the same playlist-wide segmented transport read used for audio. A bounded in-memory packet channel feeds the incremental TS/PES and AVC/HEVC/MPEG-2 picture scanner; it does not create per-PlayItem video transport spools or require a second M2TS read for native timing. The report distinguishes coded-picture access units from confirmed complete video frames. AVC frame structure is established from `frame_mbs_only_flag`; HEVC uses the SPS VUI `field_seq_flag` (and records `frame_field_info_present_flag`) to distinguish frame pictures from field pictures. An interlaced-capable AVC SPS is conservatively left unconfirmed unless the parser can establish the per-picture field structure. The top-level `video_frame_count` is populated only when every PlayItem has complete picture-level PTS coverage and confirmed frame structure. The CLI labels that count as native-parser-derived. With `--decoder-video-validation`, FFmpeg independently decodes each source clip's selected PID and applies a half-open timestamp filter `[IN, OUT)`; per-PlayItem decoded counts and the aggregate match/mismatch status are included in `video-timing.json` and command output. `process` remains audio-only. TrueHD and its AC-3 core are still separated together by the stateful scanner: only complete AC-3 frames passing both CRC regions are removed, while invalid or incomplete candidates remain in the filtered payload for normal TrueHD AU accounting and fail-closed checks. The same shared selector decisions are used by `process` and reported here. The selected strategy determines whether PCM join comparisons or native TrueHD decoder duplicate-time flags are used for selection.
 
-### Capture a TrueHD branch boundary
+### Capture audio at a PlayItem boundary
 
-For a focused decoder investigation, export complete compressed AUs around one adjacent PlayItem join without uploading the full M2TS files:
+For a focused investigation, export complete TrueHD access units and AC-3 frames around one or more adjacent PlayItem joins without uploading the full M2TS files:
 
 ```sh
-bd-thd-branch diagnose /media/mydisc 00945 --output-dir timing-output --truehd-boundary-capture 131
+bd-thd-branch diagnose /media/mydisc 00945 --output-dir timing-output --boundary-capture 1,2,3,4
 ```
 
-The argument is the one-based **outgoing** PlayItem number; the incoming PlayItem is its immediate successor. The command writes `truehd-boundary-capture-NNN-to-NNN.zip` containing:
+Each argument is a one-based **outgoing** PlayItem number; the incoming PlayItem is its immediate successor. The command writes one `boundary-capture-NNN-to-NNN.zip` archive per requested join, containing:
 
-- `outgoing.thd`: the most recent major-sync AU at or before the outgoing PlayItem's final IN/OUT-eligible AU (including any pre-IN decoder context), followed by every AU through that final AU. No post-OUT AUs are included.
-- `incoming.thd`: the first four trimmed AUs from the incoming PlayItem.
-- `access-units.json`: per-AU payload offsets/lengths, AU index, local/global elementary-stream offsets, local/global PTS, whether the AU lies inside MPLS IN/OUT, input/restart timing, duration, decoded sample format, and physical M2TS source spans.
-- `capture.json`: playlist/clip/PID identity, byte counts, and whether a major-sync restart point was captured.
+- `outgoing.frames`: the most recent TrueHD major-sync AU through the final in-window AU, the final 20 in-window AC-3 frames, and every complete TrueHD/AC-3 frame observed after the outgoing MPLS OUT point.
+- `incoming.frames`: every complete TrueHD AU and AC-3 frame at or before the incoming MPLS IN point, followed by the first 20 frames after IN for each codec.
+- `frames.json`: codec, frame index, capture region, payload offset/length, local/global elementary-stream coordinates, source PTS and mapped clip-local PTS, IN/OUT values and signed distances from each boundary, duration, TrueHD timing/decoder fields, AC-3 completeness/CRC fields, PES timestamp anchors, timestamp-prefix provenance, and physical M2TS source spans.
+- `capture.json`: playlist/clip/PID identity, byte counts, capture limits, region definitions and payload layout.
 
-The capture copies unchanged compressed AU payloads from the existing TrueHD extractor/observer path; it does not slice arbitrary M2TS byte ranges or change frame selection. It is bounded to 64 MiB of outgoing data and 8 MiB of incoming data. If no major-sync AU occurs in the trimmed outgoing window, `outgoing.thd` is empty and the metadata explicitly reports that the restart context is unavailable. The capture is diagnostic evidence, not a claim that it recreates all earlier decoder state.
+The incoming pre-IN run and outgoing post-OUT run are not frame-count capped. The capture has a 64 MiB per-side safety limit and a 512 MiB aggregate limit; it fails explicitly rather than writing a partial archive if a limit is exceeded. Outgoing AC-3 context is bounded to the final 20 in-window frames, while outgoing TrueHD context starts at the most recent major-sync AU. The capture copies complete compressed frames from the shared observer pipeline; it does not slice arbitrary M2TS byte ranges and does not change frame selection, MPLS trimming, or output assembly.
 
 ### Extract a targeted TrueHD fragment
 
