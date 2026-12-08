@@ -237,6 +237,7 @@ fn run()->Result<()> {
             println!("  Playlist-eligible picture candidates:               {} (Duration {})",
                 format_optional_count(report.video_frame_count),
                 format_stream_length(report.video_selected_duration_90khz_subticks));
+            println!("  Duration basis: {}", report.video_duration_basis);
             println!();
 
             println!("TrueHD:");
