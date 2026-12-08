@@ -3623,12 +3623,11 @@ pub fn build_playlist_candidates_with_strategy(
     let video_timing_report = video_timing_stream.finish()
         .context("finishing same-pass native video frame analysis")?;
     let final_video_frame_count = video_timing_report.selected_video_frame_count;
-    let final_video_duration_90khz_subticks = final_video_frame_count.and_then(|_| {
-        video_timing_report.play_items.iter().try_fold(0i64, |total, item| {
-            let start = item.first_picture_start_playlist_90khz_subticks?;
-            let end = item.last_picture_end_playlist_90khz_subticks?;
-            total.checked_add(end.checked_sub(start)?)
-        })
+    let final_video_duration_90khz_subticks = video_timing_report.play_items.iter().try_fold(0i64, |total, item| {
+        if item.picture_units_are_frames != Some(true) { return None; }
+        let count = item.selected_video_frame_count?;
+        let duration = duration_for_frame_count(count, item.codec_frame_duration_90khz_subticks)?;
+        total.checked_add(duration)
     });
 
     ensure!(stream_report.demux.pes_packets > 0,
