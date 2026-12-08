@@ -116,6 +116,26 @@ fn format_stream_length(subticks: Option<i64>) -> String {
     format!("{hours:02}:{minutes:02}:{seconds:02}.{milliseconds:03}")
 }
 
+/// Compare accumulated codec-derived audio duration with the matching video stage.
+/// The sign is determined from exact subticks; only the displayed difference is rounded to ms.
+fn format_duration_comparison(audio_subticks: Option<i64>, video_subticks: Option<i64>) -> String {
+    const SUBTICKS_PER_SECOND: i128 = 90_000 * 1_568;
+    let (Some(audio), Some(video)) = (audio_subticks, video_subticks) else {
+        return "video duration comparison unavailable".to_owned();
+    };
+    let difference = i128::from(audio) - i128::from(video);
+    if difference == 0 {
+        return "matches video duration".to_owned();
+    }
+    let milliseconds = (difference.abs() * 1_000 + SUBTICKS_PER_SECOND / 2)
+        / SUBTICKS_PER_SECOND;
+    if difference > 0 {
+        format!("overruns video duration by {milliseconds}ms")
+    } else {
+        format!("underruns video duration by {milliseconds}ms")
+    }
+}
+
 fn format_count(value: usize) -> String {
     let digits = value.to_string();
     let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
@@ -191,12 +211,20 @@ fn run()->Result<()> {
                 None => println!("Final video stream size: unavailable (length {})",
                     format_stream_length(report.final_video_duration_90khz_subticks)),
             }
-            println!("Final TrueHD size: {} frames (length {})",
+            println!("Final TrueHD size: {} frames (length {}, {})",
                 report.final_truehd_frame_count,
-                format_stream_length(report.final_truehd_duration_90khz_subticks));
+                format_stream_length(report.final_truehd_duration_90khz_subticks),
+                format_duration_comparison(
+                    report.final_truehd_duration_90khz_subticks,
+                    report.final_video_duration_90khz_subticks,
+                ));
             match report.final_ac3_frame_count {
-                Some(count) => println!("Final AC-3 stream size: {count} frames (length {})",
-                    format_stream_length(report.final_ac3_duration_90khz_subticks)),
+                Some(count) => println!("Final AC-3 stream size: {count} frames (length {}, {})",
+                    format_stream_length(report.final_ac3_duration_90khz_subticks),
+                    format_duration_comparison(
+                        report.final_ac3_duration_90khz_subticks,
+                        report.final_video_duration_90khz_subticks,
+                    )),
                 None => println!("Final AC-3 stream size: unavailable (length unavailable)"),
             }
             println!("{}",report.warning);
@@ -240,21 +268,37 @@ fn run()->Result<()> {
             println!();
 
             println!("TrueHD:");
-            println!("  Access units extracted before MPLS IN/OUT trimming:  {} (Duration {})",
+            println!("  Access units extracted before MPLS IN/OUT trimming:  {} (Duration {}, {})",
                 format_count(report.truehd_access_unit_count),
-                format_stream_length(report.truehd_extracted_duration_90khz_subticks));
-            println!("  Access units retained after MPLS IN/OUT trimming:    {} (Duration {})",
+                format_stream_length(report.truehd_extracted_duration_90khz_subticks),
+                format_duration_comparison(
+                    report.truehd_extracted_duration_90khz_subticks,
+                    report.video_extracted_duration_90khz_subticks,
+                ));
+            println!("  Access units retained after MPLS IN/OUT trimming:    {} (Duration {}, {})",
                 format_count(report.truehd_trimmed_access_unit_count),
-                format_stream_length(report.truehd_trimmed_duration_90khz_subticks));
+                format_stream_length(report.truehd_trimmed_duration_90khz_subticks),
+                format_duration_comparison(
+                    report.truehd_trimmed_duration_90khz_subticks,
+                    report.video_selected_duration_90khz_subticks,
+                ));
             println!();
 
             println!("AC-3:");
-            println!("  Frames extracted before MPLS IN/OUT trimming:  {} (Duration {})",
+            println!("  Frames extracted before MPLS IN/OUT trimming:  {} (Duration {}, {})",
                 format_count(report.ac3_frame_count),
-                format_stream_length(report.ac3_extracted_duration_90khz_subticks));
-            println!("  Frames retained after MPLS IN/OUT trimming:    {} (Duration {})",
+                format_stream_length(report.ac3_extracted_duration_90khz_subticks),
+                format_duration_comparison(
+                    report.ac3_extracted_duration_90khz_subticks,
+                    report.video_extracted_duration_90khz_subticks,
+                ));
+            println!("  Frames retained after MPLS IN/OUT trimming:    {} (Duration {}, {})",
                 format_count(report.ac3_trimmed_frame_count),
-                format_stream_length(report.ac3_trimmed_duration_90khz_subticks));
+                format_stream_length(report.ac3_trimmed_duration_90khz_subticks),
+                format_duration_comparison(
+                    report.ac3_trimmed_duration_90khz_subticks,
+                    report.video_selected_duration_90khz_subticks,
+                ));
             println!();
             println!("FRAME MATCHING RESULTS");
             println!("======================");
@@ -268,12 +312,20 @@ fn run()->Result<()> {
             println!("  {:<34} {}", "AC-3 comparisons made:", format_count(matching.pcm_ac3.boundary_comparisons));
             println!("  {:<34} {}", "AC-3 duplicate frames identified:", format_count(matching.pcm_ac3.duplicate_candidates));
             println!();
-            println!("  {:<46} {} (Duration {})", "TrueHD AUs retained after duplicate removal:",
+            println!("  {:<46} {} (Duration {}, {})", "TrueHD AUs retained after duplicate removal:",
                 format_count(report.pcm_truehd_output.output_frame_count),
-                format_stream_length(report.pcm_truehd_output.output_duration_90khz_subticks));
-            println!("  {:<46} {} (Duration {})", "AC-3 frames retained after duplicate removal:",
+                format_stream_length(report.pcm_truehd_output.output_duration_90khz_subticks),
+                format_duration_comparison(
+                    report.pcm_truehd_output.output_duration_90khz_subticks,
+                    report.video_selected_duration_90khz_subticks,
+                ));
+            println!("  {:<46} {} (Duration {}, {})", "AC-3 frames retained after duplicate removal:",
                 format_count(report.pcm_ac3_output.output_frame_count),
-                format_stream_length(report.pcm_ac3_output.output_duration_90khz_subticks));
+                format_stream_length(report.pcm_ac3_output.output_duration_90khz_subticks),
+                format_duration_comparison(
+                    report.pcm_ac3_output.output_duration_90khz_subticks,
+                    report.video_selected_duration_90khz_subticks,
+                ));
             println!();
             println!("Output_timing comparison");
             println!("------------------------");
@@ -282,9 +334,13 @@ fn run()->Result<()> {
             println!("  {:<34} {}", "AC-3 comparisons made:", "N/A (native duplicate-time flag is TrueHD-specific)");
             println!("  {:<34} {}", "AC-3 duplicate frames identified:", "N/A (native duplicate-time flag is TrueHD-specific)");
             println!();
-            println!("  {:<46} {} (Duration {})", "TrueHD AUs retained after duplicate removal:",
+            println!("  {:<46} {} (Duration {}, {})", "TrueHD AUs retained after duplicate removal:",
                 format_count(report.output_timing_truehd_output.output_frame_count),
-                format_stream_length(report.output_timing_truehd_output.output_duration_90khz_subticks));
+                format_stream_length(report.output_timing_truehd_output.output_duration_90khz_subticks),
+                format_duration_comparison(
+                    report.output_timing_truehd_output.output_duration_90khz_subticks,
+                    report.video_selected_duration_90khz_subticks,
+                ));
             println!("  {:<46} {}", "AC-3 frames retained after duplicate removal:",
                 "N/A (native duplicate-time flag is TrueHD-specific)");
             println!();
@@ -346,6 +402,36 @@ mod tests {
         assert_eq!(super::format_diagnostic_directory(Path::new("output/mu-diag/")), "output/mu-diag");
         assert_eq!(super::format_diagnostic_directory(Path::new("output/mu-diag")), "output/mu-diag");
         assert_eq!(super::format_diagnostic_directory(Path::new("/")), std::path::MAIN_SEPARATOR.to_string());
+    }
+
+    #[test]
+    fn audio_duration_comparison_reports_overrun_underrun_and_match() {
+        const MS: i64 = 90 * 1_568;
+        let video = 1_000 * MS;
+        assert_eq!(
+            super::format_duration_comparison(Some(video + 47 * MS), Some(video)),
+            "overruns video duration by 47ms",
+        );
+        assert_eq!(
+            super::format_duration_comparison(Some(video - 22 * MS), Some(video)),
+            "underruns video duration by 22ms",
+        );
+        assert_eq!(
+            super::format_duration_comparison(Some(video), Some(video)),
+            "matches video duration",
+        );
+    }
+
+    #[test]
+    fn audio_duration_comparison_reports_unavailable_when_either_duration_is_unknown() {
+        assert_eq!(
+            super::format_duration_comparison(None, Some(0)),
+            "video duration comparison unavailable",
+        );
+        assert_eq!(
+            super::format_duration_comparison(Some(0), None),
+            "video duration comparison unavailable",
+        );
     }
 
     #[test]
