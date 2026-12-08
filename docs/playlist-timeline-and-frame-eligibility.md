@@ -30,6 +30,23 @@ Equivalently, the frame may be trimmed for playlist IN/OUT reasons only when its
 
 This is an interval-overlap rule, not a frame-start rule.
 
+## Video diagnostic eligibility and limitations
+
+The video diagnostic applies the same presentation-interval principle, but it is not a video remuxer and does not yet make decode-dependency decisions.
+
+- Each coded picture's clip-local PTS is mapped to playlist-global PTS using the owning PlayItem's IN offset and its concatenated segment start.
+- The playlist's valid presentation window is the concatenated interval `[0, playlist OUT)`.
+- Picture duration is inferred from the next picture PTS in presentation order when picture-level timing is complete. A final picture duration is extrapolated only when the observed cadence is stable; otherwise it remains unknown.
+- A picture with known positive duration is presentation-eligible when its complete half-open interval overlaps the playlist window. A picture wholly before the window or starting at/after playlist OUT is outside that presentation window.
+- A picture with unknown duration is retained conservatively when its mapped start precedes playlist OUT; it is not classified as safely outside based on an assumed duration.
+- Incoming pre-IN and outgoing post-OUT pictures can therefore be eligible because their mapped intervals overlap an adjacent PlayItem's part of the concatenated timeline.
+- Per-PlayItem eligible counts are candidate counts. They are not content-deduplicated, so overlapping candidates from adjacent PlayItems must not be mistaken for a unique final video-frame count.
+- The current native AVC/HEVC/MPEG-2 scanner does not parse reference-picture dependencies. The diagnostic reports `decode_dependency_analysis_status=not_analyzed`. A picture outside the presentation window is **not** thereby proven safe to remove from a decodable stream; dependency eligibility remains a separate unresolved decision.
+- Optional FFmpeg validation remains clip-local to each source's MPLS IN/OUT interval. It is not a playlist-global eligibility comparison and must not be presented as a match/mismatch against the global candidate count.
+- Displayed video durations continue to be calculated as frame count multiplied by the estimated frame duration, not by summing individual PTS deltas.
+
+The implementation is in `src/video_timing.rs`, principally `PictureTimelineAccumulator::record_selected`. Synthetic tests cover incoming pre-IN overlap, outgoing post-OUT overlap, the first playlist boundary, final OUT, and conservative unknown-duration retention. This is a presentation eligibility diagnostic only; actual video output assembly and reference-dependency-aware trimming are not implemented.
+
 ## Why per-PlayItem start-time trimming is wrong
 
 At a seamless join, the physical source transition and the incoming PlayItem's MPLS IN point need not be the same point on the concatenated playlist timeline.
