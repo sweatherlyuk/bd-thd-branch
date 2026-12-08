@@ -1085,7 +1085,8 @@ mod tests {
         assert_eq!(report.selected_duration_90khz_subticks, Some(22 * 20 * crate::PTS_SUBTICKS_PER_TICK));
         assert_eq!(report.dropped_frame_count, 0);
         assert_eq!(output.len(), 44);
-        assert_eq!(report.max_pending_frames, 2);
+        assert_eq!(report.max_pending_frames, 1,
+            "playlist interval trimming streams every eligible frame directly into the one-frame selector");
         assert!(report.max_pending_payload_bytes <= 4);
         assert_eq!(
             output.chunks_exact(2).map(|bytes| (bytes[0], bytes[1])).collect::<Vec<_>>(),
