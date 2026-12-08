@@ -422,7 +422,7 @@ pub struct VideoPlayItemDiagnostic {
     pub video_access_units: Vec<VideoAccessUnitDiagnostic>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selected_timestamped_video_pes_count: Option<usize>,
-    /// Number of coded pictures with an exact PES PTS anchor in [IN, OUT).
+    /// Number of coded pictures with an exact PES PTS anchor mapped inside the playlist window.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selected_timestamp_anchored_access_unit_count: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -449,10 +449,10 @@ pub struct VideoPlayItemDiagnostic {
     pub last_picture_pts_clip_90khz_subticks: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub first_picture_start_playlist_90khz_subticks: Option<i64>,
-    /// Natural end inferred from the next source-clip picture PTS, before MPLS OUT clipping.
+    /// Natural end inferred from the next source-clip picture PTS, without clipping at PlayItem OUT.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_picture_natural_end_playlist_90khz_subticks: Option<i64>,
-    /// Effective selected interval end, clipped to the PlayItem OUT endpoint.
+    /// Effective presentation interval end; may extend beyond this PlayItem's OUT endpoint.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_picture_end_playlist_90khz_subticks: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -534,17 +534,13 @@ fn complete_decoder_frame_sum(items: &[VideoPlayItemDiagnostic]) -> Option<u64> 
 
 fn decoder_validation_summary(
     requested: bool,
-    native_count: Option<usize>,
+    _native_count: Option<usize>,
     decoder_count: Option<u64>,
     items: &[VideoPlayItemDiagnostic],
 ) -> String {
     if !requested { return "not_requested".to_owned(); }
-    if let Some(decoder_count) = decoder_count {
-        return match native_count {
-            Some(native_count) if native_count as u64 == decoder_count => "match",
-            Some(_) => "mismatch",
-            None => "decoder_count_available_parser_count_incomplete",
-        }.to_owned();
+    if decoder_count.is_some() {
+        return "clip_local_ffmpeg_counts_available_not_comparable_to_playlist_global_eligibility".to_owned();
     }
     if items.iter().all(|item|
         item.decoder_validation_status.as_deref() == Some("ffmpeg_not_installed"))
@@ -560,8 +556,9 @@ pub struct VideoTimingReport {
     pub note: String,
     pub probe: String,
     pub decoder_validation_requested: bool,
-    /// Sum of confirmed complete frames in selected MPLS intervals, if all PlayItems are complete.
-    /// Sum of per-PlayItem candidates whose intervals overlap the playlist timeline.
+    /// Decode-reference dependencies are not parsed by the current native picture scanner.
+    pub decode_dependency_analysis_status: String,
+    /// Sum of per-PlayItem picture candidates whose intervals overlap the playlist timeline.
     /// Candidates from adjacent PlayItems are not content-deduplicated.
     pub selected_video_frame_count: Option<usize>,
     pub trimmed_before_playlist_start_picture_count: Option<usize>,
@@ -1199,11 +1196,12 @@ pub fn collect_with_csv(
         false, selected_video_frame_count, decoder_selected_frame_count, &diagnostics,
     );
     Ok(VideoTimingReport {
-        note: "Incremental native Rust TS/PES demux and AVC/HEVC/MPEG-2 picture-start scan. Picture eligibility uses complete presentation intervals mapped into concatenated playlist time [0, playlist OUT), preserving incoming pre-IN and outgoing post-OUT candidates that overlap the valid playlist timeline. Unknown-duration pictures are retained conservatively when their start precedes playlist OUT. Per-PlayItem eligible counts are candidate counts and are not content-deduplicated or decode-dependency validated. Duration summaries continue to use frame count multiplied by the estimated frame duration. The final source-clip picture duration is inferred only when the observed cadence is stable; otherwise it remains unknown. Detailed PES/AU CSV records are written as they become complete when requested. PTS values are in 1/1568 of a 90 kHz tick; MPLS IN/OUT values are in 45 kHz ticks. Diagnostic only; remux and audio selection are unchanged.".to_owned(),
+        note: "Incremental native Rust TS/PES demux and AVC/HEVC/MPEG-2 picture-start scan. Picture eligibility uses complete presentation intervals mapped into concatenated playlist time [0, playlist OUT), preserving incoming pre-IN and outgoing post-OUT candidates that overlap the valid playlist timeline. Unknown-duration pictures are retained conservatively when their start precedes playlist OUT. Per-PlayItem eligible counts are candidate counts and are not content-deduplicated. Decode-reference dependencies are not analysed, so outside-window counts are presentation exclusions, not proof that a coded picture is safe to remove from a decodable stream. The optional FFmpeg check remains clip-local and is not compared with playlist-global candidate counts. Duration summaries continue to use frame count multiplied by the estimated frame duration. The final source-clip picture duration is inferred only when the observed cadence is stable; otherwise it remains unknown. Detailed PES/AU CSV records are written as they become complete when requested. PTS values are in 1/1568 of a 90 kHz tick; MPLS IN/OUT values are in 45 kHz ticks. Diagnostic only; remux and audio selection are unchanged.".to_owned(),
         probe: "streaming native Rust TS/PES demux + incremental AVC/HEVC/MPEG-2 picture-boundary parser; adjacent-picture PTS duration inference".to_owned(),
         play_items: diagnostics,
         boundaries,
         decoder_validation_requested: false,
+        decode_dependency_analysis_status: "not_analyzed".to_owned(),
         selected_video_frame_count,
         trimmed_before_playlist_start_picture_count,
         trimmed_after_playlist_end_picture_count,
@@ -1431,6 +1429,7 @@ fn collect_from_packet_channel(
         play_items: diagnostics,
         boundaries,
         decoder_validation_requested: decoder_video_validation,
+        decode_dependency_analysis_status: "not_analyzed".to_owned(),
         selected_video_frame_count,
         trimmed_before_playlist_start_picture_count,
         trimmed_after_playlist_end_picture_count,
