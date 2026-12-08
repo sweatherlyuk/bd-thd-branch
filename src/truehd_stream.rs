@@ -31,6 +31,9 @@ pub struct TrueHdAccessUnit<'a> {
     pub parser_branch_advance_samples: Option<usize>,
     pub parser_branch_valid: Option<bool>,
     pub parser_branch_failed_conditions: Vec<String>,
+    /// The stateful TrueHD decoder's native duplicate-time decision. None means
+    /// parsing or decoding did not produce a trustworthy decision.
+    pub decoder_duplicate: Option<bool>,
     pub decoded_samples: Option<usize>,
     pub sample_rate_hz: Option<u32>,
     pub channel_count: Option<usize>,
@@ -322,8 +325,25 @@ impl TrueHdStreamProcessor {
                         }
                     }
                 }
-                match self.decoder.decode_presentation(access_unit, 0) {
-                    Ok(decoded) => (timing, Some(decoded)),
+                // Decode all declared presentations in one shared pass, then use
+                // the one with the greatest actual decoded channel count for PCM
+                // boundary matching. Presentation indices are not a reliable proxy
+                // for channel count (copies/downmixes and stream layout changes).
+                match self.decoder.decode_presentations(
+                    access_unit,
+                    &[true; truehd::process::MAX_PRESENTATIONS],
+                ) {
+                    Ok(presentations) => {
+                        let decoded = presentations
+                            .into_iter()
+                            .flatten()
+                            .max_by_key(|presentation| presentation.channel_count);
+                        if decoded.is_none() {
+                            self.summary.decode_errors =
+                                self.summary.decode_errors.saturating_add(1);
+                        }
+                        (timing, decoded)
+                    }
                     Err(_) => {
                         self.summary.decode_errors = self.summary.decode_errors.saturating_add(1);
                         (timing, None)
@@ -351,6 +371,7 @@ impl TrueHdStreamProcessor {
                 parser_branch_advance_samples,
                 parser_branch_valid,
                 parser_branch_failed_conditions,
+                decoder_duplicate: decoded.as_ref().map(|value| value.is_duplicate),
                 decoded_samples: decoded.as_ref().map(|value| value.sample_length),
                 sample_rate_hz: decoded.as_ref().map(|value| value.sampling_frequency),
                 channel_count: decoded.as_ref().map(|value| value.channel_count),
@@ -368,6 +389,43 @@ impl TrueHdStreamProcessor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn branch_restart_at_previous_output_time_is_reported_as_duplicate() {
+        // Captured from the 00978 -> 00980 seamless branch in the regression disc.
+        // The outgoing context contains 13 AUs; the incoming fixture is its first AU.
+        // The incoming restart header repeats output time 16864. This fixture's
+        // selected presentation decodes to PCM identical to the outgoing final AU.
+        const OUTGOING_LEN: usize = 6404;
+        let captured = include_bytes!("../tests/fixtures/truehd-branch-pair.thd");
+        let mut processor = TrueHdStreamProcessor::new();
+        let mut previous_pcm: Option<Vec<[i32; 16]>> = None;
+        let mut incoming_pcm: Option<Vec<[i32; 16]>> = None;
+        let mut incoming_duplicate = None;
+        let mut incoming_restart_time = None;
+
+        processor.push_bytes(captured, |au| {
+            if au.offset < OUTGOING_LEN {
+                if let Some(samples) = au.pcm_samples {
+                    previous_pcm = Some(samples.to_vec());
+                }
+            } else {
+                incoming_duplicate = au.decoder_duplicate;
+                incoming_pcm = au.pcm_samples.map(|samples| samples.to_vec());
+                incoming_restart_time = au.restart_output_timings.first()
+                    .map(|timing| timing.output_timing_16);
+            }
+            Ok(())
+        }).unwrap();
+
+        assert_eq!(processor.summary().access_units, 14);
+        assert_eq!(incoming_restart_time, Some(16864));
+        assert_eq!(incoming_duplicate, Some(true));
+        assert!(previous_pcm.is_some());
+        assert!(incoming_pcm.is_some());
+        assert_eq!(previous_pcm, incoming_pcm);
+    }
+
 
     #[test]
     fn diagnostic_finish_reports_unclassified_leading_bytes() {

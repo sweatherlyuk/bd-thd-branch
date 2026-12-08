@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{branch_plan::{PlayItemAudioTimeline, PlaylistFrameSelectionPlan}, playlist_build::BuiltPlayItemReport, video_timing::VideoTimingReport};
+use crate::{branch_plan::{PlayItemAudioTimeline, PlayItemFrameSelection, PlaylistFrameSelectionPlan}, playlist_build::BuiltPlayItemReport, video_timing::VideoTimingReport};
 
 const SUBTICKS_PER_90KHZ_TICK: i128 = 1_568;
 
@@ -17,8 +17,12 @@ pub struct AudioPlayItemSummary {
     pub audio_pid: Option<u16>,
     pub mpls_in_time_45khz: u64,
     pub mpls_out_time_45khz: u64,
-    pub timeline_access_unit_count: usize,
-    pub selected_access_unit_count: usize,
+    /// Access units eligible after playlist-global MPLS interval trimming, before duplicate selection.
+    pub playlist_eligible_access_unit_count: usize,
+    /// Access units remaining after the selected duplicate-matching strategy.
+    pub post_duplicate_access_unit_count: usize,
+    /// Access units excluded by the selected duplicate-matching strategy.
+    pub duplicate_removed_access_unit_count: usize,
     pub first_selected_au_pts_clip_90khz_subticks: Option<i64>,
     pub first_selected_au_start_playlist_90khz_subticks: Option<i64>,
     pub last_selected_au_pts_clip_90khz_subticks: Option<i64>,
@@ -73,6 +77,12 @@ pub struct AvTimingReport {
     pub boundaries: Vec<AvBoundaryDiagnostic>,
 }
 
+fn access_unit_counts(timeline_count: usize, selection: Option<&PlayItemFrameSelection>) -> (usize, usize, usize) {
+    let duplicate_removed = selection.map_or(0, |plan| plan.dropped_frame_indices.len());
+    let post_duplicate = timeline_count.saturating_sub(duplicate_removed);
+    (timeline_count, post_duplicate, duplicate_removed)
+}
+
 fn playlist_pts(pts: i64, in_time_45khz: u64, segment_start: i64) -> Option<i64> {
     let in_subticks = i128::from(in_time_45khz) * 2 * SUBTICKS_PER_90KHZ_TICK;
     i64::try_from(i128::from(segment_start) + i128::from(pts) - in_subticks).ok()
@@ -90,6 +100,8 @@ fn summarize_audio(codec: &str, timelines: &[PlayItemAudioTimeline], plan: &Play
         let segment_start = video.play_items.get(i).map(|v| v.segment_start_playlist_90khz_subticks).unwrap_or(0);
         let in_pts = i128::from(timeline.in_time_45khz) * 2 * SUBTICKS_PER_90KHZ_TICK;
         let out_pts = i128::from(timeline.out_time_45khz) * 2 * SUBTICKS_PER_90KHZ_TICK;
+        let (playlist_eligible_count, post_duplicate_count, duplicate_removed_count) =
+            access_unit_counts(timeline.frame_count, selection);
         AudioPlayItemSummary {
             codec: codec.to_owned(),
             play_item_index: timeline.play_item_index.unwrap_or(i + 1),
@@ -97,8 +109,9 @@ fn summarize_audio(codec: &str, timelines: &[PlayItemAudioTimeline], plan: &Play
             audio_pid: items.get(i).map(|item| item.pid),
             mpls_in_time_45khz: timeline.in_time_45khz,
             mpls_out_time_45khz: timeline.out_time_45khz,
-            timeline_access_unit_count: timeline.frame_count,
-            selected_access_unit_count: timeline.frame_count.saturating_sub(selection.map_or(0, |p| p.dropped_frame_indices.len())),
+            playlist_eligible_access_unit_count: playlist_eligible_count,
+            post_duplicate_access_unit_count: post_duplicate_count,
+            duplicate_removed_access_unit_count: duplicate_removed_count,
             first_selected_au_pts_clip_90khz_subticks: first_selected.map(|f| f.pts_90khz_subticks),
             first_selected_au_start_playlist_90khz_subticks: first_selected.and_then(|f| playlist_pts(f.pts_90khz_subticks, timeline.in_time_45khz, segment_start)),
             last_selected_au_pts_clip_90khz_subticks: last_selected.map(|f| f.pts_90khz_subticks),
@@ -257,5 +270,23 @@ mod tests {
     #[test]
     fn maps_clip_pts_to_cumulative_playlist_time() {
         assert_eq!(playlist_pts(250 * 1_568, 100, 10_000 * 1_568), Some(10_050 * 1_568));
+    }
+
+    #[test]
+    fn audio_timing_counts_separate_playlist_eligibility_from_duplicate_removal() {
+        let selection = PlayItemFrameSelection {
+            clip_id: "00001".to_owned(),
+            play_item_index: Some(1),
+            selected_frame_indices: (0..8).collect(),
+            dropped_frame_indices: vec![8, 9],
+        };
+        let (eligible, post_duplicate, removed) = access_unit_counts(10, Some(&selection));
+        assert_eq!((eligible, post_duplicate, removed), (10, 8, 2));
+        assert_eq!(eligible, post_duplicate + removed);
+    }
+
+    #[test]
+    fn audio_timing_counts_all_playlist_eligible_units_when_no_selection_is_available() {
+        assert_eq!(access_unit_counts(10, None), (10, 10, 0));
     }
 }

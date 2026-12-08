@@ -1,10 +1,10 @@
 name: CI
 
 on:
-  # Run CI on every branch. Windows builds are deliberately main-only.
+  # Push-only CI: PR updates and manual dispatches do not start a run.
+  # Windows builds are deliberately main-only.
   push:
     branches: ['**']
-  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}

@@ -30,6 +30,7 @@ struct ClipVideoProbe {
     median_picture_interval_subticks: Option<i64>,
     frame_timing_provenance: Option<String>,
     codec_timing_provenance: Option<String>,
+    codec_frame_duration_90khz_subticks: Option<i64>,
     picture_units_are_frames: Option<bool>,
     picture_structure_provenance: Option<String>,
     whole_clip_access_unit_count: u64,
@@ -37,6 +38,10 @@ struct ClipVideoProbe {
     pes_count: u64,
     selected_timestamped_pes_count: usize,
     selected_picture_count: usize,
+    trimmed_before_playlist_start_count: usize,
+    trimmed_after_playlist_end_count: usize,
+    unknown_duration_retained_count: usize,
+    cross_play_item_eligible_count: usize,
     first_selected_picture: Option<TimedVideoUnit>,
     last_selected_picture: Option<TimedVideoUnit>,
     last_source_picture_pts: Option<i64>,
@@ -156,6 +161,10 @@ impl P2Median {
 struct PictureTimelineSummary {
     timestamped_picture_count: usize,
     selected_picture_count: usize,
+    trimmed_before_playlist_start_count: usize,
+    trimmed_after_playlist_end_count: usize,
+    unknown_duration_retained_count: usize,
+    cross_play_item_eligible_count: usize,
     first_selected_picture: Option<TimedVideoUnit>,
     last_selected_picture: Option<TimedVideoUnit>,
     last_source_picture_pts: Option<i64>,
@@ -168,7 +177,9 @@ struct PictureTimelineSummary {
 
 struct PictureTimelineAccumulator {
     input: i64,
-    output: i64,
+    segment_start: i64,
+    segment_end: i64,
+    playlist_end: i64,
     reorder: BinaryHeap<Reverse<(i64, u64)>>,
     next_sequence: u64,
     last_emitted_pts: Option<i64>,
@@ -177,6 +188,10 @@ struct PictureTimelineAccumulator {
     last_source_pts: Option<i64>,
     timestamped_picture_count: usize,
     selected_picture_count: usize,
+    trimmed_before_playlist_start_count: usize,
+    trimmed_after_playlist_end_count: usize,
+    unknown_duration_retained_count: usize,
+    cross_play_item_eligible_count: usize,
     first_selected_picture: Option<TimedVideoUnit>,
     last_selected_picture: Option<TimedVideoUnit>,
     strictly_increasing: bool,
@@ -189,9 +204,9 @@ struct PictureTimelineAccumulator {
 }
 
 impl PictureTimelineAccumulator {
-    fn new(input: i64, output: i64) -> Self {
+    fn new(input: i64, segment_start: i64, segment_end: i64, playlist_end: i64) -> Self {
         Self {
-            input, output,
+            input, segment_start, segment_end, playlist_end,
             reorder: BinaryHeap::with_capacity(MAX_PTS_REORDER_DEPTH + 1),
             next_sequence: 0,
             last_emitted_pts: None,
@@ -200,6 +215,10 @@ impl PictureTimelineAccumulator {
             last_source_pts: None,
             timestamped_picture_count: 0,
             selected_picture_count: 0,
+            trimmed_before_playlist_start_count: 0,
+            trimmed_after_playlist_end_count: 0,
+            unknown_duration_retained_count: 0,
+            cross_play_item_eligible_count: 0,
             first_selected_picture: None,
             last_selected_picture: None,
             strictly_increasing: true,
@@ -258,10 +277,31 @@ impl PictureTimelineAccumulator {
         });
     }
 
+    /// Test the complete presentation interval after mapping clip-local PTS into
+    /// concatenated playlist time. The valid playlist window is [0, playlist_end).
     fn record_selected(&mut self, mut picture: TimedVideoUnit) {
         let selected_pts = unwrap_near(picture.pts_subticks, self.input);
-        if selected_pts < self.input || selected_pts >= self.output { return; }
         picture.pts_subticks = selected_pts;
+        let Some(playlist_pts) = self.segment_start.checked_add(selected_pts.saturating_sub(self.input)) else {
+            self.trimmed_after_playlist_end_count += 1;
+            return;
+        };
+        let known_duration = picture.duration_subticks.filter(|duration| *duration > 0);
+        let picture_end = known_duration.and_then(|duration| playlist_pts.checked_add(duration));
+        if picture_end.is_some_and(|end| end <= 0) {
+            self.trimmed_before_playlist_start_count += 1;
+            return;
+        }
+        if playlist_pts >= self.playlist_end {
+            self.trimmed_after_playlist_end_count += 1;
+            return;
+        }
+        if picture_end.is_none() {
+            self.unknown_duration_retained_count += 1;
+        }
+        if playlist_pts < self.segment_start || picture_end.is_some_and(|end| end > self.segment_end) {
+            self.cross_play_item_eligible_count += 1;
+        }
         if self.first_selected_picture.is_none() {
             self.first_selected_picture = Some(picture.clone());
         }
@@ -301,6 +341,10 @@ impl PictureTimelineAccumulator {
         PictureTimelineSummary {
             timestamped_picture_count: self.timestamped_picture_count,
             selected_picture_count: self.selected_picture_count,
+            trimmed_before_playlist_start_count: self.trimmed_before_playlist_start_count,
+            trimmed_after_playlist_end_count: self.trimmed_after_playlist_end_count,
+            unknown_duration_retained_count: self.unknown_duration_retained_count,
+            cross_play_item_eligible_count: self.cross_play_item_eligible_count,
             first_selected_picture: if self.reorder_overflow { None } else { self.first_selected_picture },
             last_selected_picture: if self.reorder_overflow { None } else { self.last_selected_picture },
             last_source_picture_pts: self.last_source_pts,
@@ -358,6 +402,9 @@ pub struct VideoPlayItemDiagnostic {
     pub frame_timing_provenance: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub codec_timing_provenance: Option<String>,
+    /// Exact fixed picture duration parsed from codec sequence syntax; never PTS-estimated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codec_frame_duration_90khz_subticks: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub picture_units_are_frames: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -379,15 +426,24 @@ pub struct VideoPlayItemDiagnostic {
     pub video_access_units: Vec<VideoAccessUnitDiagnostic>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selected_timestamped_video_pes_count: Option<usize>,
-    /// Number of coded pictures with an exact PES PTS anchor in [IN, OUT).
+    /// Number of coded pictures with an exact PES PTS anchor mapped inside the playlist window.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selected_timestamp_anchored_access_unit_count: Option<usize>,
+    /// Number of complete picture intervals overlapping the playlist-global presentation window.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selected_picture_count: Option<usize>,
-    /// Confirmed complete video frames in this exact MPLS interval.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trimmed_before_playlist_start_picture_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trimmed_after_playlist_end_picture_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unknown_duration_retained_picture_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cross_play_item_eligible_picture_count: Option<usize>,
+    /// Confirmed complete frames whose presentation intervals overlap the playlist timeline.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selected_video_frame_count: Option<usize>,
-    /// Optional independent decoder output-frame count for this exact MPLS interval.
+    /// Optional independent FFmpeg count for this source clip's own [IN, OUT) interval.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decoder_selected_frame_count: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -398,10 +454,10 @@ pub struct VideoPlayItemDiagnostic {
     pub last_picture_pts_clip_90khz_subticks: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub first_picture_start_playlist_90khz_subticks: Option<i64>,
-    /// Natural end inferred from the next source-clip picture PTS, before MPLS OUT clipping.
+    /// Natural end inferred from the next source-clip picture PTS, without clipping at PlayItem OUT.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_picture_natural_end_playlist_90khz_subticks: Option<i64>,
-    /// Effective selected interval end, clipped to the PlayItem OUT endpoint.
+    /// Effective presentation interval end; may extend beyond this PlayItem's OUT endpoint.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_picture_end_playlist_90khz_subticks: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -451,6 +507,16 @@ pub struct VideoBoundaryDiagnostic {
     pub status: String,
 }
 
+fn playlist_duration_subticks(items: &[crate::DiscPlayItemReport]) -> Result<i64> {
+    let total = items.iter().try_fold(0i128, |sum, item| {
+        let duration = i128::from(item.out_time_45khz)
+            .checked_sub(i128::from(item.in_time_45khz))?;
+        if duration <= 0 { return None; }
+        sum.checked_add(duration.checked_mul(2 * 1_568)?)
+    }).context("invalid or overflowing concatenated playlist duration")?;
+    i64::try_from(total).context("concatenated playlist duration exceeds supported PTS range")
+}
+
 fn complete_selected_frame_sum(items: &[VideoPlayItemDiagnostic]) -> Option<usize> {
     if items.iter().all(|item| item.selected_video_frame_count.is_some()) {
         Some(items.iter().map(|item| item.selected_video_frame_count.unwrap_or(0)).sum())
@@ -473,17 +539,13 @@ fn complete_decoder_frame_sum(items: &[VideoPlayItemDiagnostic]) -> Option<u64> 
 
 fn decoder_validation_summary(
     requested: bool,
-    native_count: Option<usize>,
+    _native_count: Option<usize>,
     decoder_count: Option<u64>,
     items: &[VideoPlayItemDiagnostic],
 ) -> String {
     if !requested { return "not_requested".to_owned(); }
-    if let Some(decoder_count) = decoder_count {
-        return match native_count {
-            Some(native_count) if native_count as u64 == decoder_count => "match",
-            Some(_) => "mismatch",
-            None => "decoder_count_available_parser_count_incomplete",
-        }.to_owned();
+    if decoder_count.is_some() {
+        return "clip_local_ffmpeg_counts_available_not_comparable_to_playlist_global_eligibility".to_owned();
     }
     if items.iter().all(|item|
         item.decoder_validation_status.as_deref() == Some("ffmpeg_not_installed"))
@@ -499,11 +561,19 @@ pub struct VideoTimingReport {
     pub note: String,
     pub probe: String,
     pub decoder_validation_requested: bool,
-    /// Sum of confirmed complete frames in selected MPLS intervals, if all PlayItems are complete.
+    /// Decode-reference dependencies are not parsed by the current native picture scanner.
+    pub decode_dependency_analysis_status: String,
+    /// Sum of per-PlayItem picture candidates whose intervals overlap the playlist timeline.
+    /// Candidates from adjacent PlayItems are not content-deduplicated.
     pub selected_video_frame_count: Option<usize>,
-    /// Coded pictures with exact PES PTS anchors inside selected MPLS intervals.
+    pub trimmed_before_playlist_start_picture_count: Option<usize>,
+    pub trimmed_after_playlist_end_picture_count: Option<usize>,
+    pub unknown_duration_retained_picture_count: Option<usize>,
+    pub cross_play_item_eligible_picture_count: Option<usize>,
+    /// Coded pictures with exact PES PTS anchors inside the playlist timeline.
     pub timestamp_anchored_picture_count: usize,
-    /// Sum of independent decoder output frames, if every PlayItem was decoded successfully.
+    /// Sum of clip-local FFmpeg counts for each source's own [IN, OUT) interval.
+    /// This is not a playlist-global picture eligibility count.
     pub decoder_selected_frame_count: Option<u64>,
     pub decoder_validation_status: String,
     pub play_items: Vec<VideoPlayItemDiagnostic>,
@@ -583,6 +653,11 @@ const CODEC_PROBE_LIMIT: usize = 1024 * 1024;
 struct VideoCsvWriters {
     pes: Option<std::io::BufWriter<std::fs::File>>,
     access_units: Option<std::io::BufWriter<std::fs::File>>,
+    mpls_trimming: Option<std::io::BufWriter<std::fs::File>>,
+}
+
+fn csv_escape_video(value: &str) -> String {
+    format!("\"{}\"", value.replace('"', "\"\""))
 }
 
 fn write_pes_row(
@@ -665,6 +740,8 @@ fn probe_clip_reader<R: Read>(
     coding_type: u8,
     writers: &mut VideoCsvWriters,
     decoder_video_validation: bool,
+    segment_start: i64,
+    playlist_end: i64,
 ) -> Result<ClipVideoProbe> {
     use crate::native_video::{StreamingAccessUnitScanner, VideoCodec};
     let codec = match coding_type {
@@ -675,15 +752,19 @@ fn probe_clip_reader<R: Read>(
     };
     let input = i64::try_from(i128::from(item.in_time_45khz) * 2 * 1_568).unwrap_or(i64::MAX);
     let output = i64::try_from(i128::from(item.out_time_45khz) * 2 * 1_568).unwrap_or(i64::MAX);
+    let segment_duration = output.checked_sub(input).context("invalid PlayItem IN/OUT interval")?;
+    let segment_end = segment_start.checked_add(segment_duration)
+        .context("playlist segment endpoint exceeds timestamp range")?;
     let source_len = std::fs::metadata(source_path)
         .with_context(|| format!("reading video clip metadata {}", source_path.display()))?.len();
     let mut scanner = StreamingAccessUnitScanner::new(codec);
     let mut codec_probe = Vec::with_capacity(CODEC_PROBE_LIMIT.min(64 * 1024));
-    let mut timeline = PictureTimelineAccumulator::new(input, output);
+    let mut timeline = PictureTimelineAccumulator::new(input, segment_start, segment_end, playlist_end);
     let mut access_unit_count = 0u64;
     let mut selected_timestamped_pes_count = 0usize;
     let mut current_pes: Option<VideoPesTimestamp> = None;
     let mut callback_error: Option<std::io::Error> = None;
+
 
     let demux = crate::video_stream::demux_pid_reader(reader, pid, 0, |chunk| {
         let is_new_pes = current_pes.as_ref()
@@ -707,7 +788,8 @@ fn probe_clip_reader<R: Read>(
             if let Some(pts) = chunk.unwrapped_pts_90khz {
                 if let Ok(subticks) = i64::try_from(i128::from(pts) * 1_568) {
                     let selected = unwrap_near(subticks, input);
-                    if selected >= input && selected < output {
+                    let playlist_pts = segment_start.saturating_add(selected.saturating_sub(input));
+                    if playlist_pts >= 0 && playlist_pts < playlist_end {
                         selected_timestamped_pes_count += 1;
                     }
                 }
@@ -735,6 +817,8 @@ fn probe_clip_reader<R: Read>(
                 if let Some(raw_pts) = au.containing_pes_unwrapped_pts_90khz {
                     if let Ok(pts_subticks) = i64::try_from(i128::from(raw_pts) * 1_568) {
                         timeline.push(pts_subticks);
+                        // The complete interval is classified after the next picture PTS
+                        // establishes its duration in presentation order.
                     }
                 }
             }
@@ -758,6 +842,8 @@ fn probe_clip_reader<R: Read>(
             if let Some(raw_pts) = au.containing_pes_unwrapped_pts_90khz {
                 if let Ok(pts_subticks) = i64::try_from(i128::from(raw_pts) * 1_568) {
                     timeline.push(pts_subticks);
+                    // The complete interval is classified after the next picture PTS
+                    // establishes its duration in presentation order.
                 }
             }
         }
@@ -796,6 +882,19 @@ fn probe_clip_reader<R: Read>(
         "complete_pes_pts_anchor_per_progressive_picture"
     }.to_owned();
 
+    if let Some(writer) = writers.mpls_trimming.as_mut() {
+        writeln!(writer, "SUMMARY,VIDEO,{},{},playlist_global_picture_intervals,{},{},{},{},{},{},{}",
+            item.index, csv_escape_video(&item.clip_id),
+            if picture_timing_complete { timeline.trimmed_before_playlist_start_count.to_string() } else { String::new() },
+            if picture_timing_complete { timeline.trimmed_after_playlist_end_count.to_string() } else { String::new() },
+            if picture_timing_complete { timeline.selected_picture_count.to_string() } else { String::new() },
+            timeline.timestamped_picture_count,
+            if picture_timing_complete { timeline.unknown_duration_retained_count.to_string() } else { String::new() },
+            if picture_timing_complete { timeline.cross_play_item_eligible_count.to_string() } else { String::new() },
+            picture_timing_complete)
+            .context("writing playlist-global video interval summary")?;
+    }
+
     let frame_rate = if picture_timing_complete { timeline.frame_rate.clone() } else { None };
     let median_interval = if picture_timing_complete { timeline.median_interval_estimate } else { None };
     let inferred_final_picture_duration = timeline.final_picture_duration_inferred;
@@ -824,6 +923,7 @@ fn probe_clip_reader<R: Read>(
             })
         } else { None },
         codec_timing_provenance: timing.provenance.clone(),
+        codec_frame_duration_90khz_subticks: timing.frame_duration_90khz_subticks,
         picture_units_are_frames: timing.picture_units_are_frames,
         picture_structure_provenance: timing.picture_structure_provenance.clone(),
         whole_clip_access_unit_count: access_unit_count,
@@ -831,6 +931,10 @@ fn probe_clip_reader<R: Read>(
         pes_count: demux.pes_packets,
         selected_timestamped_pes_count,
         selected_picture_count: timeline.selected_picture_count,
+        trimmed_before_playlist_start_count: timeline.trimmed_before_playlist_start_count,
+        trimmed_after_playlist_end_count: timeline.trimmed_after_playlist_end_count,
+        unknown_duration_retained_count: timeline.unknown_duration_retained_count,
+        cross_play_item_eligible_count: timeline.cross_play_item_eligible_count,
         first_selected_picture: timeline.first_selected_picture,
         last_selected_picture: timeline.last_selected_picture,
         last_source_picture_pts: timeline.last_source_picture_pts,
@@ -845,11 +949,13 @@ fn probe_clip(
     pid: u16,
     coding_type: u8,
     writers: &mut VideoCsvWriters,
+    segment_start: i64,
+    playlist_end: i64,
 ) -> Result<ClipVideoProbe> {
     let file = std::fs::File::open(path)
         .with_context(|| format!("opening video clip {}", path.display()))?;
     let mut reader = BufReader::with_capacity(1024 * 1024, file);
-    probe_clip_reader(&mut reader, path, item, pid, coding_type, writers, false)
+    probe_clip_reader(&mut reader, path, item, pid, coding_type, writers, false, segment_start, playlist_end)
 }
 
 fn empty_item(item: &crate::DiscPlayItemReport, pid: Option<u16>, status: &str,
@@ -868,6 +974,7 @@ fn empty_item(item: &crate::DiscPlayItemReport, pid: Option<u16>, status: &str,
         median_picture_interval_method: None,
         frame_timing_provenance: None,
         codec_timing_provenance: None,
+        codec_frame_duration_90khz_subticks: None,
         picture_units_are_frames: None,
         picture_structure_provenance: None,
         whole_clip_ts_packet_count: None,
@@ -881,6 +988,10 @@ fn empty_item(item: &crate::DiscPlayItemReport, pid: Option<u16>, status: &str,
         selected_timestamped_video_pes_count: None,
         selected_timestamp_anchored_access_unit_count: None,
         selected_picture_count: None,
+        trimmed_before_playlist_start_picture_count: None,
+        trimmed_after_playlist_end_picture_count: None,
+        unknown_duration_retained_picture_count: None,
+        cross_play_item_eligible_picture_count: None,
         selected_video_frame_count: None,
         decoder_selected_frame_count: None,
         decoder_validation_status: None,
@@ -903,7 +1014,6 @@ fn empty_item(item: &crate::DiscPlayItemReport, pid: Option<u16>, status: &str,
 fn diagnostic_for_item(item: &crate::DiscPlayItemReport, pid: u16, probe: &ClipVideoProbe, start: i64)
     -> VideoPlayItemDiagnostic {
     let input = i64::try_from(i128::from(item.in_time_45khz) * 2 * 1_568).unwrap_or(i64::MAX);
-    let output = i64::try_from(i128::from(item.out_time_45khz) * 2 * 1_568).unwrap_or(i64::MAX);
     let first = probe.first_selected_picture.as_ref();
     let last = probe.last_selected_picture.as_ref();
     let first_playlist = first.map(|frame|
@@ -912,41 +1022,14 @@ fn diagnostic_for_item(item: &crate::DiscPlayItemReport, pid: u16, probe: &ClipV
         .and_then(|duration| frame.pts_subticks.checked_add(duration)));
     let natural_end_playlist = natural_end_clip.map(|end|
         start.saturating_add(end.saturating_sub(input)));
-    // MPLS OUT is the exclusive end of this PlayItem's selected presentation interval.
-    // A final source-clip picture has a natural duration only when the complete
-    // source-clip PTS sequence demonstrated a stable adjacent-picture cadence.
-    let is_final_source_picture = last.zip(probe.last_source_picture_pts)
-        .map(|(selected, final_picture)| selected.pts_subticks == unwrap_near(final_picture, input))
-        .unwrap_or(false);
-    let effective_end_clip = match natural_end_clip {
-        Some(end) => Some(end.min(output)),
-        None if probe.picture_timing_complete && is_final_source_picture && last.is_some() => Some(output),
-        None => None,
-    };
-    let effective_end_playlist = effective_end_clip.map(|end|
-        start.saturating_add(end.saturating_sub(input)));
-    let effective_duration = last.zip(effective_end_clip)
-        .and_then(|(frame, end)| end.checked_sub(frame.pts_subticks));
+    // Do not clip a picture's natural interval at its source PlayItem OUT:
+    // its tail may occupy the next PlayItem's playlist segment.
+    let effective_end_playlist = natural_end_playlist;
+    let effective_duration = last.and_then(|frame| frame.duration_subticks);
     let effective_duration_minus_median = effective_duration.zip(probe.median_picture_interval_subticks)
         .map(|(duration, median)| duration.saturating_sub(median));
-    let effective_end_provenance = match (natural_end_clip, effective_end_clip) {
-        (Some(natural), Some(effective)) if natural > output && effective == output
-            && is_final_source_picture && last
-                .and_then(|frame| frame.duration_provenance.as_deref())
-                == Some("stable_adjacent_picture_PTS_cadence_mean") =>
-            Some("stable_adjacent_picture_PTS_cadence_inferred_natural_end_clipped_at_MPLS_OUT".to_owned()),
-        (Some(natural), Some(effective)) if natural > output && effective == output =>
-            Some("MPLS_OUT_clips_natural_picture_interval".to_owned()),
-        (Some(_), Some(_)) if is_final_source_picture && last
-            .and_then(|frame| frame.duration_provenance.as_deref())
-            == Some("stable_adjacent_picture_PTS_cadence_mean") =>
-            Some("stable_adjacent_picture_PTS_cadence_inferred_final_picture_end".to_owned()),
-        (Some(_), Some(_)) => Some("next_picture_PTS".to_owned()),
-        (None, Some(_)) if is_final_source_picture && probe.picture_timing_complete =>
-            Some("MPLS_OUT_endpoint_final_source_picture_natural_duration_unknown".to_owned()),
-        _ => None,
-    };
-    let duration_clipped = natural_end_clip.map(|end| end > output);
+    let effective_end_provenance = last.and_then(|frame| frame.duration_provenance.clone());
+    let duration_clipped = Some(false);
     VideoPlayItemDiagnostic {
         play_item_index: item.index,
         clip_id: item.clip_id.clone(),
@@ -954,9 +1037,9 @@ fn diagnostic_for_item(item: &crate::DiscPlayItemReport, pid: u16, probe: &ClipV
         mpls_in_time_45khz: item.in_time_45khz,
         mpls_out_time_45khz: item.out_time_45khz,
         status: if probe.picture_timing_complete && first.is_some() {
-            "complete_picture_pts_and_adjacent_durations"
+            "complete_picture_pts_and_adjacent_durations_playlist_global_eligibility"
         } else if probe.selected_picture_count == 0 {
-            "no_picture_pts_in_playitem_range"
+            "no_picture_intervals_overlap_playlist_timeline"
         } else {
             "partial_picture_timing_not_sufficient_for_boundary_verdict"
         }.to_owned(),
@@ -967,6 +1050,7 @@ fn diagnostic_for_item(item: &crate::DiscPlayItemReport, pid: u16, probe: &ClipV
         median_picture_interval_method: probe.median_picture_interval_subticks.map(|_| "P² online median estimate (approximate)".to_owned()),
         frame_timing_provenance: probe.frame_timing_provenance.clone(),
         codec_timing_provenance: probe.codec_timing_provenance.clone(),
+        codec_frame_duration_90khz_subticks: probe.codec_frame_duration_90khz_subticks,
         picture_units_are_frames: probe.picture_units_are_frames,
         picture_structure_provenance: probe.picture_structure_provenance.clone(),
         whole_clip_ts_packet_count: Some(probe.ts_packet_count),
@@ -980,6 +1064,10 @@ fn diagnostic_for_item(item: &crate::DiscPlayItemReport, pid: u16, probe: &ClipV
         selected_timestamped_video_pes_count: Some(probe.selected_timestamped_pes_count),
         selected_timestamp_anchored_access_unit_count: Some(probe.selected_picture_count),
         selected_picture_count: if probe.picture_timing_complete { Some(probe.selected_picture_count) } else { None },
+        trimmed_before_playlist_start_picture_count: probe.picture_timing_complete.then_some(probe.trimmed_before_playlist_start_count),
+        trimmed_after_playlist_end_picture_count: probe.picture_timing_complete.then_some(probe.trimmed_after_playlist_end_count),
+        unknown_duration_retained_picture_count: probe.picture_timing_complete.then_some(probe.unknown_duration_retained_count),
+        cross_play_item_eligible_picture_count: probe.picture_timing_complete.then_some(probe.cross_play_item_eligible_count),
         selected_video_frame_count: if probe.picture_timing_complete { Some(probe.selected_picture_count) } else { None },
         decoder_selected_frame_count: probe.decoder_selected_frame_count,
         decoder_validation_status: probe.decoder_validation_status.clone(),
@@ -1071,6 +1159,7 @@ pub fn collect_with_csv(
     }
 
     let mut diagnostics = Vec::with_capacity(items.len());
+    let playlist_end = playlist_duration_subticks(items)?;
     let mut playlist_start = 0i64;
     for item in items {
         let pids = &item.playlist_primary_video_pids;
@@ -1084,7 +1173,7 @@ pub fn collect_with_csv(
         } else {
             let pid = pids[0];
             let coding_type = coding_types[0];
-            match probe_clip(Path::new(&item.stream_path), item, pid, coding_type, &mut writers) {
+            match probe_clip(Path::new(&item.stream_path), item, pid, coding_type, &mut writers, playlist_start, playlist_end) {
                 Ok(probe) => diagnostic_for_item(item, pid, &probe, playlist_start),
                 Err(error) => {
                     let error = format!("{error:#}");
@@ -1100,21 +1189,35 @@ pub fn collect_with_csv(
     }
     if let Some(writer) = writers.pes.as_mut() { writer.flush().context("flushing streamed PES CSV")?; }
     if let Some(writer) = writers.access_units.as_mut() { writer.flush().context("flushing streamed access-unit CSV")?; }
+    if let Some(writer) = writers.mpls_trimming.as_mut() { writer.flush().context("flushing video MPLS trimming CSV")?; }
 
     let boundaries = build_boundaries(&diagnostics);
     let selected_video_frame_count = complete_selected_frame_sum(&diagnostics);
     let timestamp_anchored_picture_count = timestamp_anchored_picture_sum(&diagnostics);
+    let trimmed_before_playlist_start_picture_count = diagnostics.iter()
+        .try_fold(0usize, |sum, item| sum.checked_add(item.trimmed_before_playlist_start_picture_count?));
+    let trimmed_after_playlist_end_picture_count = diagnostics.iter()
+        .try_fold(0usize, |sum, item| sum.checked_add(item.trimmed_after_playlist_end_picture_count?));
+    let unknown_duration_retained_picture_count = diagnostics.iter()
+        .try_fold(0usize, |sum, item| sum.checked_add(item.unknown_duration_retained_picture_count?));
+    let cross_play_item_eligible_picture_count = diagnostics.iter()
+        .try_fold(0usize, |sum, item| sum.checked_add(item.cross_play_item_eligible_picture_count?));
     let decoder_selected_frame_count = complete_decoder_frame_sum(&diagnostics);
     let decoder_validation_status = decoder_validation_summary(
         false, selected_video_frame_count, decoder_selected_frame_count, &diagnostics,
     );
     Ok(VideoTimingReport {
-        note: "Incremental native Rust TS/PES demux and AVC/HEVC/MPEG-2 picture-start scan. PES payload chunks are consumed as transport packets arrive; only the PES header, bounded codec-parameter probe, a bounded 128-picture PTS reorder window, and compact timing summaries are retained. The median adjacent-picture interval is a P² online estimate and is explicitly labelled approximate. A picture PTS is accepted only from the PES timestamp anchoring the first picture AU in that PES. When every progressive picture has its own anchor, each picture's natural duration is derived from the next picture PTS in presentation order. The final source-clip picture's natural duration is inferred from the mean adjacent-picture PTS interval only when all observed intervals span no more than one 90 kHz tick; otherwise it remains unknown. The inferred natural end is kept distinct from its effective selected end clipped at MPLS OUT. Detailed PES/AU CSV records are written as they become complete when --debug is enabled. PTS values are in 1/1568 of a 90 kHz tick; MPLS IN/OUT values are in 45 kHz ticks. Diagnostic only; remux and audio selection are unchanged.".to_owned(),
+        note: "Incremental native Rust TS/PES demux and AVC/HEVC/MPEG-2 picture-start scan. Picture eligibility uses complete presentation intervals mapped into concatenated playlist time [0, playlist OUT), preserving incoming pre-IN and outgoing post-OUT candidates that overlap the valid playlist timeline. Unknown-duration pictures are retained conservatively when their start precedes playlist OUT. Per-PlayItem eligible counts are candidate counts and are not content-deduplicated. Decode-reference dependencies are not analysed, so outside-window counts are presentation exclusions, not proof that a coded picture is safe to remove from a decodable stream. The optional FFmpeg check remains clip-local and is not compared with playlist-global candidate counts. Aggregate video durations use the codec-signalled fixed picture duration multiplied by the counted pictures. The P² median adjacent-PTS interval remains an approximate diagnostic only and is never used as a duration basis. If the codec does not provide an unambiguous fixed picture duration, aggregate codec-duration values remain unavailable. Detailed PES/AU CSV records are written as they become complete when requested. PTS values are in 1/1568 of a 90 kHz tick; MPLS IN/OUT values are in 45 kHz ticks. Diagnostic only; remux and audio selection are unchanged.".to_owned(),
         probe: "streaming native Rust TS/PES demux + incremental AVC/HEVC/MPEG-2 picture-boundary parser; adjacent-picture PTS duration inference".to_owned(),
         play_items: diagnostics,
         boundaries,
         decoder_validation_requested: false,
+        decode_dependency_analysis_status: "not_analyzed".to_owned(),
         selected_video_frame_count,
+        trimmed_before_playlist_start_picture_count,
+        trimmed_after_playlist_end_picture_count,
+        unknown_duration_retained_picture_count,
+        cross_play_item_eligible_picture_count,
         timestamp_anchored_picture_count,
         decoder_selected_frame_count,
         decoder_validation_status,
@@ -1145,15 +1248,17 @@ impl VideoTimingPacketStream {
         items: &[crate::DiscPlayItemReport],
         pes_csv: Option<&Path>,
         access_units_csv: Option<&Path>,
+        mpls_trimming_csv: Option<&Path>,
         decoder_video_validation: bool,
     ) -> Result<Self> {
         let (sender, receiver) = std::sync::mpsc::sync_channel(128);
         let items = items.to_vec();
         let pes_csv = pes_csv.map(Path::to_path_buf);
         let access_units_csv = access_units_csv.map(Path::to_path_buf);
+        let mpls_trimming_csv = mpls_trimming_csv.map(Path::to_path_buf);
         let worker = std::thread::Builder::new()
             .name("video-timing-stream".to_owned())
-            .spawn(move || collect_from_packet_channel(items, receiver, pes_csv.as_deref(), access_units_csv.as_deref(), decoder_video_validation))
+            .spawn(move || collect_from_packet_channel(items, receiver, pes_csv.as_deref(), access_units_csv.as_deref(), mpls_trimming_csv.as_deref(), decoder_video_validation))
             .context("starting incremental video timing worker")?;
         Ok(Self { sender, worker })
     }
@@ -1254,10 +1359,17 @@ fn collect_from_packet_channel(
     receiver: std::sync::mpsc::Receiver<VideoPacketMessage>,
     pes_csv: Option<&Path>,
     access_units_csv: Option<&Path>,
+    mpls_trimming_csv: Option<&Path>,
     decoder_video_validation: bool,
 ) -> Result<VideoTimingReport> {
     let mut reader = VideoPacketChannelReader::new(receiver);
     let mut writers = VideoCsvWriters::default();
+    if let Some(path) = mpls_trimming_csv {
+        let file = std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
+        let mut writer = std::io::BufWriter::new(file);
+        writeln!(writer, "record_type,stream,play_item_index,clip_id,unit_type,before_playlist_start,after_playlist_end,eligible_candidates,input_total,unknown_duration_retained,cross_play_item_candidates,picture_timing_complete")?;
+        writers.mpls_trimming = Some(writer);
+    }
     if let Some(path) = pes_csv {
         let file = std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
         let mut writer = std::io::BufWriter::new(file);
@@ -1272,6 +1384,7 @@ fn collect_from_packet_channel(
     }
 
     let mut diagnostics = Vec::with_capacity(items.len());
+    let playlist_end = playlist_duration_subticks(&items)?;
     let mut playlist_start = 0i64;
     for item in &items {
         reader.begin_item();
@@ -1288,7 +1401,7 @@ fn collect_from_packet_channel(
         } else {
             let pid = pids[0];
             let coding_type = coding_types[0];
-            match probe_clip_reader(&mut reader, Path::new(&item.stream_path), item, pid, coding_type, &mut writers, decoder_video_validation) {
+            match probe_clip_reader(&mut reader, Path::new(&item.stream_path), item, pid, coding_type, &mut writers, decoder_video_validation, playlist_start, playlist_end) {
                 Ok(probe) => diagnostic_for_item(item, pid, &probe, playlist_start),
                 Err(error) => {
                     reader.discard_item()?;
@@ -1309,17 +1422,30 @@ fn collect_from_packet_channel(
     let boundaries = build_boundaries(&diagnostics);
     let selected_video_frame_count = complete_selected_frame_sum(&diagnostics);
     let timestamp_anchored_picture_count = timestamp_anchored_picture_sum(&diagnostics);
+    let trimmed_before_playlist_start_picture_count = diagnostics.iter()
+        .try_fold(0usize, |sum, item| sum.checked_add(item.trimmed_before_playlist_start_picture_count?));
+    let trimmed_after_playlist_end_picture_count = diagnostics.iter()
+        .try_fold(0usize, |sum, item| sum.checked_add(item.trimmed_after_playlist_end_picture_count?));
+    let unknown_duration_retained_picture_count = diagnostics.iter()
+        .try_fold(0usize, |sum, item| sum.checked_add(item.unknown_duration_retained_picture_count?));
+    let cross_play_item_eligible_picture_count = diagnostics.iter()
+        .try_fold(0usize, |sum, item| sum.checked_add(item.cross_play_item_eligible_picture_count?));
     let decoder_selected_frame_count = complete_decoder_frame_sum(&diagnostics);
     let decoder_validation_status = decoder_validation_summary(
         decoder_video_validation, selected_video_frame_count, decoder_selected_frame_count, &diagnostics,
     );
     Ok(VideoTimingReport {
-        note: "Incremental native Rust TS/PES demux and AVC/HEVC/MPEG-2 picture-start scan. Selected video PID packets are routed directly from the shared playlist pass through a bounded in-memory channel; no video transport or elementary-stream spool is created. PES payload chunks are consumed incrementally. Only the PES header, bounded codec-parameter probe, a bounded 128-picture PTS reorder window, and compact timing summaries are retained. The median adjacent-picture interval is a P² online estimate and is explicitly labelled approximate. A picture PTS is accepted only from the PES timestamp anchoring the first picture AU in that PES. When every progressive picture has its own anchor, each picture's natural duration is derived from the next picture PTS in presentation order. The final source-clip picture's natural duration is inferred from the mean adjacent-picture PTS interval only when all observed intervals span no more than one 90 kHz tick; otherwise it remains unknown. Detailed PES/AU CSV records are written as they become complete when requested. PTS values are in 1/1568 of a 90 kHz tick; MPLS IN/OUT values are in 45 kHz ticks. Diagnostic only; remux and audio selection are unchanged.".to_owned(),
+        note: "Incremental native Rust TS/PES demux and AVC/HEVC/MPEG-2 picture-start scan. Selected video PID packets are routed directly from the shared playlist pass through a bounded in-memory channel; no video transport or elementary-stream spool is created. Picture eligibility uses complete presentation intervals mapped from clip-local PTS into concatenated playlist time [0, playlist OUT), preserving incoming pre-IN and outgoing post-OUT candidates that overlap the valid playlist timeline. Unknown-duration pictures are retained conservatively when their start precedes playlist OUT. Per-PlayItem eligible counts are candidate counts and are not content-deduplicated or decode-dependency validated. Aggregate video durations use the codec-signalled fixed picture duration multiplied by the counted pictures; the approximate P² median PTS interval is diagnostic only. The median adjacent-picture interval is a P² online estimate. Detailed PES/AU CSV records are written as they become complete when requested. PTS values are in 1/1568 of a 90 kHz tick; MPLS IN/OUT values are in 45 kHz ticks. Diagnostic only; remux and audio selection are unchanged.".to_owned(),
         probe: "shared-pass selected-video-PID routing + bounded packet channel + incremental TS/PES demux + streaming AVC/HEVC/MPEG-2 picture-boundary parser; adjacent-picture PTS duration inference".to_owned(),
         play_items: diagnostics,
         boundaries,
         decoder_validation_requested: decoder_video_validation,
+        decode_dependency_analysis_status: "not_analyzed".to_owned(),
         selected_video_frame_count,
+        trimmed_before_playlist_start_picture_count,
+        trimmed_after_playlist_end_picture_count,
+        unknown_duration_retained_picture_count,
+        cross_play_item_eligible_picture_count,
         timestamp_anchored_picture_count,
         decoder_selected_frame_count,
         decoder_validation_status,
@@ -1436,7 +1562,7 @@ mod tests {
 
     #[test]
     fn streaming_picture_timeline_reorders_and_retains_only_selected_edges() {
-        let mut timeline = PictureTimelineAccumulator::new(100, 450);
+        let mut timeline = PictureTimelineAccumulator::new(100, 0, 350, 350);
         for pts in [300, 100, 200, 400, 500] {
             timeline.push(pts);
         }
@@ -1454,7 +1580,7 @@ mod tests {
 
     #[test]
     fn streaming_picture_timeline_marks_reorder_beyond_window_indeterminate() {
-        let mut timeline = PictureTimelineAccumulator::new(-10, 1_000);
+        let mut timeline = PictureTimelineAccumulator::new(-10, 0, 1_010, 1_010);
         for pts in 0..=(MAX_PTS_REORDER_DEPTH as i64) {
             timeline.push(pts);
         }
@@ -1497,7 +1623,7 @@ mod tests {
 
     #[test]
     fn duplicate_pts_prevent_streaming_final_picture_extrapolation() {
-        let mut timeline = PictureTimelineAccumulator::new(0, 1_000);
+        let mut timeline = PictureTimelineAccumulator::new(0, 0, 1_000, 1_000);
         for pts in [0, 100, 100, 200, 300, 400] {
             timeline.push(pts);
         }
@@ -1577,6 +1703,62 @@ mod tests {
         let (count, status) = decode_selected_video_frames(temp.path(), 0x0100, 9_000, 36_000);
         assert_eq!(status.as_deref(), Some("ffmpeg_decoded_selected_mpls_interval"));
         assert_eq!(count, Some(15));
+    }
+
+    fn timed_unit_with_duration(pts: i64, duration: Option<i64>) -> TimedVideoUnit {
+        TimedVideoUnit {
+            pts_subticks: pts,
+            duration_subticks: duration,
+            duration_provenance: duration.map(|_| "test".to_owned()),
+            pts_provenance: "test".to_owned(),
+        }
+    }
+
+    #[test]
+    fn playlist_global_eligibility_keeps_incoming_pre_in_picture_overlapping_previous_segment() {
+        let mut timeline = PictureTimelineAccumulator::new(100, 1_000, 2_000, 3_000);
+        timeline.record_selected(timed_unit_with_duration(90, Some(20))); // maps to [990, 1010)
+        let summary = timeline.finish();
+        assert_eq!(summary.selected_picture_count, 1);
+        assert_eq!(summary.cross_play_item_eligible_count, 1);
+    }
+
+    #[test]
+    fn playlist_global_eligibility_keeps_outgoing_post_out_picture_overlapping_next_segment() {
+        let mut timeline = PictureTimelineAccumulator::new(100, 0, 1_000, 2_000);
+        timeline.record_selected(timed_unit_with_duration(1_090, Some(20))); // maps to [990, 1010)
+        let summary = timeline.finish();
+        assert_eq!(summary.selected_picture_count, 1);
+        assert_eq!(summary.cross_play_item_eligible_count, 1);
+    }
+
+    #[test]
+    fn playlist_global_eligibility_trims_wholly_pre_start_and_keeps_start_straddler() {
+        let mut timeline = PictureTimelineAccumulator::new(100, 0, 1_000, 1_000);
+        timeline.record_selected(timed_unit_with_duration(50, Some(20))); // [-50, -30)
+        timeline.record_selected(timed_unit_with_duration(90, Some(20))); // [-10, 10)
+        let summary = timeline.finish();
+        assert_eq!(summary.trimmed_before_playlist_start_count, 1);
+        assert_eq!(summary.selected_picture_count, 1);
+    }
+
+    #[test]
+    fn playlist_global_eligibility_keeps_final_out_straddler_and_trims_exact_out_start() {
+        let mut timeline = PictureTimelineAccumulator::new(100, 0, 1_000, 1_000);
+        timeline.record_selected(timed_unit_with_duration(1_090, Some(20))); // [990, 1010)
+        timeline.record_selected(timed_unit_with_duration(1_100, Some(20))); // [1000, 1020)
+        let summary = timeline.finish();
+        assert_eq!(summary.selected_picture_count, 1);
+        assert_eq!(summary.trimmed_after_playlist_end_count, 1);
+    }
+
+    #[test]
+    fn playlist_global_eligibility_retains_unknown_duration_conservatively() {
+        let mut timeline = PictureTimelineAccumulator::new(100, 0, 1_000, 1_000);
+        timeline.record_selected(timed_unit_with_duration(90, None)); // starts at -10
+        let summary = timeline.finish();
+        assert_eq!(summary.selected_picture_count, 1);
+        assert_eq!(summary.unknown_duration_retained_count, 1);
     }
 
     #[test]
