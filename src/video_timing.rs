@@ -564,10 +564,10 @@ pub struct VideoTimingReport {
     /// Sum of per-PlayItem candidates whose intervals overlap the playlist timeline.
     /// Candidates from adjacent PlayItems are not content-deduplicated.
     pub selected_video_frame_count: Option<usize>,
-    pub trimmed_before_playlist_start_picture_count: usize,
-    pub trimmed_after_playlist_end_picture_count: usize,
-    pub unknown_duration_retained_picture_count: usize,
-    pub cross_play_item_eligible_picture_count: usize,
+    pub trimmed_before_playlist_start_picture_count: Option<usize>,
+    pub trimmed_after_playlist_end_picture_count: Option<usize>,
+    pub unknown_duration_retained_picture_count: Option<usize>,
+    pub cross_play_item_eligible_picture_count: Option<usize>,
     /// Coded pictures with exact PES PTS anchors inside the playlist timeline.
     pub timestamp_anchored_picture_count: usize,
     /// Sum of independent decoder output frames, if every PlayItem was decoded successfully.
@@ -761,7 +761,7 @@ fn probe_clip_reader<R: Read>(
     let mut selected_timestamped_pes_count = 0usize;
     let mut current_pes: Option<VideoPesTimestamp> = None;
     let mut callback_error: Option<std::io::Error> = None;
-remove counters
+
 
     let demux = crate::video_stream::demux_pid_reader(reader, pid, 0, |chunk| {
         let is_new_pes = current_pes.as_ref()
@@ -1007,7 +1007,6 @@ fn empty_item(item: &crate::DiscPlayItemReport, pid: Option<u16>, status: &str,
 fn diagnostic_for_item(item: &crate::DiscPlayItemReport, pid: u16, probe: &ClipVideoProbe, start: i64)
     -> VideoPlayItemDiagnostic {
     let input = i64::try_from(i128::from(item.in_time_45khz) * 2 * 1_568).unwrap_or(i64::MAX);
-    let output = i64::try_from(i128::from(item.out_time_45khz) * 2 * 1_568).unwrap_or(i64::MAX);
     let first = probe.first_selected_picture.as_ref();
     let last = probe.last_selected_picture.as_ref();
     let first_playlist = first.map(|frame|
@@ -1018,7 +1017,6 @@ fn diagnostic_for_item(item: &crate::DiscPlayItemReport, pid: u16, probe: &ClipV
         start.saturating_add(end.saturating_sub(input)));
     // Do not clip a picture's natural interval at its source PlayItem OUT:
     // its tail may occupy the next PlayItem's playlist segment.
-    let effective_end_clip = natural_end_clip;
     let effective_end_playlist = natural_end_playlist;
     let effective_duration = last.and_then(|frame| frame.duration_subticks);
     let effective_duration_minus_median = effective_duration.zip(probe.median_picture_interval_subticks)
@@ -1189,13 +1187,13 @@ pub fn collect_with_csv(
     let selected_video_frame_count = complete_selected_frame_sum(&diagnostics);
     let timestamp_anchored_picture_count = timestamp_anchored_picture_sum(&diagnostics);
     let trimmed_before_playlist_start_picture_count = diagnostics.iter()
-        .filter_map(|item| item.trimmed_before_playlist_start_picture_count).sum();
+        .try_fold(0usize, |sum, item| sum.checked_add(item.trimmed_before_playlist_start_picture_count?));
     let trimmed_after_playlist_end_picture_count = diagnostics.iter()
-        .filter_map(|item| item.trimmed_after_playlist_end_picture_count).sum();
+        .try_fold(0usize, |sum, item| sum.checked_add(item.trimmed_after_playlist_end_picture_count?));
     let unknown_duration_retained_picture_count = diagnostics.iter()
-        .filter_map(|item| item.unknown_duration_retained_picture_count).sum();
+        .try_fold(0usize, |sum, item| sum.checked_add(item.unknown_duration_retained_picture_count?));
     let cross_play_item_eligible_picture_count = diagnostics.iter()
-        .filter_map(|item| item.cross_play_item_eligible_picture_count).sum();
+        .try_fold(0usize, |sum, item| sum.checked_add(item.cross_play_item_eligible_picture_count?));
     let decoder_selected_frame_count = complete_decoder_frame_sum(&diagnostics);
     let decoder_validation_status = decoder_validation_summary(
         false, selected_video_frame_count, decoder_selected_frame_count, &diagnostics,
@@ -1416,13 +1414,13 @@ fn collect_from_packet_channel(
     let selected_video_frame_count = complete_selected_frame_sum(&diagnostics);
     let timestamp_anchored_picture_count = timestamp_anchored_picture_sum(&diagnostics);
     let trimmed_before_playlist_start_picture_count = diagnostics.iter()
-        .filter_map(|item| item.trimmed_before_playlist_start_picture_count).sum();
+        .try_fold(0usize, |sum, item| sum.checked_add(item.trimmed_before_playlist_start_picture_count?));
     let trimmed_after_playlist_end_picture_count = diagnostics.iter()
-        .filter_map(|item| item.trimmed_after_playlist_end_picture_count).sum();
+        .try_fold(0usize, |sum, item| sum.checked_add(item.trimmed_after_playlist_end_picture_count?));
     let unknown_duration_retained_picture_count = diagnostics.iter()
-        .filter_map(|item| item.unknown_duration_retained_picture_count).sum();
+        .try_fold(0usize, |sum, item| sum.checked_add(item.unknown_duration_retained_picture_count?));
     let cross_play_item_eligible_picture_count = diagnostics.iter()
-        .filter_map(|item| item.cross_play_item_eligible_picture_count).sum();
+        .try_fold(0usize, |sum, item| sum.checked_add(item.cross_play_item_eligible_picture_count?));
     let decoder_selected_frame_count = complete_decoder_frame_sum(&diagnostics);
     let decoder_validation_status = decoder_validation_summary(
         decoder_video_validation, selected_video_frame_count, decoder_selected_frame_count, &diagnostics,
