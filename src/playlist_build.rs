@@ -530,7 +530,7 @@ impl BoundaryCaptureRawCapture {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct MplsTrimCounts {
-    // Codec slot: TrueHD=0, AC-3=1. Reason slot: before-IN=0, after-OUT=1.
+    // Codec slot: TrueHD=0, AC-3=1. Reason slot: before-playlist-IN=0, after-playlist-OUT=1.
     by_codec: [[usize; 2]; 2],
 }
 
@@ -723,6 +723,10 @@ impl PlaylistDiagnosticCapture {
                 .and_then(|value| value.checked_add(capture.incoming.bytes.len()))
                 .and_then(|value| value.checked_add(capture.playlist_start.bytes.len()))
                 .and_then(|value| value.checked_add(capture.playlist_end.bytes.len()))
+                .and_then(|value| capture.outgoing_ac3_tail.iter().try_fold(value, |sum, pending|
+                    sum.checked_add(pending.frame.compressed_bytes.len())))
+                .and_then(|value| capture.playlist_end_tail.iter().try_fold(value, |sum, pending|
+                    sum.checked_add(pending.frame.compressed_bytes.len())))
                 .context("aggregate boundary capture byte count overflow")
         })?;
         ensure!(total <= MAX_BOUNDARY_CAPTURE_TOTAL_BYTES,
