@@ -590,20 +590,6 @@ fn csv_escape_video(value: &str) -> String {
     format!("\"{}\"", value.replace('"', "\"\""))
 }
 
-fn write_video_mpls_trim_row(
-    writer: &mut std::io::BufWriter<std::fs::File>,
-    item: &crate::DiscPlayItemReport,
-    au: &crate::native_video::StreamingAccessUnit,
-    reason: &str,
-    pts_subticks: i64,
-) -> std::io::Result<()> {
-    writeln!(writer, "FRAME,VIDEO,{},{},{},{},{},{},{},{},{},{},{},,,,",
-        item.index, csv_escape_video(&item.clip_id), reason, pts_subticks,
-        item.in_time_45khz, item.out_time_45khz, au.access_unit_index,
-        au.elementary_start, au.elementary_end, au.containing_pes_index,
-        csv_escape_video(&item.stream_path))
-}
-
 fn write_pes_row(
     writer: &mut std::io::BufWriter<std::fs::File>,
     item: &crate::DiscPlayItemReport,
@@ -767,13 +753,6 @@ fn probe_clip_reader<R: Read>(
                             mpls_retained += 1; "retained"
                         };
                         mpls_input += 1;
-                        if let Some(writer) = writers.mpls_trimming.as_mut() {
-                            if callback_error.is_none() {
-                                if let Err(error) = write_video_mpls_trim_row(writer, item, &au, reason, selected_pts) {
-                                    callback_error = Some(error);
-                                }
-                            }
-                        }
                     }
                 }
             }
@@ -806,13 +785,6 @@ fn probe_clip_reader<R: Read>(
                         mpls_retained += 1; "retained"
                     };
                     mpls_input += 1;
-                    if let Some(writer) = writers.mpls_trimming.as_mut() {
-                        if callback_error.is_none() {
-                            if let Err(error) = write_video_mpls_trim_row(writer, item, &au, reason, selected_pts) {
-                                callback_error = Some(error);
-                            }
-                        }
-                    }
                 }
             }
         }
@@ -821,7 +793,7 @@ fn probe_clip_reader<R: Read>(
         return Err(anyhow::Error::from(error)).context("writing streamed video diagnostics");
     }
     if let Some(writer) = writers.mpls_trimming.as_mut() {
-        writeln!(writer, "SUMMARY,VIDEO,{},{},all_frames,,,,,,,,,{},{},{},{}",
+        writeln!(writer, "SUMMARY,VIDEO,{},{},timestamp_anchored_picture_units,{},{},{},{}",
             item.index, csv_escape_video(&item.clip_id), mpls_before_in, mpls_after_out,
             mpls_retained, mpls_input).context("writing video MPLS trimming summary")?;
     }
@@ -1325,7 +1297,7 @@ fn collect_from_packet_channel(
     if let Some(path) = mpls_trimming_csv {
         let file = std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
         let mut writer = std::io::BufWriter::new(file);
-        writeln!(writer, "record_type,stream,play_item_index,clip_id,reason,pts_90khz_subticks,mpls_in_time_45khz,mpls_out_time_45khz,access_unit_index,elementary_start,elementary_end,pes_index,source_file,before_in,after_out,retained,input_frames")?;
+        writeln!(writer, "record_type,stream,play_item_index,clip_id,unit_type,before_in,after_out,retained,input_total")?;
         writers.mpls_trimming = Some(writer);
     }
     if let Some(path) = pes_csv {
