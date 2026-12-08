@@ -213,6 +213,9 @@ struct BoundaryCaptureFrame {
     parser_branch_failed_conditions: Vec<String>, truehd_decoder_duplicate: Option<bool>,
     major_sync: Option<bool>, ac3_frame_complete: Option<bool>,
     ac3_crc1_valid: Option<bool>, ac3_crc2_valid: Option<bool>,
+    ac3_header: Option<crate::audio_split::Ac3FrameHeader>,
+    decoded_sample_count: Option<usize>, decoded_sample_rate_hz: Option<u32>,
+    decoded_channel_count: Option<usize>,
     payload_offset: usize, payload_length: usize, provenance: crate::FrameProvenance,
 }
 #[derive(Debug, Default)]
@@ -280,6 +283,10 @@ impl BoundaryCaptureRawCapture {
             truehd_decoder_duplicate: frame.truehd_decoder_duplicate,
             major_sync: frame.major_sync, ac3_frame_complete: frame.ac3_frame_complete,
             ac3_crc1_valid: frame.ac3_crc1_valid, ac3_crc2_valid: frame.ac3_crc2_valid,
+            ac3_header: frame.ac3_header,
+            decoded_sample_count: frame.pcm.as_ref().map(|pcm| pcm.samples.len() / pcm.channel_count),
+            decoded_sample_rate_hz: frame.pcm.as_ref().map(|pcm| pcm.sample_rate_hz),
+            decoded_channel_count: frame.pcm.as_ref().map(|pcm| pcm.channel_count),
             payload_offset, payload_length: frame.compressed_bytes.len(),
             provenance: frame.provenance.clone(),
         });
@@ -326,8 +333,7 @@ impl BoundaryCaptureRawCapture {
                         local_pts, in_time_45khz, out_time_45khz, "after_out",
                         MAX_BOUNDARY_CAPTURE_OUTGOING_BYTES)?;
                 } else if pts > in_pts {
-                    let mut retained = frame.clone();
-                    retained.pcm = None;
+                    let retained = frame.clone();
                     self.outgoing_ac3_tail.push_back(BoundaryCapturePendingFrame {
                         frame: retained, frame_index, local_offset, local_pts,
                         in_time_45khz, out_time_45khz,
