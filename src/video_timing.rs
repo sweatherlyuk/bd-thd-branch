@@ -30,6 +30,7 @@ struct ClipVideoProbe {
     median_picture_interval_subticks: Option<i64>,
     frame_timing_provenance: Option<String>,
     codec_timing_provenance: Option<String>,
+    codec_frame_duration_90khz_subticks: Option<i64>,
     picture_units_are_frames: Option<bool>,
     picture_structure_provenance: Option<String>,
     whole_clip_access_unit_count: u64,
@@ -401,6 +402,9 @@ pub struct VideoPlayItemDiagnostic {
     pub frame_timing_provenance: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub codec_timing_provenance: Option<String>,
+    /// Exact fixed picture duration parsed from codec sequence syntax; never PTS-estimated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codec_frame_duration_90khz_subticks: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub picture_units_are_frames: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -919,6 +923,7 @@ fn probe_clip_reader<R: Read>(
             })
         } else { None },
         codec_timing_provenance: timing.provenance.clone(),
+        codec_frame_duration_90khz_subticks: timing.frame_duration_90khz_subticks,
         picture_units_are_frames: timing.picture_units_are_frames,
         picture_structure_provenance: timing.picture_structure_provenance.clone(),
         whole_clip_access_unit_count: access_unit_count,
@@ -969,6 +974,7 @@ fn empty_item(item: &crate::DiscPlayItemReport, pid: Option<u16>, status: &str,
         median_picture_interval_method: None,
         frame_timing_provenance: None,
         codec_timing_provenance: None,
+        codec_frame_duration_90khz_subticks: None,
         picture_units_are_frames: None,
         picture_structure_provenance: None,
         whole_clip_ts_packet_count: None,
@@ -1044,6 +1050,7 @@ fn diagnostic_for_item(item: &crate::DiscPlayItemReport, pid: u16, probe: &ClipV
         median_picture_interval_method: probe.median_picture_interval_subticks.map(|_| "P² online median estimate (approximate)".to_owned()),
         frame_timing_provenance: probe.frame_timing_provenance.clone(),
         codec_timing_provenance: probe.codec_timing_provenance.clone(),
+        codec_frame_duration_90khz_subticks: probe.codec_frame_duration_90khz_subticks,
         picture_units_are_frames: probe.picture_units_are_frames,
         picture_structure_provenance: probe.picture_structure_provenance.clone(),
         whole_clip_ts_packet_count: Some(probe.ts_packet_count),
@@ -1200,7 +1207,7 @@ pub fn collect_with_csv(
         false, selected_video_frame_count, decoder_selected_frame_count, &diagnostics,
     );
     Ok(VideoTimingReport {
-        note: "Incremental native Rust TS/PES demux and AVC/HEVC/MPEG-2 picture-start scan. Picture eligibility uses complete presentation intervals mapped into concatenated playlist time [0, playlist OUT), preserving incoming pre-IN and outgoing post-OUT candidates that overlap the valid playlist timeline. Unknown-duration pictures are retained conservatively when their start precedes playlist OUT. Per-PlayItem eligible counts are candidate counts and are not content-deduplicated. Decode-reference dependencies are not analysed, so outside-window counts are presentation exclusions, not proof that a coded picture is safe to remove from a decodable stream. The optional FFmpeg check remains clip-local and is not compared with playlist-global candidate counts. Duration summaries continue to use frame count multiplied by the estimated frame duration. The final source-clip picture duration is inferred only when the observed cadence is stable; otherwise it remains unknown. Detailed PES/AU CSV records are written as they become complete when requested. PTS values are in 1/1568 of a 90 kHz tick; MPLS IN/OUT values are in 45 kHz ticks. Diagnostic only; remux and audio selection are unchanged.".to_owned(),
+        note: "Incremental native Rust TS/PES demux and AVC/HEVC/MPEG-2 picture-start scan. Picture eligibility uses complete presentation intervals mapped into concatenated playlist time [0, playlist OUT), preserving incoming pre-IN and outgoing post-OUT candidates that overlap the valid playlist timeline. Unknown-duration pictures are retained conservatively when their start precedes playlist OUT. Per-PlayItem eligible counts are candidate counts and are not content-deduplicated. Decode-reference dependencies are not analysed, so outside-window counts are presentation exclusions, not proof that a coded picture is safe to remove from a decodable stream. The optional FFmpeg check remains clip-local and is not compared with playlist-global candidate counts. Aggregate video durations use the codec-signalled fixed picture duration multiplied by the counted pictures. The P² median adjacent-PTS interval remains an approximate diagnostic only and is never used as a duration basis. If the codec does not provide an unambiguous fixed picture duration, aggregate codec-duration values remain unavailable. Detailed PES/AU CSV records are written as they become complete when requested. PTS values are in 1/1568 of a 90 kHz tick; MPLS IN/OUT values are in 45 kHz ticks. Diagnostic only; remux and audio selection are unchanged.".to_owned(),
         probe: "streaming native Rust TS/PES demux + incremental AVC/HEVC/MPEG-2 picture-boundary parser; adjacent-picture PTS duration inference".to_owned(),
         play_items: diagnostics,
         boundaries,
@@ -1428,7 +1435,7 @@ fn collect_from_packet_channel(
         decoder_video_validation, selected_video_frame_count, decoder_selected_frame_count, &diagnostics,
     );
     Ok(VideoTimingReport {
-        note: "Incremental native Rust TS/PES demux and AVC/HEVC/MPEG-2 picture-start scan. Selected video PID packets are routed directly from the shared playlist pass through a bounded in-memory channel; no video transport or elementary-stream spool is created. Picture eligibility uses complete presentation intervals mapped from clip-local PTS into concatenated playlist time [0, playlist OUT), preserving incoming pre-IN and outgoing post-OUT candidates that overlap the valid playlist timeline. Unknown-duration pictures are retained conservatively when their start precedes playlist OUT. Per-PlayItem eligible counts are candidate counts and are not content-deduplicated or decode-dependency validated. Duration summaries continue to use frame count multiplied by the estimated frame duration. The median adjacent-picture interval is a P² online estimate. Detailed PES/AU CSV records are written as they become complete when requested. PTS values are in 1/1568 of a 90 kHz tick; MPLS IN/OUT values are in 45 kHz ticks. Diagnostic only; remux and audio selection are unchanged.".to_owned(),
+        note: "Incremental native Rust TS/PES demux and AVC/HEVC/MPEG-2 picture-start scan. Selected video PID packets are routed directly from the shared playlist pass through a bounded in-memory channel; no video transport or elementary-stream spool is created. Picture eligibility uses complete presentation intervals mapped from clip-local PTS into concatenated playlist time [0, playlist OUT), preserving incoming pre-IN and outgoing post-OUT candidates that overlap the valid playlist timeline. Unknown-duration pictures are retained conservatively when their start precedes playlist OUT. Per-PlayItem eligible counts are candidate counts and are not content-deduplicated or decode-dependency validated. Aggregate video durations use the codec-signalled fixed picture duration multiplied by the counted pictures; the approximate P² median PTS interval is diagnostic only. The median adjacent-picture interval is a P² online estimate. Detailed PES/AU CSV records are written as they become complete when requested. PTS values are in 1/1568 of a 90 kHz tick; MPLS IN/OUT values are in 45 kHz ticks. Diagnostic only; remux and audio selection are unchanged.".to_owned(),
         probe: "shared-pass selected-video-PID routing + bounded packet channel + incremental TS/PES demux + streaming AVC/HEVC/MPEG-2 picture-boundary parser; adjacent-picture PTS duration inference".to_owned(),
         play_items: diagnostics,
         boundaries,
