@@ -3205,7 +3205,7 @@ pub fn build_playlist_candidates_with_strategy(
     // audio. The bounded worker performs native codec/PES analysis without a
     // second read of the physical M2TS sources.
     let video_timing_stream = crate::video_timing::VideoTimingPacketStream::new(
-        &scan.items, None, None, Some(&video_mpls_trimming_csv_path), false,
+        &scan.items, None, None, None, false,
     )?;
     let mut video_item_start_offsets = Vec::with_capacity(scan.items.len());
     let mut video_logical_offset = 0u64;
@@ -3898,6 +3898,7 @@ pub fn build_playlist_timing_diagnostics_with_strategy_and_boundary_captures(
         &scan.items,
         Some(&video_timing_pes_csv_path),
         Some(&video_timing_access_units_csv_path),
+        Some(&video_mpls_trimming_csv_path),
         decoder_video_validation,
     )?;
     let mut video_item_start_offsets = Vec::with_capacity(scan.items.len());
