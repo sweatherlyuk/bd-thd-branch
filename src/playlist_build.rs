@@ -386,6 +386,50 @@ impl TrueHdBoundaryRawCapture {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct MplsTrimCounts {
+    // Codec slot: TrueHD=0, AC-3=1. Reason slot: before-IN=0, after-OUT=1.
+    by_codec: [[usize; 2]; 2],
+}
+
+impl MplsTrimCounts {
+    fn record(
+        &mut self,
+        codec: StreamCodec,
+        reason: crate::stream_playlist::MplsTrimReason,
+    ) {
+        let codec_slot = match codec {
+            StreamCodec::TrueHd => 0,
+            StreamCodec::Ac3 => 1,
+        };
+        let reason_slot = match reason {
+            crate::stream_playlist::MplsTrimReason::BeforeIn => 0,
+            crate::stream_playlist::MplsTrimReason::AfterOut => 1,
+        };
+        self.by_codec[codec_slot][reason_slot] =
+            self.by_codec[codec_slot][reason_slot].saturating_add(1);
+    }
+
+    fn for_codec(self, codec: StreamCodec) -> [usize; 2] {
+        self.by_codec[match codec {
+            StreamCodec::TrueHd => 0,
+            StreamCodec::Ac3 => 1,
+        }]
+    }
+}
+
+fn finish_video_before_audio_validation<T>(
+    finish_video: impl FnOnce() -> Result<T>,
+    validate_audio: impl FnOnce() -> Result<()>,
+) -> Result<T> {
+    // VideoTimingPacketStream::finish drops the sender, joins its worker, and
+    // therefore waits for the video CSV writers to flush before audio checks
+    // are allowed to return an error.
+    let video_report = finish_video()?;
+    validate_audio()?;
+    Ok(video_report)
+}
+
 struct PlaylistDiagnosticCapture {
     items: Vec<DiscPlayItemReport>,
     source_ranges: Vec<(u64, u64)>,
@@ -404,7 +448,7 @@ struct PlaylistDiagnosticCapture {
     truehd_frame_duration_histogram: BTreeMap<i64, usize>,
     ac3_frame_duration_histogram: BTreeMap<i64, usize>,
     item_captures: Vec<PlaylistDiagnosticItemCapture>,
-    mpls_trim_counts: Vec<[usize; 2]>,
+    mpls_trim_counts: Vec<MplsTrimCounts>,
     mpls_trimming_writer: Option<BufWriter<fs::File>>,
     last_truehd_match_frame: Option<StreamFrame>,
     last_ac3_match_frame: Option<StreamFrame>,
@@ -499,7 +543,7 @@ impl PlaylistDiagnosticCapture {
             truehd_frame_duration_histogram: BTreeMap::new(),
             ac3_frame_duration_histogram: BTreeMap::new(),
             item_captures: (0..count).map(|_| PlaylistDiagnosticItemCapture::default()).collect(),
-            mpls_trim_counts: vec![[0; 2]; count],
+            mpls_trim_counts: vec![MplsTrimCounts::default(); count],
             mpls_trimming_writer: None,
             last_truehd_match_frame: None,
             last_ac3_match_frame: None,
@@ -1195,15 +1239,10 @@ impl PlaylistDiagnosticCapture {
     ) -> Result<()> {
         let (item_index, local_offset) = self.local_offset(frame)?;
         let local_pts = self.local_pts(item_index, frame)?;
+        self.mpls_trim_counts[item_index].record(frame.codec, reason);
         let reason_text = match reason {
-            crate::stream_playlist::MplsTrimReason::BeforeIn => {
-                self.mpls_trim_counts[item_index][0] = self.mpls_trim_counts[item_index][0].saturating_add(1);
-                "before_in"
-            }
-            crate::stream_playlist::MplsTrimReason::AfterOut => {
-                self.mpls_trim_counts[item_index][1] = self.mpls_trim_counts[item_index][1].saturating_add(1);
-                "after_out"
-            }
+            crate::stream_playlist::MplsTrimReason::BeforeIn => "before_in",
+            crate::stream_playlist::MplsTrimReason::AfterOut => "after_out",
         };
         if let Some(writer) = self.mpls_trimming_writer.as_mut() {
             let stream = match frame.codec { StreamCodec::TrueHd => "TRUEHD", StreamCodec::Ac3 => "AC3" };
@@ -1326,16 +1365,25 @@ impl PlaylistDiagnosticCapture {
         }
         if let Some(writer) = self.mpls_trimming_writer.as_mut() {
             for (index, item) in self.items.iter().enumerate() {
-                for (codec, input, retained, slot) in [
-                    ("TRUEHD", self.item_captures[index].truehd_all_frames, self.item_captures[index].truehd_trimmed_frames, 0usize),
-                    ("AC3", self.item_captures[index].ac3_all_frames, self.item_captures[index].ac3_trimmed_frames, 1usize),
+                for (codec, stream, input, retained) in [
+                    (
+                        StreamCodec::TrueHd,
+                        "TRUEHD",
+                        self.item_captures[index].truehd_all_frames,
+                        self.item_captures[index].truehd_trimmed_frames,
+                    ),
+                    (
+                        StreamCodec::Ac3,
+                        "AC3",
+                        self.item_captures[index].ac3_all_frames,
+                        self.item_captures[index].ac3_trimmed_frames,
+                    ),
                 ] {
-                    let before = self.mpls_trim_counts[index][0];
-                    let after = self.mpls_trim_counts[index][1];
+                    let [before, after] = self.mpls_trim_counts[index].for_codec(codec);
                     ensure!(input == before + after + retained,
                         "{codec} PlayItem {} MPLS trim accounting mismatch: input={input}, before_in={before}, after_out={after}, retained={retained}", item.index);
                     writeln!(writer, "SUMMARY,{},{},{},all_frames,,,,,,,,,{},{},{},{}",
-                        codec, item.index, csv_field(&item.clip_id), before, after, retained, input)
+                        stream, item.index, csv_field(&item.clip_id), before, after, retained, input)
                         .context("writing audio MPLS trimming summary")?;
                 }
             }
@@ -1460,6 +1508,54 @@ impl PlaylistFrameObserver for PlaylistDiagnosticObserver {
 #[cfg(test)]
 mod playlist_diagnostic_capture_tests {
     use super::*;
+
+    #[test]
+    fn truehd_and_ac3_mpls_trim_counts_are_independent() {
+        let mut counts = MplsTrimCounts::default();
+        for _ in 0..738 {
+            counts.record(
+                StreamCodec::TrueHd,
+                crate::stream_playlist::MplsTrimReason::BeforeIn,
+            );
+        }
+        for _ in 0..18 {
+            counts.record(
+                StreamCodec::Ac3,
+                crate::stream_playlist::MplsTrimReason::BeforeIn,
+            );
+        }
+        counts.record(
+            StreamCodec::TrueHd,
+            crate::stream_playlist::MplsTrimReason::AfterOut,
+        );
+        counts.record(
+            StreamCodec::Ac3,
+            crate::stream_playlist::MplsTrimReason::AfterOut,
+        );
+
+        assert_eq!(counts.for_codec(StreamCodec::TrueHd), [738, 1]);
+        assert_eq!(counts.for_codec(StreamCodec::Ac3), [18, 1]);
+    }
+
+    #[test]
+    fn video_report_is_finalized_before_audio_validation_can_fail() {
+        let mut video_flushed = false;
+        let mut audio_validation_started = false;
+        let result = finish_video_before_audio_validation(
+            || {
+                video_flushed = true;
+                Ok(())
+            },
+            || {
+                audio_validation_started = true;
+                anyhow::bail!("simulated codec-specific accounting mismatch");
+            },
+        );
+
+        assert!(result.is_err());
+        assert!(video_flushed, "video finalization must happen before audio validation");
+        assert!(audio_validation_started);
+    }
 
     fn boundary_test_frame(play_item_index: usize, major_sync: bool, byte: u8) -> StreamFrame {
         StreamFrame {
@@ -3952,13 +4048,16 @@ pub fn build_playlist_timing_diagnostics_with_strategy_and_boundary_captures(
     for _ in active_video_item..scan.items.len() {
         video_timing_stream.finish_item()?;
     }
+    let video_timing = finish_video_before_audio_validation(
+        || video_timing_stream.finish(),
+        || capture.borrow_mut().finish(),
+    )?;
     ensure!(stream_report.demux.continuity_errors == 0,
         "playlist audio PID schedule has {} transport continuity errors",
         stream_report.demux.continuity_errors);
     ensure!(stream_report.demux.transport_errors == 0,
         "playlist audio PID schedule has {} transport error indicators",
         stream_report.demux.transport_errors);
-    capture.borrow_mut().finish()?;
     let (truehd_frame_duration_90khz_subticks, ac3_frame_duration_90khz_subticks, frame_matching_diagnostics) = {
         let captured = capture.borrow();
         let truehd_duration = captured.representative_frame_duration(StreamCodec::TrueHd);
@@ -4091,7 +4190,6 @@ pub fn build_playlist_timing_diagnostics_with_strategy_and_boundary_captures(
         ac3_trimmed_frame_count, ac3_frame_duration_90khz_subticks,
     ).map(i128::from);
 
-    let video_timing = video_timing_stream.finish()?;
     let video_frame_count = video_timing.selected_video_frame_count;
     let video_extracted_frame_count = if video_timing.play_items.iter().all(|item|
         item.picture_units_are_frames == Some(true) && item.whole_clip_video_access_unit_count.is_some()
