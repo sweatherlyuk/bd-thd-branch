@@ -26,7 +26,7 @@ enum Command {
         /// Output layout: separate THD/AC3 tracks, interleaved stream, or both.
         #[arg(long, value_parser=["separate","interleaved","both"])]
         audio_layout: String,
-        /// Mandatory boundary frame-matching algorithm.
+        /// Frame-matching policy: PCM, native TrueHD duplicate-time flags, or none.
         #[arg(
             long,
             value_parser=["pcm","output-timing","none"],
