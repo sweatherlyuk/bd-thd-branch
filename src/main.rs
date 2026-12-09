@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use bd_thd_branch::{
     build_playlist_candidates_with_strategy,
     build_playlist_timing_diagnostics_with_strategy_and_boundary_captures,
-    extract_truehd_fragment, extract_playlist_video,
+    build_playlist_candidates_with_strategy_and_video,
+    extract_truehd_fragment,
     FrameMatchingStrategy,
 };
 
@@ -179,13 +180,10 @@ fn run()->Result<()> {
             if strategy == FrameMatchingStrategy::OutputTiming {
                 println!("WARNING: output-timing matching uses native decoder duplicate-time flags across the trimmed TrueHD stream and produces a TrueHD-only elementary stream. The first trimmed AU is retained; --audio-layout is ignored and no AC-3 or interleaved output will be generated.");
             }
-            let report=build_playlist_candidates_with_strategy(
-                &disc_root,&playlist,&output_dir,&audio_layout,skip_output_file_validation,strategy,
+            let report=build_playlist_candidates_with_strategy_and_video(
+                &disc_root,&playlist,&output_dir,&audio_layout,skip_output_file_validation,strategy,extract_video,
             ).with_context(||format!("processing playlist {}",playlist.display()))?;
-            let video_extraction = if extract_video {
-                Some(extract_playlist_video(&disc_root, &playlist, &output_dir)
-                    .with_context(|| format!("extracting video for playlist {}", playlist.display()))?)
-            } else { None };
+            let video_extraction = report.video_extraction.as_ref();
             println!("Playlist:  {}",playlist.display());
             if let Some(video) = &video_extraction {
                 println!("Video output: {} ({} bytes, {} elementary-stream codec)", video.output_path, video.output_bytes, video.codec);
