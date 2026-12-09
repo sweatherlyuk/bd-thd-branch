@@ -248,7 +248,7 @@ pub fn extract_playlist_video(
 ) -> Result<VideoExtractionReport> {
     let scan = scan_disc_folder(disc_root, playlist)?;
     extract_playlist_video_with_sources(&scan, output_dir, |_, item| {
-        Path::new(&item.stream_path).to_path_buf()
+        (Path::new(&item.stream_path).to_path_buf(), None)
     })
 }
 
@@ -258,13 +258,15 @@ pub fn extract_playlist_video(
 pub fn extract_playlist_video_from_spooled_sources(
     scan: &DiscScanReport,
     output_dir: &Path,
-    spools: &[tempfile::NamedTempFile],
+    spools: Vec<tempfile::NamedTempFile>,
 ) -> Result<VideoExtractionReport> {
     ensure!(spools.len() == scan.items.len(),
         "video packet spool count ({}) does not match playlist PlayItem count ({})",
         spools.len(), scan.items.len());
-    extract_playlist_video_with_sources(scan, output_dir, |index, _| {
-        spools[index].path().to_path_buf()
+    let mut spools = spools.into_iter();
+    extract_playlist_video_with_sources(scan, output_dir, |_, _| {
+        let spool = spools.next().expect("validated one video spool per PlayItem");
+        (spool.path().to_path_buf(), Some(spool))
     })
 }
 
@@ -274,7 +276,7 @@ fn extract_playlist_video_with_sources<F>(
     mut source_for_item: F,
 ) -> Result<VideoExtractionReport>
 where
-    F: FnMut(usize, &DiscPlayItemReport) -> std::path::PathBuf,
+    F: FnMut(usize, &DiscPlayItemReport) -> (std::path::PathBuf, Option<tempfile::NamedTempFile>),
 {
     ensure!(!scan.items.is_empty(), "selected playlist contains no PlayItems");
     fs::create_dir_all(output_dir)
@@ -308,10 +310,13 @@ where
     let mut output_bytes = 0u64;
 
     for (position, (item, (pid, _))) in scan.items.iter().zip(selected.iter()).enumerate() {
-        let source = source_for_item(position, item);
+        let (source, packet_spool) = source_for_item(position, item);
         let (es_file, pictures) = scan_video_es(
             &source, *pid, codec, item.in_time_45khz, output_dir,
         ).with_context(|| format!("analysing video for PlayItem {} ({})", item.index, item.clip_id))?;
+        // The raw transport spool is no longer needed once its PES payloads
+        // have been demultiplexed to the per-item ES analysis file.
+        drop(packet_spool);
         let es = unsafe { memmap2::MmapOptions::new().map(es_file.as_file()) }
             .context("mapping selected video elementary-stream spool")?;
         let in_pts = i64::try_from(item.in_time_45khz.checked_mul(2)
