@@ -60,13 +60,13 @@ A major-sync restart header supplies an explicit output-timing value. Minor-sync
 
 ## Guardrails
 
-- `process` requires an explicit `--frame-matching pcm|output-timing` choice. The `none` choice bypasses duplicate matching/removal after the same playlist-global MPLS trim stage. `diagnose` has no strategy flag: one streaming pass evaluates PCM TrueHD and PCM AC-3 at PlayItem joins and decoder-flag TrueHD for every trimmed AU, using the same `BoundaryFrameQueue` implementation as processing. AC-3 output-timing is not applicable.
+- `process` requires an explicit `--frame-matching pcm|output-timing|none` choice. The `none` choice bypasses duplicate matching/removal after the same playlist-global MPLS trim stage; it still performs extraction, source provenance and codec-integrity checks. `diagnose` has no strategy flag: one streaming pass evaluates PCM TrueHD and PCM AC-3 at PlayItem joins and decoder-flag TrueHD for every trimmed AU, using the same `BoundaryFrameQueue` implementation as processing. AC-3 output-timing is not applicable.
 - The diagnostic boundary observer retains only the latest trimmed frame per codec and releases it after the next PlayItem's first trimmed frame has been compared. The report retains compact decision metadata per join, not a playlist-wide frame or PCM store.
 - PCM similarity is not automatically a removal: the PCM selector applies its codec-specific safety rules. For decoder-flag TrueHD, `au.decoder_duplicate == true` is the sole duplicate-time candidate signal; `false` and unavailable values are retained. The first trimmed AU is retained because no preceding trimmed AU exists. Major-sync status does not veto removal of a later decoder-identified duplicate.
 - Retained frame metadata and PCM boundary context must remain bounded by PlayItem count, not playlist duration.
 - Selector decision counts must include both kept and dropped decisions. Dropped-AU details for decoder-flag TrueHD retain the PlayItem, clip, global and elementary offsets, physical M2TS source spans, AU duration, decoder flag, major-sync classification, and raw input/effective-output timing evidence. PCM boundary records retain the raw timing and physical/PTS provenance for their outgoing/incoming frames.
 - The timing scratch file must be streamed and cleaned up after use, including when the optional full CSV is not requested.
-- The default run must not create `audio-source-provenance.jsonl`. Only `process` requires an explicit `--frame-matching pcm|output-timing` value; `diagnose` always evaluates all implemented strategies.
+- The default run must not create `audio-source-provenance.jsonl`. Only `process` requires an explicit `--frame-matching pcm|output-timing|none` value; `diagnose` always evaluates all implemented duplicate-detection strategies independently.
 - A regression test should cover large synthetic frame counts without a playlist-wide frame metadata collection or selected-index list.
 
 ## Source-span and boundary accounting
