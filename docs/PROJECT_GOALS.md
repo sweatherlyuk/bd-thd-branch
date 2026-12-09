@@ -8,6 +8,10 @@ The complete updated specification is maintained in the attached project-goals a
 
 `process` requires an explicit `--frame-matching` parameter:
 
+- `pcm` performs PCM-based duplicate detection at supported PlayItem joins.
+- `output-timing` selects native TrueHD decoder duplicate-time flags. It is TrueHD-only: `process` produces only `playlist.thd`, ignores `--audio-layout`, and warns before processing.
+- `none` disables duplicate-frame analysis and removal. It writes every complete frame/AU that remains eligible after the shared playlist-global MPLS IN/OUT trimming stage, preserving source/playlist order and supporting the normal `--audio-layout` choices. It must not perform PCM boundary comparisons or apply decoder duplicate-time flags to selection. MPLS trimming, extraction, source provenance, AC-3 CRC checks and normal final TrueHD output validation remain enabled.
+
 - `pcm` selects PCM duplicate detection for TrueHD and AC-3 and produces both codecs according to `--audio-layout`.
 - `output-timing` selects native TrueHD decoder duplicate-time flags. It is TrueHD-only: `process` produces only `playlist.thd`, ignores `--audio-layout`, and warns before processing. No AC-3 or interleaved output is generated.
 - The patent accumulation-timer approach remains a separate research implementation and is not silently combined with either selector.
