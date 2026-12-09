@@ -11,18 +11,26 @@ The tool does not decrypt discs or circumvent DRM. It preserves compressed audio
 ### Process audio
 
 ```sh
-bd-thd-branch process /media/mydisc 00800 --output-dir audio-output --audio-layout separate --frame-matching pcm
+bd-thd-branch process /media/mydisc 00800 --output-dir audio-output --audio-layout separate --frame-matching pcm --extract-video
 ```
 
 The playlist must be supplied explicitly as a numeric identifier, MPLS filename, or path. A numeric identifier is resolved under `BDMV/PLAYLIST`.
 
-The required `--frame-matching` parameter accepts `pcm` or `output-timing`. The latter selects the decoder-authoritative TrueHD duplicate-time strategy. The required `--audio-layout` accepts:
+The required `--frame-matching` parameter accepts `pcm`, `output-timing`, or `none`. The latter selects the decoder-authoritative TrueHD duplicate-time strategy. The required `--audio-layout` accepts:
 
 - `separate`: write `playlist.thd` and, when present, `playlist.ac3`.
 - `interleaved`: write `playlist.interleaved.thd`, containing selected TrueHD AUs and AC-3 core frames ordered by reconstructed presentation timestamps.
 - `both`: write both layouts.
 
 With `--frame-matching pcm`, both TrueHD and AC-3 tracks are produced according to the requested layout. With `--frame-matching output-timing`, only `playlist.thd` is produced; `--audio-layout` is ignored and a warning is printed before processing starts. No AC-3 or interleaved file is generated. Processing uses temporary working files internally, which are removed automatically. It does not retain per-PlayItem intermediate clips or timing/debug sidecars.
+
+### Optional video extraction
+
+Add `--extract-video` to produce `playlist.video.es` alongside the audio output. The extractor preserves the original compressed AVC or HEVC pictures; it does not decode/re-encode them. For each PlayItem it starts at the latest IDR (AVC) or BLA/IDR (HEVC) random-access picture at or before MPLS IN, then copies through (but not including) the next random-access picture after MPLS OUT. This keeps the complete GOP containing the selected interval, including the preroll and B-frame/reference pictures needed for decoding. Parameter sets found earlier in the clip are copied before the selected GOP.
+
+The command prints each PlayItem's exact MPLS IN/OUT timestamps, the actual decode-start/decode-end timestamps, preroll/postroll durations, and the PlayItem's concatenated playlist presentation window. The elementary stream itself has no container timestamp track; use the printed playlist IN/OUT windows when assigning timestamps or muxing it. The GOP padding is intentional: the presentation window is exact, while the compressed stream retains the additional pictures needed for a valid decode.
+
+Video extraction is opt-in and performs a second read of the selected video PIDs. It fails closed if the primary-video PID or codec is ambiguous, picture-level PES PTS mapping is incomplete, the source has transport continuity errors, or a safe random-access boundary cannot be established. This first implementation supports AVC and HEVC; MPEG-2 video is rejected rather than cut at an unverified I-picture boundary. A PlayItem containing multiple pictures in one PES is also rejected because the current PES timestamp mapping cannot safely assign individual picture times.
 
 ### Diagnose playlist timing and continuity
 

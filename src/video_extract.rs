@@ -1,0 +1,357 @@
+//! Optional playlist video elementary-stream extraction.
+//!
+//! Each PlayItem is copied from a codec-confirmed random-access picture at or
+//! before MPLS IN through the next random-access picture after MPLS OUT. The
+//! latter is an exclusive boundary: retaining the complete preceding GOP
+//! preserves B-frame/reference dependencies without re-encoding. Exact MPLS
+//! presentation windows are reported separately because an elementary stream
+//! has no container-level timestamps.
+
+use anyhow::{ensure, Context, Result};
+use std::{
+    fs::{self, File},
+    io::{BufWriter, Write},
+    path::Path,
+};
+
+use crate::{
+    native_video::{access_units, VideoCodec},
+    scan_disc_folder,
+    video_stream::{demux_pid_reader, PesPayloadChunk},
+};
+
+#[derive(Debug, Clone)]
+pub struct VideoPlayItemExtraction {
+    pub play_item_index: usize,
+    pub clip_id: String,
+    pub in_time_45khz: u64,
+    pub out_time_45khz: u64,
+    pub decode_start_pts_90khz: i64,
+    pub decode_end_pts_90khz: Option<i64>,
+    pub playlist_start_90khz: i64,
+    pub playlist_end_90khz: i64,
+    pub access_unit_count: usize,
+    pub copied_access_unit_count: usize,
+    pub preroll_90khz: i64,
+    pub postroll_90khz: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct VideoExtractionReport {
+    pub output_path: String,
+    pub codec: String,
+    pub pid_by_play_item: Vec<u16>,
+    pub play_items: Vec<VideoPlayItemExtraction>,
+    pub output_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PesRange {
+    index: u64,
+    start: u64,
+    end: u64,
+    pts_90khz: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Picture {
+    start: usize,
+    pts_90khz: i64,
+    random_access: bool,
+}
+
+fn codec_from_mpls(coding_type: u8) -> Result<(VideoCodec, &'static str)> {
+    match coding_type {
+        0x1b => Ok((VideoCodec::Avc, "AVC")),
+        0x24 => Ok((VideoCodec::Hevc, "HEVC")),
+        0x02 => anyhow::bail!(
+            "MPEG-2 video extraction is not yet supported: closed-GOP dependency detection is required"
+        ),
+        other => anyhow::bail!("unsupported MPLS primary-video coding type 0x{other:02x}"),
+    }
+}
+
+fn nal_units(data: &[u8], start: usize, end: usize) -> Vec<(usize, usize, u8)> {
+    let mut out = Vec::new();
+    let mut pos = start;
+    while pos + 3 < end {
+        let prefix = if data[pos..end].starts_with(&[0, 0, 0, 1]) {
+            4
+        } else if data[pos..end].starts_with(&[0, 0, 1]) {
+            3
+        } else {
+            pos += 1;
+            continue;
+        };
+        let nal_start = pos;
+        let payload = pos + prefix;
+        pos = payload;
+        while pos + 3 < end
+            && !data[pos..end].starts_with(&[0, 0, 1])
+            && !data[pos..end].starts_with(&[0, 0, 0, 1])
+        {
+            pos += 1;
+        }
+        let nal_end = if pos + 3 >= end { end } else { pos };
+        if payload < nal_end {
+            out.push((nal_start, nal_end, data[payload]));
+        }
+    }
+    out
+}
+
+fn is_random_access(data: &[u8], start: usize, end: usize, codec: VideoCodec) -> bool {
+    nal_units(data, start, end).into_iter().any(|(_, _, header)| match codec {
+        VideoCodec::Avc => header & 0x1f == 5, // IDR picture
+        // BLA and IDR pictures are safe random-access starts. CRA is excluded
+        // because its leading RASL pictures may depend on pre-CRA references.
+        VideoCodec::Hevc => matches!((header >> 1) & 0x3f, 16..=20),
+        VideoCodec::Mpeg2 => false,
+    })
+}
+
+fn parameter_set_ranges(data: &[u8], codec: VideoCodec) -> Vec<(usize, usize)> {
+    nal_units(data, 0, data.len())
+        .into_iter()
+        .filter_map(|(start, end, header)| {
+            let keep = match codec {
+                VideoCodec::Avc => matches!(header & 0x1f, 7 | 8),
+                VideoCodec::Hevc => matches!((header >> 1) & 0x3f, 32 | 33 | 34),
+                VideoCodec::Mpeg2 => false,
+            };
+            keep.then_some((start, end))
+        })
+        .collect()
+}
+
+fn unwrap_near(raw: i64, expected: i64) -> i64 {
+    const MODULUS: i128 = 1i128 << 33;
+    let delta = i128::from(expected) - i128::from(raw);
+    let wraps = if delta >= 0 {
+        (delta + MODULUS / 2) / MODULUS
+    } else {
+        -((-delta + MODULUS / 2) / MODULUS)
+    };
+    i64::try_from(i128::from(raw) + wraps * MODULUS).unwrap_or(raw)
+}
+
+fn scan_video_es(
+    source: &Path,
+    pid: u16,
+    codec: VideoCodec,
+    in_time_45khz: u64,
+    temp_dir: &Path,
+) -> Result<(tempfile::NamedTempFile, Vec<Picture>)> {
+    let mut es_file = tempfile::NamedTempFile::new_in(temp_dir)
+        .context("creating temporary video elementary-stream spool")?;
+    let mut pes_ranges: Vec<PesRange> = Vec::new();
+    let mut active_pes: Option<PesRange> = None;
+    let mut source_reader = File::open(source)
+        .with_context(|| format!("opening video source {}", source.display()))?;
+    let demux = demux_pid_reader(&mut source_reader, pid, 0, |chunk: PesPayloadChunk<'_>| {
+        if active_pes.as_ref().is_some_and(|pes| pes.index != chunk.pes_index) {
+            if let Some(previous) = active_pes.take() {
+                pes_ranges.push(previous);
+            }
+        }
+        if active_pes.is_none() {
+            active_pes = Some(PesRange {
+                index: chunk.pes_index,
+                start: chunk.elementary_offset,
+                end: chunk.elementary_offset,
+                pts_90khz: chunk.unwrapped_pts_90khz,
+            });
+        }
+        if let Some(pes) = active_pes.as_mut() {
+            pes.end = chunk.elementary_offset
+                .checked_add(chunk.bytes.len() as u64)
+                .context("video elementary-stream offset overflow")?;
+        }
+        es_file.write_all(chunk.bytes)?;
+        Ok(())
+    }).with_context(|| format!("demultiplexing video PID 0x{pid:04x} from {}", source.display()))?;
+    if let Some(last) = active_pes {
+        pes_ranges.push(last);
+    }
+    ensure!(demux.elementary_bytes > 0, "video PID 0x{pid:04x} contains no elementary-stream payload");
+    ensure!(demux.continuity_errors == 0 && demux.transport_errors == 0,
+        "video PID 0x{pid:04x} has {} continuity errors and {} transport errors",
+        demux.continuity_errors, demux.transport_errors);
+    es_file.as_file().sync_all()?;
+    let map = unsafe { memmap2::MmapOptions::new().map(es_file.as_file()) }
+        .context("mapping temporary video elementary-stream spool")?;
+    let units = access_units(&map, codec);
+    ensure!(!units.is_empty(), "no video access units were found for PID 0x{pid:04x}");
+
+    let mut pictures = Vec::with_capacity(units.len());
+    let mut pes_index = 0usize;
+    let mut per_pes_picture_counts = vec![0usize; pes_ranges.len()];
+    let expected = i64::try_from(in_time_45khz.checked_mul(2)
+        .context("MPLS IN timestamp overflow")?)
+        .context("MPLS IN timestamp exceeds signed PTS range")?;
+    for unit in units {
+        while pes_index < pes_ranges.len() && pes_ranges[pes_index].end <= unit.start as u64 {
+            pes_index += 1;
+        }
+        let pes = pes_ranges.get(pes_index)
+            .filter(|pes| pes.start <= unit.start as u64 && (unit.start as u64) < pes.end)
+            .context("video access unit does not map to a containing PES payload")?;
+        let pts = pes.pts_90khz
+            .context("video access unit has no PES PTS anchor; refusing to guess its presentation time")?;
+        per_pes_picture_counts[pes_index] += 1;
+        pictures.push(Picture {
+            start: unit.start,
+            pts_90khz: unwrap_near(pts, expected),
+            random_access: is_random_access(&map, unit.start, unit.end, codec),
+        });
+    }
+    ensure!(per_pes_picture_counts.iter().all(|count| *count <= 1),
+        "one or more video PES packets contain multiple pictures; exact picture PTS mapping is unavailable");
+    drop(map);
+    Ok((es_file, pictures))
+}
+
+pub fn extract_playlist_video(
+    disc_root: &Path,
+    playlist: &Path,
+    output_dir: &Path,
+) -> Result<VideoExtractionReport> {
+    let scan = scan_disc_folder(disc_root, playlist)?;
+    ensure!(!scan.items.is_empty(), "selected playlist contains no PlayItems");
+    fs::create_dir_all(output_dir)
+        .with_context(|| format!("creating output directory {}", output_dir.display()))?;
+
+    let mut selected = Vec::with_capacity(scan.items.len());
+    let mut common_codec: Option<(VideoCodec, &'static str)> = None;
+    for item in &scan.items {
+        ensure!(item.stream_exists, "PlayItem {} references missing M2TS {}", item.index, item.stream_path);
+        ensure!(item.playlist_primary_video_pids.len() == 1
+            && item.playlist_primary_video_coding_types.len() == 1,
+            "PlayItem {} has an ambiguous primary-video PID/coding type; refusing to guess",
+            item.index);
+        let codec = codec_from_mpls(item.playlist_primary_video_coding_types[0])?;
+        if let Some(previous) = common_codec {
+            ensure!(previous.0 == codec.0,
+                "primary-video codec changes within the playlist; a single elementary stream cannot be assembled safely");
+        } else {
+            common_codec = Some(codec);
+        }
+        selected.push((item.playlist_primary_video_pids[0], codec));
+    }
+    let (codec, codec_name) = common_codec.context("playlist has no selected primary-video codec")?;
+
+    let output_temp = tempfile::NamedTempFile::new_in(output_dir)
+        .context("creating temporary playlist video output")?;
+    let mut output = BufWriter::new(output_temp.reopen()
+        .context("reopening temporary playlist video output")?);
+    let mut report_items = Vec::with_capacity(scan.items.len());
+    let mut playlist_clock_90khz = 0i64;
+    let mut output_bytes = 0u64;
+
+    for (position, (item, (pid, _))) in scan.items.iter().zip(selected.iter()).enumerate() {
+        let (es_file, pictures) = scan_video_es(
+            Path::new(&item.stream_path), *pid, codec,
+            item.in_time_45khz, output_dir,
+        ).with_context(|| format!("analysing video for PlayItem {} ({})", item.index, item.clip_id))?;
+        let es = unsafe { memmap2::MmapOptions::new().map(es_file.as_file()) }
+            .context("mapping selected video elementary-stream spool")?;
+        let in_pts = i64::try_from(item.in_time_45khz.checked_mul(2)
+            .context("MPLS IN timestamp overflow")?)?;
+        let out_pts = i64::try_from(item.out_time_45khz.checked_mul(2)
+            .context("MPLS OUT timestamp overflow")?)?;
+        let start = pictures.iter().enumerate()
+            .filter(|(_, picture)| picture.random_access && picture.pts_90khz <= in_pts)
+            .max_by_key(|(_, picture)| picture.pts_90khz)
+            .map(|(index, _)| index)
+            .context("no AVC IDR / HEVC BLA-or-IDR picture exists at or before MPLS IN; cannot guarantee a decodable preroll")?;
+        let start_picture = pictures[start];
+        let end = pictures.iter().enumerate()
+            .skip(start + 1)
+            .find(|(_, picture)| picture.random_access && picture.pts_90khz > out_pts)
+            .map(|(index, _)| index);
+        ensure!(end.is_some() || position + 1 == scan.items.len(),
+            "PlayItem {} has no random-access point after MPLS OUT; refusing to splice an unbounded GOP into the next PlayItem",
+            item.index);
+        let end_byte = end.map(|index| pictures[index].start).unwrap_or(es.len());
+        ensure!(end_byte > start_picture.start,
+            "selected video GOP range is empty for PlayItem {}", item.index);
+
+        // Parameter sets are copied ahead of the selected random-access point
+        // so that the output remains independently decodable even when a clip
+        // only carried its SPS/PPS/VPS earlier in the source stream.
+        let parameter_sets = parameter_set_ranges(&es[..start_picture.start], codec);
+        let mut parameter_bytes = 0u64;
+        for (set_start, set_end) in parameter_sets {
+            output.write_all(&es[set_start..set_end])?;
+            parameter_bytes = parameter_bytes.saturating_add((set_end - set_start) as u64);
+        }
+        output.write_all(&es[start_picture.start..end_byte])?;
+        output_bytes = output_bytes
+            .checked_add(parameter_bytes)
+            .and_then(|value| value.checked_add((end_byte - start_picture.start) as u64))
+            .context("playlist video output byte count overflow")?;
+
+        let end_pts = end.map(|index| pictures[index].pts_90khz);
+        let segment_duration = out_pts.checked_sub(in_pts)
+            .context("invalid MPLS IN/OUT interval")?;
+        let playlist_end = playlist_clock_90khz.checked_add(segment_duration)
+            .context("playlist video presentation timeline overflow")?;
+        report_items.push(VideoPlayItemExtraction {
+            play_item_index: item.index,
+            clip_id: item.clip_id.clone(),
+            in_time_45khz: item.in_time_45khz,
+            out_time_45khz: item.out_time_45khz,
+            decode_start_pts_90khz: start_picture.pts_90khz,
+            decode_end_pts_90khz: end_pts,
+            playlist_start_90khz: playlist_clock_90khz,
+            playlist_end_90khz: playlist_end,
+            access_unit_count: pictures.len(),
+            copied_access_unit_count: end.map(|index| index - start).unwrap_or(pictures.len() - start),
+            preroll_90khz: in_pts.saturating_sub(start_picture.pts_90khz),
+            postroll_90khz: end_pts.map(|pts| pts.saturating_sub(out_pts)),
+        });
+        playlist_clock_90khz = playlist_end;
+    }
+    output.flush().context("flushing playlist video elementary stream")?;
+    drop(output);
+    let output_path = output_dir.join("playlist.video.es");
+    fs::copy(output_temp.path(), &output_path)
+        .with_context(|| format!("publishing playlist video stream {}", output_path.display()))?;
+
+    Ok(VideoExtractionReport {
+        output_path: output_path.display().to_string(),
+        codec: codec_name.to_owned(),
+        pid_by_play_item: selected.iter().map(|(pid, _)| *pid).collect(),
+        play_items: report_items,
+        output_bytes,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn random_access_detection_distinguishes_idr_and_non_idr_avc() {
+        let idr = [0, 0, 0, 1, 0x65, 0x88];
+        let p = [0, 0, 0, 1, 0x41, 0x88];
+        assert!(is_random_access(&idr, 0, idr.len(), VideoCodec::Avc));
+        assert!(!is_random_access(&p, 0, p.len(), VideoCodec::Avc));
+    }
+
+    #[test]
+    fn random_access_detection_accepts_hevc_idr_and_bla_but_not_cra() {
+        for kind in [16u8, 17, 18, 19, 20] {
+            let nal = [0, 0, 0, 1, kind << 1, 1, 0x80];
+            assert!(is_random_access(&nal, 0, nal.len(), VideoCodec::Hevc));
+        }
+        let cra = [0, 0, 0, 1, 21 << 1, 1, 0x80];
+        assert!(!is_random_access(&cra, 0, cra.len(), VideoCodec::Hevc));
+    }
+
+    #[test]
+    fn parameter_sets_are_identified_by_codec() {
+        let avc = [0, 0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 2, 0, 0, 1, 0x65, 3];
+        assert_eq!(parameter_set_ranges(&avc, VideoCodec::Avc).len(), 2);
+    }
+}
