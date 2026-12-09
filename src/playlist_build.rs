@@ -2756,6 +2756,9 @@ pub struct PlaylistBuildReport {
     pub final_truehd_duration_90khz_subticks: Option<i64>,
     pub final_ac3_frame_count: Option<usize>,
     pub final_ac3_duration_90khz_subticks: Option<i64>,
+    /// Optional video extraction performed from packets captured during the audio source pass.
+    #[serde(skip)]
+    pub video_extraction: Option<crate::VideoExtractionReport>,
     pub warning: String,
 }
 
@@ -3500,6 +3503,24 @@ pub fn build_playlist_candidates_with_strategy(
     skip_output_file_validation: bool,
     frame_matching_strategy: FrameMatchingStrategy,
 ) -> Result<PlaylistBuildReport> {
+    build_playlist_candidates_with_strategy_and_video(
+        disc_root, playlist, output_dir, audio_layout, skip_output_file_validation,
+        frame_matching_strategy, false,
+    )
+}
+
+/// Build playlist audio and optionally spool primary-video transport packets
+/// during the very same source traversal. Video GOP analysis runs afterwards
+/// against those bounded disk spools, never by reopening the Blu-ray M2TS files.
+pub fn build_playlist_candidates_with_strategy_and_video(
+    disc_root: &Path,
+    playlist: &Path,
+    output_dir: &Path,
+    audio_layout: &str,
+    skip_output_file_validation: bool,
+    frame_matching_strategy: FrameMatchingStrategy,
+    extract_video: bool,
+) -> Result<PlaylistBuildReport> {
     ensure!(matches!(audio_layout, "separate" | "interleaved" | "both"),
         "invalid audio layout {audio_layout:?}; expected separate, interleaved, or both");
     let scan = scan_disc_folder(disc_root, playlist)?;
@@ -3550,6 +3571,31 @@ pub fn build_playlist_candidates_with_strategy(
                 .len()
         ).context("playlist video source offset overflow")?;
     }
+    let mut video_packet_spools = if extract_video {
+        Some(scan.items.iter().map(|_| {
+            tempfile::NamedTempFile::new_in(output_dir)
+                .context("creating same-pass video transport-packet spool")
+        }).collect::<Result<Vec<_>>>()?)
+    } else {
+        None
+    };
+    let mut video_packet_writers: Option<Vec<BufWriter<fs::File>>> =
+        if let Some(spools) = video_packet_spools.as_ref() {
+            Some(spools.iter().map(|spool| {
+                spool.reopen().map(BufWriter::new)
+                    .context("opening same-pass video transport-packet spool writer")
+            }).collect::<Result<Vec<_>>>()?)
+        } else {
+            None
+        };
+    if extract_video {
+        for item in &scan.items {
+            ensure!(item.playlist_primary_video_pids.len() == 1
+                && item.playlist_primary_video_coding_types.len() == 1,
+                "PlayItem {} has an ambiguous primary-video PID/coding type; refusing to extract video",
+                item.index);
+        }
+    }
     let active_video_item = std::cell::Cell::new(0usize);
     let capture_video_transport_packet = |packet_offset: u64, packet: &[u8]| -> Result<()> {
         while video_item_start_offsets.get(active_video_item.get() + 1)
@@ -3570,7 +3616,13 @@ pub fn build_playlist_candidates_with_strategy(
         let ts = &packet[sync_offset..];
         ensure!(ts.first() == Some(&0x47), "TS sync byte missing during process video routing");
         let packet_pid = (((ts[1] & 0x1f) as u16) << 8) | ts[2] as u16;
-        if packet_pid == video_pid { video_timing_stream.push_packet(packet)?; }
+        if packet_pid == video_pid {
+            video_timing_stream.push_packet(packet)?;
+            if let Some(writers) = video_packet_writers.as_mut() {
+                writers[active_video_item.get()].write_all(packet)
+                    .context("spooling selected primary-video transport packet")?;
+            }
+        }
         Ok(())
     };
 
@@ -3630,6 +3682,19 @@ pub fn build_playlist_candidates_with_strategy(
         ac3_temp.as_file().sync_all().context("syncing temporary AC-3 output")?;
         (run.report, None)
     };
+    // Close and sync the optional raw-video spools before analysing them.
+    if let Some(writers) = video_packet_writers.as_mut() {
+        for writer in writers {
+            writer.flush().context("flushing same-pass video transport-packet spool")?;
+        }
+    }
+    video_packet_writers.take();
+    if let Some(spools) = video_packet_spools.as_ref() {
+        for spool in spools {
+            spool.as_file().sync_all()
+                .context("syncing same-pass video transport-packet spool")?;
+        }
+    }
     // Finish any trailing logical PlayItems, then obtain the bounded native
     // video summary generated from the same source pass.
     for _ in active_video_item.get()..scan.items.len() {
@@ -3771,6 +3836,13 @@ pub fn build_playlist_candidates_with_strategy(
     };
     let interleaved_output = interleaved_merge_report.as_ref()
         .map(|_| interleaved_output_path.display().to_string());
+    let video_extraction = if let Some(spools) = video_packet_spools.as_ref() {
+        Some(crate::video_extract::extract_playlist_video_from_spooled_sources(
+            &scan, output_dir, spools,
+        ).context("extracting playlist video from same-pass transport-packet spools")?)
+    } else {
+        None
+    };
 
     Ok(PlaylistBuildReport {
         disc_scan: scan,
@@ -3806,6 +3878,7 @@ pub fn build_playlist_candidates_with_strategy(
         final_truehd_duration_90khz_subticks: stream_report.truehd_writer.selected_duration_90khz_subticks,
         final_ac3_frame_count: ac3_presence.then_some(stream_report.ac3_writer.selected_frame_count),
         final_ac3_duration_90khz_subticks: ac3_presence.then_some(stream_report.ac3_writer.selected_duration_90khz_subticks).flatten(),
+        video_extraction,
         warning: if output_timing_only {
             "WARNING: --frame-matching output-timing produces a TrueHD-only elementary stream. The requested --audio-layout is ignored and no AC-3 output is generated. AUs marked as duplicate-time by the native TrueHD decoder are excluded, except the first trimmed AU which has no preceding trimmed AU; false or unavailable decoder flags are retained.".to_string()
         } else {
