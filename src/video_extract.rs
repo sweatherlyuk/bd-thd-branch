@@ -18,6 +18,7 @@ use crate::{
     native_video::{access_units, VideoCodec},
     scan_disc_folder,
     video_stream::{demux_pid_reader, PesPayloadChunk},
+    DiscPlayItemReport, DiscScanReport,
 };
 
 #[derive(Debug, Clone)]
@@ -246,6 +247,35 @@ pub fn extract_playlist_video(
     output_dir: &Path,
 ) -> Result<VideoExtractionReport> {
     let scan = scan_disc_folder(disc_root, playlist)?;
+    extract_playlist_video_with_sources(&scan, output_dir, |_, item| {
+        Path::new(&item.stream_path).to_path_buf()
+    })
+}
+
+/// Extract video from per-PlayItem transport-packet spools captured during the
+/// audio demux traversal. The original M2TS paths are used only for playlist
+/// metadata; no source transport file is reopened.
+pub fn extract_playlist_video_from_spooled_sources(
+    scan: &DiscScanReport,
+    output_dir: &Path,
+    spools: &[tempfile::NamedTempFile],
+) -> Result<VideoExtractionReport> {
+    ensure!(spools.len() == scan.items.len(),
+        "video packet spool count ({}) does not match playlist PlayItem count ({})",
+        spools.len(), scan.items.len());
+    extract_playlist_video_with_sources(scan, output_dir, |index, _| {
+        spools[index].path().to_path_buf()
+    })
+}
+
+fn extract_playlist_video_with_sources<F>(
+    scan: &DiscScanReport,
+    output_dir: &Path,
+    mut source_for_item: F,
+) -> Result<VideoExtractionReport>
+where
+    F: FnMut(usize, &DiscPlayItemReport) -> std::path::PathBuf,
+{
     ensure!(!scan.items.is_empty(), "selected playlist contains no PlayItems");
     fs::create_dir_all(output_dir)
         .with_context(|| format!("creating output directory {}", output_dir.display()))?;
@@ -278,9 +308,9 @@ pub fn extract_playlist_video(
     let mut output_bytes = 0u64;
 
     for (position, (item, (pid, _))) in scan.items.iter().zip(selected.iter()).enumerate() {
+        let source = source_for_item(position, item);
         let (es_file, pictures) = scan_video_es(
-            Path::new(&item.stream_path), *pid, codec,
-            item.in_time_45khz, output_dir,
+            &source, *pid, codec, item.in_time_45khz, output_dir,
         ).with_context(|| format!("analysing video for PlayItem {} ({})", item.index, item.clip_id))?;
         let es = unsafe { memmap2::MmapOptions::new().map(es_file.as_file()) }
             .context("mapping selected video elementary-stream spool")?;
