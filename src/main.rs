@@ -2,7 +2,6 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 use bd_thd_branch::{
-    build_playlist_candidates_with_strategy,
     build_playlist_timing_diagnostics_with_strategy_and_boundary_captures,
     build_playlist_candidates_with_strategy_and_video,
     extract_truehd_fragment,
