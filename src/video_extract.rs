@@ -420,6 +420,69 @@ mod tests {
     }
 
     #[test]
+    fn spooled_extraction_reads_the_packet_spool_not_the_original_m2ts() {
+        use crate::{DiscPlayItemReport, DiscScanReport};
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut spool = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
+        let mut packet = vec![0xff; 188];
+        packet[0] = 0x47;
+        packet[1] = 0x01;
+        packet[2] = 0x00; // PID 0x0100, deliberately not the selected video PID.
+        packet[3] = 0x10;
+        spool.write_all(&packet).unwrap();
+        spool.as_file().sync_all().unwrap();
+
+        let scan = DiscScanReport {
+            disc_root: String::new(),
+            bdmv_root: String::new(),
+            playlist_path: String::new(),
+            playlist_version: String::new(),
+            play_item_count: 1,
+            unique_clip_count: 1,
+            missing_stream_count: 0,
+            missing_clpi_count: 0,
+            items: vec![DiscPlayItemReport {
+                index: 1,
+                clip_id: "00001".into(),
+                in_time_45khz: 0,
+                out_time_45khz: 45_000,
+                connection_condition: 0,
+                // This path intentionally does not exist. Extraction must use
+                // the supplied same-pass spool instead of reopening the M2TS.
+                stream_path: directory.path().join("not-present.m2ts").display().to_string(),
+                stream_exists: true,
+                stream_bytes: Some(188),
+                clpi_path: String::new(),
+                clpi_exists: false,
+                clpi_bytes: None,
+                clpi_program_count: None,
+                playlist_truehd_pids: vec![],
+                clpi_truehd_pids: vec![],
+                matched_truehd_pids: vec![],
+                playlist_primary_video_pids: vec![0x1011],
+                playlist_primary_video_coding_types: vec![0x1b],
+                atc_start_spn: None,
+                stc_start_spn: None,
+                stc_end_spn: None,
+                stc_presentation_range_45khz: None,
+                ep_map_pids: vec![],
+                ep_map_streams: vec![],
+                truehd_ep_lookups: vec![],
+                ep_map_error: None,
+                clpi_error: None,
+            }],
+        };
+
+        let error = extract_playlist_video_from_spooled_sources(
+            &scan, directory.path(), &[spool],
+        ).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("no PES packets found for PID 0x1011"), "{message}");
+        assert!(!message.contains("not-present.m2ts"), "{message}");
+    }
+
+    #[test]
     fn parameter_sets_are_identified_by_codec() {
         let avc = [0, 0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 2, 0, 0, 1, 0x65, 3];
         assert_eq!(parameter_set_ranges(&avc, VideoCodec::Avc).len(), 2);
