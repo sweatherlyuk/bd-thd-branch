@@ -385,7 +385,11 @@ where
     output.flush().context("flushing playlist video elementary stream")?;
     drop(output);
     let output_path = output_dir.join("playlist.video.es");
-    fs::copy(output_temp.path(), &output_path)
+    // Publish the completed temporary stream by rename rather than copying it.
+    // The temporary file is created in output_dir, so this stays on the same
+    // filesystem and avoids temporarily requiring a second full-sized video.
+    output_temp.persist(&output_path)
+        .map_err(|error| error.error)
         .with_context(|| format!("publishing playlist video stream {}", output_path.display()))?;
 
     Ok(VideoExtractionReport {
