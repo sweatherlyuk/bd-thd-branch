@@ -186,21 +186,48 @@ fn run()->Result<()> {
             println!("Playlist:  {}",playlist.display());
             if let Some(video) = &video_extraction {
                 println!("Video output: {} ({} bytes, {} elementary-stream codec)", video.output_path, video.output_bytes, video.codec);
-                for item in &video.play_items {
-                    let in_subticks = i64::try_from(item.in_time_45khz).ok().and_then(|v| v.checked_mul(2 * 1_568));
-                    let out_subticks = i64::try_from(item.out_time_45khz).ok().and_then(|v| v.checked_mul(2 * 1_568));
-                    let decode_start_subticks = item.decode_start_pts_90khz.checked_mul(1_568);
-                    let decode_end_subticks = item.decode_end_pts_90khz.and_then(|v| v.checked_mul(1_568));
-                    println!("  PlayItem {} ({}): MPLS IN {} / OUT {}; decode start {} ({}ms preroll); decode end {} ({}ms postroll); playlist window [{}..{})",
-                        item.play_item_index, item.clip_id,
-                        format_stream_length(in_subticks), format_stream_length(out_subticks),
-                        format_stream_length(decode_start_subticks), item.preroll_90khz.saturating_mul(1_000) / 90_000,
-                        decode_end_subticks.map(|value| format_stream_length(Some(value))).unwrap_or_else(|| "clip EOF".to_owned()),
-                        item.postroll_90khz.map(|v| v.saturating_mul(1_000) / 90_000).map(|v| format!("{v}")).unwrap_or_else(|| "n/a".to_owned()),
-                        format_stream_length(item.playlist_start_90khz.checked_mul(1_568)),
-                        format_stream_length(item.playlist_end_90khz.checked_mul(1_568)));
+                let total_frames: usize = video.play_items.iter()
+                    .map(|item| item.copied_access_unit_count).sum();
+                let cadence = video.play_items.first()
+                    .and_then(|item| item.frame_duration_90khz_subticks)
+                    .filter(|duration| video.play_items.iter().all(|item|
+                        item.frame_duration_90khz_subticks == Some(*duration)));
+                let leading_frames = video.play_items.first().and_then(|item| item.preroll_frames);
+                let trailing_frames = video.play_items.last().and_then(|item| item.postroll_frames);
+                if let (Some(frame_duration), Some(leading), Some(trailing)) =
+                    (cadence, leading_frames, trailing_frames)
+                {
+                    let in_subticks = i64::try_from(i128::from(frame_duration) * leading as i128).ok();
+                    let visible_frames = total_frames.saturating_sub(trailing);
+                    let out_subticks = i64::try_from(i128::from(frame_duration) * visible_frames as i128).ok();
+                    println!("Video presentation window (first retained frame = PTS 0): IN {} / OUT {}",
+                        format_stream_length(in_subticks), format_stream_length(out_subticks));
+                    println!("  Retained outside window: {} leading frames; {} trailing frames",
+                        format_count(leading), format_count(trailing));
+                    if video.play_items.len() > 1 {
+                        let mut any_boundary_frames = false;
+                        for pair in video.play_items.windows(2) {
+                            if let (Some(postroll), Some(preroll)) =
+                                (pair[0].postroll_frames, pair[1].preroll_frames)
+                            {
+                                let count = postroll + preroll;
+                                if count > 0 {
+                                    any_boundary_frames = true;
+                                    println!("  Internal boundary {} -> {}: {} retained frames outside both PlayItem windows",
+                                        pair[0].play_item_index, pair[1].play_item_index, format_count(count));
+                                }
+                            }
+                        }
+                        if !any_boundary_frames {
+                            println!("  Internal boundaries: no retained frames wholly outside both adjacent PlayItem windows");
+                        }
+                    }
+                    println!("  Timestamp basis: confirmed fixed cadence of complete frames; times are relative to the first retained frame.");
+                } else {
+                    println!("Video presentation window: unavailable (a single fixed cadence of complete frames could not be confirmed across every PlayItem).");
+                    println!("  Frame-level boundary counts and IN/OUT timestamps are not reported rather than assuming a frame duration.");
                 }
-                println!("Video timestamps: MPLS IN/OUT are the exact presentation windows; the elementary stream includes the reported complete-GOP preroll/postroll and carries no container timestamp track.");
+                println!("  The elementary stream has no container timestamps; assign a continuous timestamp sequence starting at zero when muxing.");
             }
             println!("PlayItems:  {}",report.disc_scan.play_item_count);
             println!("Audio layout:  {}",report.audio_layout);
