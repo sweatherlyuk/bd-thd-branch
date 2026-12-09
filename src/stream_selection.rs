@@ -148,11 +148,46 @@ impl StreamFrame {
         connection_condition: Option<u8>,
         pts_90khz_subticks: Option<i64>,
     ) -> Result<Self> {
+        Self::from_truehd_with_pcm(
+            au, provenance, play_item_index, clip_id, connection_condition,
+            pts_90khz_subticks, true,
+        )
+    }
+
+    /// Build a frame without materialising PCM comparison data. Used by
+    /// strategies that do not perform PCM duplicate matching.
+    pub fn from_truehd_without_pcm(
+        au: TrueHdAccessUnit<'_>,
+        provenance: FrameProvenance,
+        play_item_index: usize,
+        clip_id: impl Into<String>,
+        connection_condition: Option<u8>,
+        pts_90khz_subticks: Option<i64>,
+    ) -> Result<Self> {
+        Self::from_truehd_with_pcm(
+            au, provenance, play_item_index, clip_id, connection_condition,
+            pts_90khz_subticks, false,
+        )
+    }
+
+    fn from_truehd_with_pcm(
+        au: TrueHdAccessUnit<'_>,
+        provenance: FrameProvenance,
+        play_item_index: usize,
+        clip_id: impl Into<String>,
+        connection_condition: Option<u8>,
+        pts_90khz_subticks: Option<i64>,
+        include_pcm: bool,
+    ) -> Result<Self> {
         validate_frame_provenance(&provenance, au.bytes.len(), play_item_index)?;
-        let pcm = match (au.pcm_samples, au.sample_rate_hz, au.channel_count) {
-            (Some(samples), Some(rate), Some(channels)) =>
-                Some(PcmFrame::from_truehd(samples, rate, channels)?),
-            _ => None,
+        let pcm = if include_pcm {
+            match (au.pcm_samples, au.sample_rate_hz, au.channel_count) {
+                (Some(samples), Some(rate), Some(channels)) =>
+                    Some(PcmFrame::from_truehd(samples, rate, channels)?),
+                _ => None,
+            }
+        } else {
+            None
         };
         let duration = match (au.decoded_samples, au.sample_rate_hz) {
             (Some(samples), Some(rate)) =>
