@@ -526,10 +526,17 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
             .entry(play_item_index)
             .or_default()
             .observe(au.major_sync, &au.restart_output_timings, au.decoded_samples);
-        let mut frame = StreamFrame::from_truehd(
-            au, provenance, play_item_index, clip_id,
-            connection_condition, None,
-        )?;
+        let mut frame = if self.strategy == FrameMatchingStrategy::Pcm {
+            StreamFrame::from_truehd(
+                au, provenance, play_item_index, clip_id,
+                connection_condition, None,
+            )?
+        } else {
+            StreamFrame::from_truehd_without_pcm(
+                au, provenance, play_item_index, clip_id,
+                connection_condition, None,
+            )?
+        };
         frame.truehd_effective_output_timing_16 = effective_output_timing_16;
         frame.assign_playlist_pts(&mut self.mapper)?;
         self.push_mapped_frame(frame)
