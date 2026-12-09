@@ -298,9 +298,16 @@ pub fn extract_playlist_video(
             .skip(start + 1)
             .find(|(_, picture)| picture.random_access && picture.pts_90khz >= out_pts)
             .map(|(index, _)| index);
-        ensure!(end.is_some() || position + 1 == scan.items.len(),
-            "PlayItem {} has no random-access point after MPLS OUT; refusing to splice an unbounded GOP into the next PlayItem",
-            item.index);
+        // If the next PlayItem uses a different clip, the end of this M2TS
+        // is a hard physical boundary. A final GOP is allowed to run to that
+        // boundary even when there is no following IDR/IRAP picture. Do not
+        // use clip EOF when the playlist re-enters the same clip: doing so
+        // could copy intervening material across the next PlayItem boundary.
+        let next_item_reuses_clip = scan.items.get(position + 1)
+            .is_some_and(|next_item| next_item.clip_id == item.clip_id);
+        ensure!(end.is_some() || !next_item_reuses_clip,
+            "PlayItem {} has no random-access point after MPLS OUT and the next PlayItem reuses clip {}; cannot find a safe elementary-stream splice boundary",
+            item.index, item.clip_id);
         let end_byte = end.map(|index| pictures[index].start).unwrap_or(es.len());
         ensure!(end_byte > start_picture.start,
             "selected video GOP range is empty for PlayItem {}", item.index);
