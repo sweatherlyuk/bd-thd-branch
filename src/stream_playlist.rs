@@ -522,10 +522,14 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
             let (item, play_item_index) = self.item_for_provenance(&provenance)?;
             (item.clip_id.clone(), item.connection_condition, play_item_index)
         };
-        let effective_output_timing_16 = self.truehd_output_clock_states
-            .entry(play_item_index)
-            .or_default()
-            .observe(au.major_sync, &au.restart_output_timings, au.decoded_samples);
+        let effective_output_timing_16 = if self.strategy == FrameMatchingStrategy::None {
+            None
+        } else {
+            self.truehd_output_clock_states
+                .entry(play_item_index)
+                .or_default()
+                .observe(au.major_sync, &au.restart_output_timings, au.decoded_samples)
+        };
         let mut frame = if self.strategy == FrameMatchingStrategy::Pcm {
             StreamFrame::from_truehd(
                 au, provenance, play_item_index, clip_id,
