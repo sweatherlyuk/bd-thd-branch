@@ -3836,7 +3836,7 @@ pub fn build_playlist_candidates_with_strategy_and_video(
     };
     let interleaved_output = interleaved_merge_report.as_ref()
         .map(|_| interleaved_output_path.display().to_string());
-    let video_extraction = if let Some(spools) = video_packet_spools.as_ref() {
+    let video_extraction = if let Some(spools) = video_packet_spools.take() {
         Some(crate::video_extract::extract_playlist_video_from_spooled_sources(
             &scan, output_dir, spools,
         ).context("extracting playlist video from same-pass transport-packet spools")?)
