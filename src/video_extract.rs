@@ -484,7 +484,7 @@ mod tests {
         };
 
         let error = extract_playlist_video_from_spooled_sources(
-            &scan, directory.path(), &[spool],
+            &scan, directory.path(), vec![spool],
         ).unwrap_err();
         let message = format!("{error:#}");
         assert!(message.contains("no PES packets found for PID 0x1011"), "{message}");
