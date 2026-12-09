@@ -15,7 +15,7 @@ use std::{
 };
 
 use crate::{
-    native_video::{access_units, VideoCodec},
+    native_video::{access_units, codec_timing, VideoCodec},
     scan_disc_folder,
     video_stream::{demux_pid_reader, PesPayloadChunk},
     DiscPlayItemReport, DiscScanReport,
@@ -35,6 +35,12 @@ pub struct VideoPlayItemExtraction {
     pub copied_access_unit_count: usize,
     pub preroll_90khz: i64,
     pub postroll_90khz: Option<i64>,
+    /// Number of retained pictures wholly before/after the MPLS presentation window.
+    /// Unavailable unless the SPS establishes fixed-cadence complete frames.
+    pub preroll_frames: Option<usize>,
+    pub postroll_frames: Option<usize>,
+    /// Picture duration in 1/1568 of a 90 kHz tick, only when fixed complete-frame cadence is proven.
+    pub frame_duration_90khz_subticks: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -242,6 +248,33 @@ fn scan_video_es(
 }
 
 
+
+/// Count only pictures whose complete display interval is outside the selected
+/// presentation window. PTS and MPLS boundaries use 90 kHz ticks; duration is
+/// retained at codec-parser precision (1/1568 of a 90 kHz tick).
+fn count_boundary_frames(
+    pictures: &[Picture],
+    in_pts_90khz: i64,
+    out_pts_90khz: i64,
+    frame_duration_90khz_subticks: i64,
+) -> (usize, usize) {
+    const SUBTICKS_PER_TICK: i128 = 1_568;
+    let in_boundary = i128::from(in_pts_90khz) * SUBTICKS_PER_TICK;
+    let out_boundary = i128::from(out_pts_90khz) * SUBTICKS_PER_TICK;
+    let mut preroll = 0;
+    let mut postroll = 0;
+    for picture in pictures {
+        let start = i128::from(picture.pts_90khz) * SUBTICKS_PER_TICK;
+        let end = start + i128::from(frame_duration_90khz_subticks);
+        if end <= in_boundary {
+            preroll += 1;
+        } else if start >= out_boundary {
+            postroll += 1;
+        }
+    }
+    (preroll, postroll)
+}
+
 /// Analyse one PlayItem and append its validated random-access/GOP range to the
 /// playlist output. Shared by file-backed and incremental same-pass extraction.
 fn append_video_item(
@@ -280,6 +313,7 @@ fn append_video_item(
     ensure!(end.is_some() || !next_item_reuses_clip,
         "PlayItem {} has no random-access point after MPLS OUT and the next PlayItem reuses clip {}; cannot find a safe elementary-stream splice boundary",
         item.index, item.clip_id);
+    let end_index = end.unwrap_or(pictures.len());
     let end_byte = end.map(|index| pictures[index].start).unwrap_or(es.len());
     ensure!(end_byte > start_picture.start,
         "selected video GOP range is empty for PlayItem {}", item.index);
@@ -299,6 +333,15 @@ fn append_video_item(
         .and_then(|value| value.checked_add((end_byte - start_picture.start) as u64))
         .context("playlist video output byte count overflow")?;
     let end_pts = end.map(|index| pictures[index].pts_90khz);
+    let timing = codec_timing(&es, codec);
+    let frame_duration = if timing.fixed_cadence && timing.picture_units_are_frames == Some(true) {
+        timing.frame_duration_90khz_subticks
+    } else {
+        None
+    };
+    let (preroll_frames, postroll_frames) = frame_duration.map(|duration| {
+        count_boundary_frames(&pictures[start..end_index], in_pts, out_pts, duration)
+    }).map_or((None, None), |(pre, post)| (Some(pre), Some(post)));
     let segment_duration = out_pts.checked_sub(in_pts)
         .context("invalid MPLS IN/OUT interval")?;
     let playlist_end = playlist_clock_90khz.checked_add(segment_duration)
@@ -316,6 +359,9 @@ fn append_video_item(
         copied_access_unit_count: end.map(|index| index - start).unwrap_or(pictures.len() - start),
         preroll_90khz: in_pts.saturating_sub(start_picture.pts_90khz),
         postroll_90khz: end_pts.map(|pts| pts.saturating_sub(out_pts)),
+        preroll_frames,
+        postroll_frames,
+        frame_duration_90khz_subticks: frame_duration,
     };
     *playlist_clock_90khz = playlist_end;
     Ok(report)
@@ -532,6 +578,20 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn boundary_counts_exclude_only_complete_frames_outside_the_window() {
+        let pictures = [
+            Picture { start: 0, pts_90khz: 20, random_access: false },
+            Picture { start: 1, pts_90khz: 80, random_access: false },
+            Picture { start: 2, pts_90khz: 120, random_access: false },
+            Picture { start: 3, pts_90khz: 200, random_access: false },
+        ];
+        let (pre, post) = count_boundary_frames(&pictures, 100, 200, 40 * 1_568);
+        assert_eq!(pre, 1); // [20,60) is wholly before IN.
+        assert_eq!(post, 1); // [200,240) begins at exclusive OUT.
+        // The picture beginning at 80 overlaps IN and is not classified as preroll.
+    }
 
     #[test]
     fn random_access_detection_distinguishes_idr_and_non_idr_avc() {
