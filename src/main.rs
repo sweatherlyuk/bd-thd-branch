@@ -26,11 +26,11 @@ enum Command {
         /// Output layout: separate THD/AC3 tracks, interleaved stream, or both.
         #[arg(long, value_parser=["separate","interleaved","both"])]
         audio_layout: String,
-        /// Mandatory boundary frame-matching algorithm.
+        /// Frame-matching policy: PCM, native TrueHD duplicate-time flags, or none.
         #[arg(
             long,
-            value_parser=["pcm","output-timing"],
-            help="PCM matching at PlayItem joins, or native TrueHD decoder duplicate-time flags across the trimmed stream"
+            value_parser=["pcm","output-timing","none"],
+            help="PCM matching at PlayItem joins, native TrueHD decoder duplicate-time flags, or no duplicate matching"
         )]
         frame_matching: String,
         /// Skip final TrueHD parser/decoder validation and lossless-check repair.
@@ -92,6 +92,7 @@ fn parse_frame_matching_strategy(value: &str) -> FrameMatchingStrategy {
     match value {
         "pcm" => FrameMatchingStrategy::Pcm,
         "output-timing" => FrameMatchingStrategy::OutputTiming,
+        "none" => FrameMatchingStrategy::None,
         _ => unreachable!("clap validates the frame-matching value"),
     }
 }
@@ -100,6 +101,7 @@ fn frame_matching_label(strategy: FrameMatchingStrategy) -> &'static str {
     match strategy {
         FrameMatchingStrategy::Pcm => "pcm",
         FrameMatchingStrategy::OutputTiming => "output-timing",
+        FrameMatchingStrategy::None => "none",
     }
 }
 
@@ -188,6 +190,9 @@ fn run()->Result<()> {
                 FrameMatchingStrategy::OutputTiming => {
                     println!("Removed {} decoder-identified duplicate-time TrueHD AUs.",report.duplicate_truehd_aus_removed);
                     println!("AC-3 output: not generated (output-timing matching is TrueHD-only).");
+                }
+                FrameMatchingStrategy::None => {
+                    println!("Duplicate-frame analysis: disabled; no frames removed.");
                 }
             }
             if let Some(path)=&report.truehd_output {println!("TrueHD output: {path}");}

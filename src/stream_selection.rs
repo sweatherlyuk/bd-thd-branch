@@ -29,6 +29,8 @@ pub enum StreamCodec {
 pub enum FrameMatchingStrategy {
     Pcm,
     OutputTiming,
+    /// Extract every MPLS-eligible frame without duplicate detection or removal.
+    None,
 }
 
 /// Interleaved sample-major PCM used only for the boundary comparison. The
@@ -146,11 +148,46 @@ impl StreamFrame {
         connection_condition: Option<u8>,
         pts_90khz_subticks: Option<i64>,
     ) -> Result<Self> {
+        Self::from_truehd_with_pcm(
+            au, provenance, play_item_index, clip_id, connection_condition,
+            pts_90khz_subticks, true,
+        )
+    }
+
+    /// Build a frame without materialising PCM comparison data. Used by
+    /// strategies that do not perform PCM duplicate matching.
+    pub fn from_truehd_without_pcm(
+        au: TrueHdAccessUnit<'_>,
+        provenance: FrameProvenance,
+        play_item_index: usize,
+        clip_id: impl Into<String>,
+        connection_condition: Option<u8>,
+        pts_90khz_subticks: Option<i64>,
+    ) -> Result<Self> {
+        Self::from_truehd_with_pcm(
+            au, provenance, play_item_index, clip_id, connection_condition,
+            pts_90khz_subticks, false,
+        )
+    }
+
+    fn from_truehd_with_pcm(
+        au: TrueHdAccessUnit<'_>,
+        provenance: FrameProvenance,
+        play_item_index: usize,
+        clip_id: impl Into<String>,
+        connection_condition: Option<u8>,
+        pts_90khz_subticks: Option<i64>,
+        include_pcm: bool,
+    ) -> Result<Self> {
         validate_frame_provenance(&provenance, au.bytes.len(), play_item_index)?;
-        let pcm = match (au.pcm_samples, au.sample_rate_hz, au.channel_count) {
-            (Some(samples), Some(rate), Some(channels)) =>
-                Some(PcmFrame::from_truehd(samples, rate, channels)?),
-            _ => None,
+        let pcm = if include_pcm {
+            match (au.pcm_samples, au.sample_rate_hz, au.channel_count) {
+                (Some(samples), Some(rate), Some(channels)) =>
+                    Some(PcmFrame::from_truehd(samples, rate, channels)?),
+                _ => None,
+            }
+        } else {
+            None
         };
         let duration = match (au.decoded_samples, au.sample_rate_hz) {
             (Some(samples), Some(rate)) =>
@@ -505,6 +542,21 @@ impl BoundaryFrameQueue {
     {
         ensure!(frame.codec == self.codec, "frame codec does not match boundary queue");
 
+        // Extraction-only mode bypasses the duplicate selector entirely. The
+        // frame has already passed playlist-global MPLS interval eligibility.
+        // Emit immediately, preserving compressed bytes and playlist order.
+        if self.strategy == FrameMatchingStrategy::None {
+            if let Some(current) = self.current_play_item {
+                ensure!(frame.play_item_index >= current,
+                    "streamed PlayItem order moved backwards from {current} to {}",
+                    frame.play_item_index);
+            }
+            self.current_play_item = Some(frame.play_item_index);
+            let selection = decision(&frame, FrameDisposition::Kept, "duplicate_matching_disabled");
+            emit(frame)?;
+            return Ok(vec![selection]);
+        }
+
         if self.strategy == FrameMatchingStrategy::OutputTiming && self.codec == StreamCodec::TrueHd {
             if let Some(current) = self.current_play_item {
                 ensure!(frame.play_item_index >= current,
@@ -590,6 +642,9 @@ impl BoundaryFrameQueue {
                             }
                             (FrameMatchingStrategy::OutputTiming, StreamCodec::Ac3) => {
                                 (false, false, "output_timing_strategy_truehd_only")
+                            },
+                            (FrameMatchingStrategy::None, _) => {
+                                unreachable!("no-matching frames bypass boundary comparison")
                             }
                         }
                     };
@@ -853,6 +908,34 @@ mod tests {
             }],
             initial_timestamp_prefix_anchor: None,
             physical_sources: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn none_strategy_emits_every_frame_immediately_without_duplicate_analysis() {
+        for codec in [StreamCodec::TrueHd, StreamCodec::Ac3] {
+            let mut queue = BoundaryFrameQueue::new_with_strategy(
+                codec, FrameMatchingStrategy::None,
+            );
+            let mut emitted = Vec::new();
+            for (item, offset) in [(0, 0), (0, 4), (1, 8), (1, 12)] {
+                let mut candidate = frame(codec, item, offset, offset as i64, Some(false), &[1.0, 2.0]);
+                candidate.truehd_decoder_duplicate = Some(true);
+                let decisions = queue.push(candidate, |frame| {
+                    emitted.push(frame.source_offset);
+                    Ok(())
+                }).unwrap();
+                assert_eq!(decisions.len(), 1);
+                assert_eq!(decisions[0].disposition, FrameDisposition::Kept);
+                assert_eq!(decisions[0].reason, "duplicate_matching_disabled");
+                assert_eq!(queue.pending_frame_count(), 0);
+            }
+            assert_eq!(queue.finish(|frame| {
+                emitted.push(frame.source_offset);
+                Ok(())
+            }).unwrap(), None);
+            assert_eq!(emitted, vec![0, 4, 8, 12]);
+            assert_eq!(queue.max_pending_frames_observed(), 0);
         }
     }
 

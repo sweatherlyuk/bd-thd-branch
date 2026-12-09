@@ -522,14 +522,25 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
             let (item, play_item_index) = self.item_for_provenance(&provenance)?;
             (item.clip_id.clone(), item.connection_condition, play_item_index)
         };
-        let effective_output_timing_16 = self.truehd_output_clock_states
-            .entry(play_item_index)
-            .or_default()
-            .observe(au.major_sync, &au.restart_output_timings, au.decoded_samples);
-        let mut frame = StreamFrame::from_truehd(
-            au, provenance, play_item_index, clip_id,
-            connection_condition, None,
-        )?;
+        let effective_output_timing_16 = if self.strategy == FrameMatchingStrategy::None {
+            None
+        } else {
+            self.truehd_output_clock_states
+                .entry(play_item_index)
+                .or_default()
+                .observe(au.major_sync, &au.restart_output_timings, au.decoded_samples)
+        };
+        let mut frame = if self.strategy == FrameMatchingStrategy::Pcm {
+            StreamFrame::from_truehd(
+                au, provenance, play_item_index, clip_id,
+                connection_condition, None,
+            )?
+        } else {
+            StreamFrame::from_truehd_without_pcm(
+                au, provenance, play_item_index, clip_id,
+                connection_condition, None,
+            )?
+        };
         frame.truehd_effective_output_timing_16 = effective_output_timing_16;
         frame.assign_playlist_pts(&mut self.mapper)?;
         self.push_mapped_frame(frame)
@@ -545,15 +556,17 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
         ensure!(!self.finished, "cannot feed frames after playlist writer EOF");
         ensure!(self.codec == StreamCodec::Ac3, "AC-3 frame sent to a non-AC-3 playlist writer");
         let (item, play_item_index) = self.item_for_provenance(&provenance)?;
-        let mut frame = if self.strategy == FrameMatchingStrategy::OutputTiming {
-            StreamFrame::from_ac3(
-                candidate, bytes, provenance, play_item_index, item.clip_id.clone(),
-                item.connection_condition, None, None,
-            )?
-        } else {
+        let mut frame = if self.strategy == FrameMatchingStrategy::Pcm {
             StreamFrame::from_ac3_with_native_pcm(
                 candidate, bytes, provenance, play_item_index, item.clip_id.clone(),
                 item.connection_condition, None,
+            )?
+        } else {
+            // Decoder-flag TrueHD matching and extraction-only mode do not
+            // need AC-3 PCM boundary analysis.
+            StreamFrame::from_ac3(
+                candidate, bytes, provenance, play_item_index, item.clip_id.clone(),
+                item.connection_condition, None, None,
             )?
         };
         frame.assign_playlist_pts(&mut self.mapper)?;
