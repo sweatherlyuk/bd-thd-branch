@@ -124,6 +124,35 @@ fn parameter_set_ranges(data: &[u8], codec: VideoCodec) -> Vec<(usize, usize)> {
         .collect()
 }
 
+fn has_required_parameter_sets(data: &[u8], codec: VideoCodec) -> bool {
+    let mut avc_sps = false;
+    let mut avc_pps = false;
+    let mut hevc_vps = false;
+    let mut hevc_sps = false;
+    let mut hevc_pps = false;
+    for (_, _, header) in nal_units(data, 0, data.len()) {
+        match codec {
+            VideoCodec::Avc => match header & 0x1f {
+                7 => avc_sps = true,
+                8 => avc_pps = true,
+                _ => {}
+            },
+            VideoCodec::Hevc => match (header >> 1) & 0x3f {
+                32 => hevc_vps = true,
+                33 => hevc_sps = true,
+                34 => hevc_pps = true,
+                _ => {}
+            },
+            VideoCodec::Mpeg2 => return false,
+        }
+    }
+    match codec {
+        VideoCodec::Avc => avc_sps && avc_pps,
+        VideoCodec::Hevc => hevc_vps && hevc_sps && hevc_pps,
+        VideoCodec::Mpeg2 => false,
+    }
+}
+
 fn unwrap_near(raw: i64, expected: i64) -> i64 {
     const MODULUS: i128 = 1i128 << 33;
     let delta = i128::from(expected) - i128::from(raw);
@@ -279,7 +308,11 @@ pub fn extract_playlist_video(
         // Parameter sets are copied ahead of the selected random-access point
         // so that the output remains independently decodable even when a clip
         // only carried its SPS/PPS/VPS earlier in the source stream.
-        let parameter_sets = parameter_set_ranges(&es[..start_picture.start], codec);
+        let prefix = &es[..start_picture.start];
+        ensure!(has_required_parameter_sets(prefix, codec),
+            "PlayItem {} has no complete in-band AVC SPS/PPS or HEVC VPS/SPS/PPS before its selected random-access picture",
+            item.index);
+        let parameter_sets = parameter_set_ranges(prefix, codec);
         let mut parameter_bytes = 0u64;
         for (set_start, set_end) in parameter_sets {
             output.write_all(&es[set_start..set_end])?;
@@ -353,5 +386,10 @@ mod tests {
     fn parameter_sets_are_identified_by_codec() {
         let avc = [0, 0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 2, 0, 0, 1, 0x65, 3];
         assert_eq!(parameter_set_ranges(&avc, VideoCodec::Avc).len(), 2);
+        assert!(has_required_parameter_sets(&avc, VideoCodec::Avc));
+        assert!(!has_required_parameter_sets(&avc[..6], VideoCodec::Avc));
+
+        let hevc = [0, 0, 0, 1, 64, 1, 0, 0, 1, 66, 1, 0, 0, 1, 68, 1];
+        assert!(has_required_parameter_sets(&hevc, VideoCodec::Hevc));
     }
 }

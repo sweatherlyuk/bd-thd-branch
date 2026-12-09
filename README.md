@@ -16,7 +16,7 @@ bd-thd-branch process /media/mydisc 00800 --output-dir audio-output --audio-layo
 
 The playlist must be supplied explicitly as a numeric identifier, MPLS filename, or path. A numeric identifier is resolved under `BDMV/PLAYLIST`.
 
-The required `--frame-matching` parameter accepts `pcm`, `output-timing`, or `none`. The latter selects the decoder-authoritative TrueHD duplicate-time strategy. The required `--audio-layout` accepts:
+The required `--frame-matching` parameter accepts `pcm`, `output-timing`, or `none`. `output-timing` selects the decoder-authoritative TrueHD duplicate-time strategy; `none` disables duplicate matching. The required `--audio-layout` accepts:
 
 - `separate`: write `playlist.thd` and, when present, `playlist.ac3`.
 - `interleaved`: write `playlist.interleaved.thd`, containing selected TrueHD AUs and AC-3 core frames ordered by reconstructed presentation timestamps.
