@@ -3571,23 +3571,12 @@ pub fn build_playlist_candidates_with_strategy_and_video(
                 .len()
         ).context("playlist video source offset overflow")?;
     }
-    let mut video_packet_spools = if extract_video {
-        Some(scan.items.iter().map(|_| {
-            tempfile::NamedTempFile::new_in(output_dir)
-                .context("creating same-pass video transport-packet spool")
-        }).collect::<Result<Vec<_>>>()?)
+    let mut video_extractor = if extract_video {
+        Some(crate::video_extract::PlaylistVideoExtractor::new(&scan, output_dir)
+            .context("initialising incremental playlist video extraction")?)
     } else {
         None
     };
-    let mut video_packet_writers: Option<Vec<BufWriter<fs::File>>> =
-        if let Some(spools) = video_packet_spools.as_ref() {
-            Some(spools.iter().map(|spool| {
-                spool.reopen().map(BufWriter::new)
-                    .context("opening same-pass video transport-packet spool writer")
-            }).collect::<Result<Vec<_>>>()?)
-        } else {
-            None
-        };
     if extract_video {
         for item in &scan.items {
             ensure!(item.playlist_primary_video_pids.len() == 1
@@ -3601,6 +3590,9 @@ pub fn build_playlist_candidates_with_strategy_and_video(
         while video_item_start_offsets.get(active_video_item.get() + 1)
             .is_some_and(|start| *start <= packet_offset)
         {
+            if let Some(extractor) = video_extractor.as_mut() {
+                extractor.finish_item(&scan, active_video_item.get())?;
+            }
             video_timing_stream.finish_item()?;
             active_video_item.set(active_video_item.get() + 1);
         }
@@ -3618,9 +3610,8 @@ pub fn build_playlist_candidates_with_strategy_and_video(
         let packet_pid = (((ts[1] & 0x1f) as u16) << 8) | ts[2] as u16;
         if packet_pid == video_pid {
             video_timing_stream.push_packet(packet)?;
-            if let Some(writers) = video_packet_writers.as_mut() {
-                writers[active_video_item.get()].write_all(packet)
-                    .context("spooling selected primary-video transport packet")?;
+            if let Some(extractor) = video_extractor.as_mut() {
+                extractor.push_packet(active_video_item.get(), packet)?;
             }
         }
         Ok(())
@@ -3682,22 +3673,12 @@ pub fn build_playlist_candidates_with_strategy_and_video(
         ac3_temp.as_file().sync_all().context("syncing temporary AC-3 output")?;
         (run.report, None)
     };
-    // Close and sync the optional raw-video spools before analysing them.
-    if let Some(writers) = video_packet_writers.as_mut() {
-        for writer in writers {
-            writer.flush().context("flushing same-pass video transport-packet spool")?;
+    // Finish any trailing logical PlayItems. The current item's raw packet
+    // spool is analysed and appended now, then truncated for immediate reuse.
+    for position in active_video_item.get()..scan.items.len() {
+        if let Some(extractor) = video_extractor.as_mut() {
+            extractor.finish_item(&scan, position)?;
         }
-    }
-    video_packet_writers.take();
-    if let Some(spools) = video_packet_spools.as_ref() {
-        for spool in spools {
-            spool.as_file().sync_all()
-                .context("syncing same-pass video transport-packet spool")?;
-        }
-    }
-    // Finish any trailing logical PlayItems, then obtain the bounded native
-    // video summary generated from the same source pass.
-    for _ in active_video_item.get()..scan.items.len() {
         video_timing_stream.finish_item()?;
     }
     let video_timing_report = video_timing_stream.finish()
@@ -3836,10 +3817,8 @@ pub fn build_playlist_candidates_with_strategy_and_video(
     };
     let interleaved_output = interleaved_merge_report.as_ref()
         .map(|_| interleaved_output_path.display().to_string());
-    let video_extraction = if let Some(spools) = video_packet_spools.take() {
-        Some(crate::video_extract::extract_playlist_video_from_spooled_sources(
-            &scan, output_dir, spools,
-        ).context("extracting playlist video from same-pass transport-packet spools")?)
+    let video_extraction = if let Some(extractor) = video_extractor.take() {
+        Some(extractor.finish().context("publishing incrementally extracted playlist video")?)
     } else {
         None
     };
