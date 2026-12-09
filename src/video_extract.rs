@@ -359,7 +359,7 @@ impl PlaylistVideoExtractor {
             } else {
                 common_codec = Some(codec);
             }
-            selected.push((item.playlist_primary_video_pids[0], codec));
+            selected.push((item.playlist_primary_video_pids[0], codec.0));
         }
         let (codec, codec_name) = common_codec.context("playlist has no selected primary-video codec")?;
         let packet_spool = tempfile::NamedTempFile::new_in(output_dir)
