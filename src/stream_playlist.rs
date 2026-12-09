@@ -545,15 +545,17 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
         ensure!(!self.finished, "cannot feed frames after playlist writer EOF");
         ensure!(self.codec == StreamCodec::Ac3, "AC-3 frame sent to a non-AC-3 playlist writer");
         let (item, play_item_index) = self.item_for_provenance(&provenance)?;
-        let mut frame = if self.strategy == FrameMatchingStrategy::OutputTiming {
-            StreamFrame::from_ac3(
-                candidate, bytes, provenance, play_item_index, item.clip_id.clone(),
-                item.connection_condition, None, None,
-            )?
-        } else {
+        let mut frame = if self.strategy == FrameMatchingStrategy::Pcm {
             StreamFrame::from_ac3_with_native_pcm(
                 candidate, bytes, provenance, play_item_index, item.clip_id.clone(),
                 item.connection_condition, None,
+            )?
+        } else {
+            // Decoder-flag TrueHD matching and extraction-only mode do not
+            // need AC-3 PCM boundary analysis.
+            StreamFrame::from_ac3(
+                candidate, bytes, provenance, play_item_index, item.clip_id.clone(),
+                item.connection_condition, None, None,
             )?
         };
         frame.assign_playlist_pts(&mut self.mapper)?;
