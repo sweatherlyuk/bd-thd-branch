@@ -296,7 +296,7 @@ pub fn extract_playlist_video(
         let start_picture = pictures[start];
         let end = pictures.iter().enumerate()
             .skip(start + 1)
-            .find(|(_, picture)| picture.random_access && picture.pts_90khz > out_pts)
+            .find(|(_, picture)| picture.random_access && picture.pts_90khz >= out_pts)
             .map(|(index, _)| index);
         ensure!(end.is_some() || position + 1 == scan.items.len(),
             "PlayItem {} has no random-access point after MPLS OUT; refusing to splice an unbounded GOP into the next PlayItem",
