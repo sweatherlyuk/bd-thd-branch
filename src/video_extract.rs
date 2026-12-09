@@ -10,8 +10,8 @@
 use anyhow::{ensure, Context, Result};
 use std::{
     fs::{self, File},
-    io::{BufWriter, Write},
-    path::Path,
+    io::{BufWriter, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
 };
 
 use crate::{
@@ -241,6 +241,198 @@ fn scan_video_es(
     Ok((es_file, pictures))
 }
 
+
+/// Analyse one PlayItem and append its validated random-access/GOP range to the
+/// playlist output. Shared by file-backed and incremental same-pass extraction.
+fn append_video_item(
+    scan: &DiscScanReport,
+    position: usize,
+    item: &DiscPlayItemReport,
+    pid: u16,
+    codec: VideoCodec,
+    source: &Path,
+    output: &mut BufWriter<File>,
+    playlist_clock_90khz: &mut i64,
+    output_bytes: &mut u64,
+    temp_dir: &Path,
+) -> Result<VideoPlayItemExtraction> {
+    let (es_file, pictures) = scan_video_es(
+        source, pid, codec, item.in_time_45khz, temp_dir,
+    )?;
+    let es = unsafe { memmap2::MmapOptions::new().map(es_file.as_file()) }
+        .context("mapping selected video elementary-stream spool")?;
+    let in_pts = i64::try_from(item.in_time_45khz.checked_mul(2)
+        .context("MPLS IN timestamp overflow")?)?;
+    let out_pts = i64::try_from(item.out_time_45khz.checked_mul(2)
+        .context("MPLS OUT timestamp overflow")?)?;
+    let start = pictures.iter().enumerate()
+        .filter(|(_, picture)| picture.random_access && picture.pts_90khz <= in_pts)
+        .max_by_key(|(_, picture)| picture.pts_90khz)
+        .map(|(index, _)| index)
+        .context("no AVC IDR / HEVC BLA-or-IDR picture exists at or before MPLS IN; cannot guarantee a decodable preroll")?;
+    let start_picture = pictures[start];
+    let end = pictures.iter().enumerate()
+        .skip(start + 1)
+        .find(|(_, picture)| picture.random_access && picture.pts_90khz >= out_pts)
+        .map(|(index, _)| index);
+    let next_item_reuses_clip = scan.items.get(position + 1)
+        .is_some_and(|next_item| next_item.clip_id == item.clip_id);
+    ensure!(end.is_some() || !next_item_reuses_clip,
+        "PlayItem {} has no random-access point after MPLS OUT and the next PlayItem reuses clip {}; cannot find a safe elementary-stream splice boundary",
+        item.index, item.clip_id);
+    let end_byte = end.map(|index| pictures[index].start).unwrap_or(es.len());
+    ensure!(end_byte > start_picture.start,
+        "selected video GOP range is empty for PlayItem {}", item.index);
+    let prefix = &es[..start_picture.start];
+    ensure!(has_required_parameter_sets(prefix, codec),
+        "PlayItem {} has no complete in-band AVC SPS/PPS or HEVC VPS/SPS/PPS before its selected random-access picture",
+        item.index);
+    let parameter_sets = parameter_set_ranges(prefix, codec);
+    let mut parameter_bytes = 0u64;
+    for (set_start, set_end) in parameter_sets {
+        output.write_all(&es[set_start..set_end])?;
+        parameter_bytes = parameter_bytes.saturating_add((set_end - set_start) as u64);
+    }
+    output.write_all(&es[start_picture.start..end_byte])?;
+    *output_bytes = output_bytes
+        .checked_add(parameter_bytes)
+        .and_then(|value| value.checked_add((end_byte - start_picture.start) as u64))
+        .context("playlist video output byte count overflow")?;
+    let end_pts = end.map(|index| pictures[index].pts_90khz);
+    let segment_duration = out_pts.checked_sub(in_pts)
+        .context("invalid MPLS IN/OUT interval")?;
+    let playlist_end = playlist_clock_90khz.checked_add(segment_duration)
+        .context("playlist video presentation timeline overflow")?;
+    let report = VideoPlayItemExtraction {
+        play_item_index: item.index,
+        clip_id: item.clip_id.clone(),
+        in_time_45khz: item.in_time_45khz,
+        out_time_45khz: item.out_time_45khz,
+        decode_start_pts_90khz: start_picture.pts_90khz,
+        decode_end_pts_90khz: end_pts,
+        playlist_start_90khz: *playlist_clock_90khz,
+        playlist_end_90khz: playlist_end,
+        access_unit_count: pictures.len(),
+        copied_access_unit_count: end.map(|index| index - start).unwrap_or(pictures.len() - start),
+        preroll_90khz: in_pts.saturating_sub(start_picture.pts_90khz),
+        postroll_90khz: end_pts.map(|pts| pts.saturating_sub(out_pts)),
+    };
+    *playlist_clock_90khz = playlist_end;
+    Ok(report)
+}
+
+/// Incremental extractor used by the playlist demux callback. It owns one raw
+/// transport-packet spool and one final output temp file for the entire playlist.
+/// At each PlayItem boundary the raw spool is analysed, appended, truncated and
+/// reused before packets from the next item are captured.
+pub struct PlaylistVideoExtractor {
+    selected: Vec<(u16, VideoCodec)>,
+    codec_name: String,
+    output_dir: PathBuf,
+    packet_spool: tempfile::NamedTempFile,
+    packet_writer: BufWriter<File>,
+    output_temp: tempfile::NamedTempFile,
+    output: BufWriter<File>,
+    report_items: Vec<VideoPlayItemExtraction>,
+    playlist_clock_90khz: i64,
+    output_bytes: u64,
+}
+
+impl PlaylistVideoExtractor {
+    pub fn new(scan: &DiscScanReport, output_dir: &Path) -> Result<Self> {
+        ensure!(!scan.items.is_empty(), "selected playlist contains no PlayItems");
+        fs::create_dir_all(output_dir)
+            .with_context(|| format!("creating output directory {}", output_dir.display()))?;
+        let mut selected = Vec::with_capacity(scan.items.len());
+        let mut common_codec: Option<(VideoCodec, &'static str)> = None;
+        for item in &scan.items {
+            ensure!(item.stream_exists, "PlayItem {} references missing M2TS {}",
+                item.index, item.stream_path);
+            ensure!(item.playlist_primary_video_pids.len() == 1
+                && item.playlist_primary_video_coding_types.len() == 1,
+                "PlayItem {} has an ambiguous primary-video PID/coding type; refusing to guess",
+                item.index);
+            let codec = codec_from_mpls(item.playlist_primary_video_coding_types[0])?;
+            if let Some(previous) = common_codec {
+                ensure!(previous.0 == codec.0,
+                    "primary-video codec changes within the playlist; a single elementary stream cannot be assembled safely");
+            } else {
+                common_codec = Some(codec);
+            }
+            selected.push((item.playlist_primary_video_pids[0], codec));
+        }
+        let (codec, codec_name) = common_codec.context("playlist has no selected primary-video codec")?;
+        let packet_spool = tempfile::NamedTempFile::new_in(output_dir)
+            .context("creating reusable same-pass video transport-packet spool")?;
+        let packet_writer = BufWriter::new(packet_spool.reopen()
+            .context("opening reusable video transport-packet spool writer")?);
+        let output_temp = tempfile::NamedTempFile::new_in(output_dir)
+            .context("creating temporary playlist video output")?;
+        let output = BufWriter::new(output_temp.reopen()
+            .context("reopening temporary playlist video output")?);
+        Ok(Self {
+            selected, codec_name: codec_name.to_owned(), output_dir: output_dir.to_path_buf(),
+            packet_spool, packet_writer, output_temp, output,
+            report_items: Vec::with_capacity(scan.items.len()),
+            playlist_clock_90khz: 0, output_bytes: 0,
+        })
+    }
+
+    pub fn push_packet(&mut self, item_position: usize, packet: &[u8]) -> Result<()> {
+        let (pid, _) = *self.selected.get(item_position)
+            .context("video packet references an unknown PlayItem")?;
+        let sync_offset = match packet.len() {
+            188 => 0, 192 => 4,
+            other => anyhow::bail!("unexpected transport packet size {other}"),
+        };
+        let ts = &packet[sync_offset..];
+        ensure!(ts.first() == Some(&0x47), "TS sync byte missing during video packet capture");
+        let packet_pid = (((ts[1] & 0x1f) as u16) << 8) | ts[2] as u16;
+        if packet_pid == pid {
+            self.packet_writer.write_all(packet)
+                .context("spooling selected primary-video transport packet")?;
+        }
+        Ok(())
+    }
+
+    pub fn finish_item(&mut self, scan: &DiscScanReport, position: usize) -> Result<()> {
+        let item = scan.items.get(position).context("video PlayItem index is out of range")?;
+        let (pid, codec) = *self.selected.get(position)
+            .context("video PlayItem selection is out of range")?;
+        self.packet_writer.flush().context("flushing reusable video packet spool")?;
+        self.packet_spool.as_file().sync_all().context("syncing reusable video packet spool")?;
+        let report = append_video_item(
+            scan, position, item, pid, codec, self.packet_spool.path(), &mut self.output,
+            &mut self.playlist_clock_90khz, &mut self.output_bytes, &self.output_dir,
+        ).with_context(|| format!("analysing video for PlayItem {} ({})", item.index, item.clip_id))?;
+        self.report_items.push(report);
+        self.packet_spool.as_file().set_len(0)
+            .context("truncating reusable video packet spool after PlayItem")?;
+        self.packet_writer.seek(SeekFrom::Start(0))
+            .context("rewinding reusable video packet spool")?;
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<VideoExtractionReport> {
+        ensure!(self.report_items.len() == self.selected.len(),
+            "video extraction finished {} of {} PlayItems",
+            self.report_items.len(), self.selected.len());
+        self.output.flush().context("flushing playlist video elementary stream")?;
+        drop(self.output);
+        let output_path = self.output_dir.join("playlist.video.es");
+        self.output_temp.persist(&output_path)
+            .map_err(|error| error.error)
+            .with_context(|| format!("publishing playlist video stream {}", output_path.display()))?;
+        Ok(VideoExtractionReport {
+            output_path: output_path.display().to_string(),
+            codec: self.codec_name,
+            pid_by_play_item: self.selected.iter().map(|(pid, _)| *pid).collect(),
+            play_items: self.report_items,
+            output_bytes: self.output_bytes,
+        })
+    }
+}
+
 pub fn extract_playlist_video(
     disc_root: &Path,
     playlist: &Path,
@@ -311,81 +503,12 @@ where
 
     for (position, (item, (pid, _))) in scan.items.iter().zip(selected.iter()).enumerate() {
         let (source, packet_spool) = source_for_item(position, item);
-        let (es_file, pictures) = scan_video_es(
-            &source, *pid, codec, item.in_time_45khz, output_dir,
+        let report = append_video_item(
+            scan, position, item, *pid, codec, &source, &mut output,
+            &mut playlist_clock_90khz, &mut output_bytes, output_dir,
         ).with_context(|| format!("analysing video for PlayItem {} ({})", item.index, item.clip_id))?;
-        // The raw transport spool is no longer needed once its PES payloads
-        // have been demultiplexed to the per-item ES analysis file.
+        report_items.push(report);
         drop(packet_spool);
-        let es = unsafe { memmap2::MmapOptions::new().map(es_file.as_file()) }
-            .context("mapping selected video elementary-stream spool")?;
-        let in_pts = i64::try_from(item.in_time_45khz.checked_mul(2)
-            .context("MPLS IN timestamp overflow")?)?;
-        let out_pts = i64::try_from(item.out_time_45khz.checked_mul(2)
-            .context("MPLS OUT timestamp overflow")?)?;
-        let start = pictures.iter().enumerate()
-            .filter(|(_, picture)| picture.random_access && picture.pts_90khz <= in_pts)
-            .max_by_key(|(_, picture)| picture.pts_90khz)
-            .map(|(index, _)| index)
-            .context("no AVC IDR / HEVC BLA-or-IDR picture exists at or before MPLS IN; cannot guarantee a decodable preroll")?;
-        let start_picture = pictures[start];
-        let end = pictures.iter().enumerate()
-            .skip(start + 1)
-            .find(|(_, picture)| picture.random_access && picture.pts_90khz >= out_pts)
-            .map(|(index, _)| index);
-        // If the next PlayItem uses a different clip, the end of this M2TS
-        // is a hard physical boundary. A final GOP is allowed to run to that
-        // boundary even when there is no following IDR/IRAP picture. Do not
-        // use clip EOF when the playlist re-enters the same clip: doing so
-        // could copy intervening material across the next PlayItem boundary.
-        let next_item_reuses_clip = scan.items.get(position + 1)
-            .is_some_and(|next_item| next_item.clip_id == item.clip_id);
-        ensure!(end.is_some() || !next_item_reuses_clip,
-            "PlayItem {} has no random-access point after MPLS OUT and the next PlayItem reuses clip {}; cannot find a safe elementary-stream splice boundary",
-            item.index, item.clip_id);
-        let end_byte = end.map(|index| pictures[index].start).unwrap_or(es.len());
-        ensure!(end_byte > start_picture.start,
-            "selected video GOP range is empty for PlayItem {}", item.index);
-
-        // Parameter sets are copied ahead of the selected random-access point
-        // so that the output remains independently decodable even when a clip
-        // only carried its SPS/PPS/VPS earlier in the source stream.
-        let prefix = &es[..start_picture.start];
-        ensure!(has_required_parameter_sets(prefix, codec),
-            "PlayItem {} has no complete in-band AVC SPS/PPS or HEVC VPS/SPS/PPS before its selected random-access picture",
-            item.index);
-        let parameter_sets = parameter_set_ranges(prefix, codec);
-        let mut parameter_bytes = 0u64;
-        for (set_start, set_end) in parameter_sets {
-            output.write_all(&es[set_start..set_end])?;
-            parameter_bytes = parameter_bytes.saturating_add((set_end - set_start) as u64);
-        }
-        output.write_all(&es[start_picture.start..end_byte])?;
-        output_bytes = output_bytes
-            .checked_add(parameter_bytes)
-            .and_then(|value| value.checked_add((end_byte - start_picture.start) as u64))
-            .context("playlist video output byte count overflow")?;
-
-        let end_pts = end.map(|index| pictures[index].pts_90khz);
-        let segment_duration = out_pts.checked_sub(in_pts)
-            .context("invalid MPLS IN/OUT interval")?;
-        let playlist_end = playlist_clock_90khz.checked_add(segment_duration)
-            .context("playlist video presentation timeline overflow")?;
-        report_items.push(VideoPlayItemExtraction {
-            play_item_index: item.index,
-            clip_id: item.clip_id.clone(),
-            in_time_45khz: item.in_time_45khz,
-            out_time_45khz: item.out_time_45khz,
-            decode_start_pts_90khz: start_picture.pts_90khz,
-            decode_end_pts_90khz: end_pts,
-            playlist_start_90khz: playlist_clock_90khz,
-            playlist_end_90khz: playlist_end,
-            access_unit_count: pictures.len(),
-            copied_access_unit_count: end.map(|index| index - start).unwrap_or(pictures.len() - start),
-            preroll_90khz: in_pts.saturating_sub(start_picture.pts_90khz),
-            postroll_90khz: end_pts.map(|pts| pts.saturating_sub(out_pts)),
-        });
-        playlist_clock_90khz = playlist_end;
     }
     output.flush().context("flushing playlist video elementary stream")?;
     drop(output);
