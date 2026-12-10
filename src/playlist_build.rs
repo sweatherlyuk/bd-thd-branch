@@ -2093,7 +2093,7 @@ mod playlist_diagnostic_capture_tests {
             diagnostic_item(1, &first_path),
             diagnostic_item(2, &second_path),
         ];
-        let mut capture = PlaylistDiagnosticCapture::new(&items, None, false, None, &[]).unwrap();
+        let mut capture = PlaylistDiagnosticCapture::new(&items, None, false, None, &[], false).unwrap();
         let source = |packet_index, packet_byte_offset| crate::PesSourcePosition {
             packet_index,
             packet_byte_offset,
