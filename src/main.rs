@@ -3,7 +3,7 @@ use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 use bd_thd_branch::{
     build_playlist_candidates_with_strategy,
-    build_playlist_timing_diagnostics_with_strategy_and_boundary_captures,
+    build_playlist_timing_diagnostics_with_strategy_and_boundary_captures_and_parser_signatures,
     extract_truehd_fragment,
     FrameMatchingStrategy,
 };
@@ -63,6 +63,9 @@ enum Command {
         /// Export complete TrueHD/AC-3 frame data for one or more joins (comma-separated outgoing PlayItem numbers).
         #[arg(long, value_delimiter = ',')]
         boundary_capture: Vec<usize>,
+        /// Compute parser-normalised TrueHD residual signatures for the last/first trimmed AU at every join (adds diagnostic CPU cost).
+        #[arg(long)]
+        truehd_parser_signatures: bool,
     },
     /// Extract small raw fragments and PES timing metadata for one selected TrueHD PlayItem.
     ExtractFragment {
@@ -250,16 +253,19 @@ fn run()->Result<()> {
             println!("Continuity errors:  {}; transport errors:  {}",report.continuity_errors,report.transport_errors);
             println!("Fragment archive:  {}",report.output_zip);
         }
-        Command::Diagnose{disc_root,playlist,output_dir,truehd_internal_timing,full_truehd_internal_timing,full_audio_timing,decoder_video_validation,boundary_capture}=>{
+        Command::Diagnose{disc_root,playlist,output_dir,truehd_internal_timing,full_truehd_internal_timing,full_audio_timing,decoder_video_validation,boundary_capture,truehd_parser_signatures}=>{
             let playlist=resolve_playlist_argument(&disc_root,&playlist);
             let include_truehd_internal_timing = truehd_internal_timing || full_truehd_internal_timing;
-            let report=build_playlist_timing_diagnostics_with_strategy_and_boundary_captures(
+            let report=build_playlist_timing_diagnostics_with_strategy_and_boundary_captures_and_parser_signatures(
                 &disc_root,&playlist,&output_dir,include_truehd_internal_timing,
                 full_truehd_internal_timing,full_audio_timing,decoder_video_validation,
-                FrameMatchingStrategy::Pcm,&boundary_capture,
+                FrameMatchingStrategy::Pcm,&boundary_capture,truehd_parser_signatures,
             ).with_context(||format!("diagnosing playlist {}",playlist.display()))?;
             println!("Playlist:  {}",playlist.display());
             println!("PlayItems:  {}",format_count(report.play_item_count));
+            if truehd_parser_signatures {
+                println!("TrueHD parser residual signatures: enabled (see frame-matching.json boundary records)");
+            }
             println!();
             println!("STREAM EXTRACTION");
             println!("=================");

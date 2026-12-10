@@ -308,10 +308,29 @@ impl PlaylistStreamPlan {
     /// retain packet slices after it returns.
     pub fn run_observed_with_transport_packets<TrueHdObserver, Ac3Observer, EventCallback, PacketCallback>(
         self,
+        truehd_observer: TrueHdObserver,
+        ac3_observer: Ac3Observer,
+        on_event: EventCallback,
+        on_transport_packet: PacketCallback,
+    ) -> Result<PlaylistStreamRunReport>
+    where
+        TrueHdObserver: PlaylistFrameObserver + 'static,
+        Ac3Observer: PlaylistFrameObserver + 'static,
+        EventCallback: for<'a> FnMut(PesEvent<'a>) -> Result<()>,
+        PacketCallback: FnMut(u64, &[u8]) -> Result<()>,
+    {
+        self.run_observed_with_transport_packets_and_parser_signatures(
+            truehd_observer, ac3_observer, on_event, on_transport_packet, false,
+        )
+    }
+
+    pub fn run_observed_with_transport_packets_and_parser_signatures<TrueHdObserver, Ac3Observer, EventCallback, PacketCallback>(
+        self,
         mut truehd_observer: TrueHdObserver,
         mut ac3_observer: Ac3Observer,
         mut on_event: EventCallback,
         mut on_transport_packet: PacketCallback,
+        parser_signatures: bool,
     ) -> Result<PlaylistStreamRunReport>
     where
         TrueHdObserver: PlaylistFrameObserver + 'static,
@@ -336,7 +355,11 @@ impl PlaylistStreamPlan {
                 &mut reader,
                 &pid_schedule,
                 0,
-                MixedAudioStreamProcessor::new_diagnostic(),
+                if parser_signatures {
+                    MixedAudioStreamProcessor::new_diagnostic_with_parser_signatures()
+                } else {
+                    MixedAudioStreamProcessor::new_diagnostic()
+                },
                 &mut on_event,
                 |au, provenance| {
                     truehd_writer.push_truehd_au(au, provenance)?;

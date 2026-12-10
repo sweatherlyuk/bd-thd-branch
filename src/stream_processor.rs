@@ -349,6 +349,14 @@ impl MixedAudioStreamProcessor {
         processor
     }
 
+    /// Diagnostic mode with parser residual signatures enabled for every TrueHD AU.
+    pub fn new_diagnostic_with_parser_signatures() -> Self {
+        let mut processor = Self::new();
+        processor.truehd = TrueHdStreamProcessor::new_diagnostic_with_parser_signatures();
+        processor.allow_incomplete_truehd_tail = true;
+        processor
+    }
+
     /// Feed a PES/elementary payload event with its transport and PES identity.
     /// Source offsets must be contiguous across all PES events in this logical
     /// stream. Physical spans may be empty for a non-segmented generic reader.

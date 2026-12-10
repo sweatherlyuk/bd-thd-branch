@@ -81,3 +81,21 @@ A major-sync restart header supplies an explicit output-timing value. Minor-sync
 ## Streaming continuity accounting
 
 Selected-frame continuity statistics are calculated as frames are emitted. The diagnostic retains only the preceding frame's PTS and duration; it does not collect or sort a playlist-wide interval array. If a selected frame's PTS moves backwards relative to the previous emitted frame, that transition is counted separately as a PTS-order regression and excluded from adjacent gap/overlap arithmetic. This makes ordering anomalies explicit rather than silently sorting them away.
+
+## TrueHD parser residual signatures
+
+Pass `--truehd-parser-signatures` to `diagnose` to enable the optional parser-assisted comparison. The report adds `truehd_parser_signatures_enabled` to `frame-matching.json`, plus a `parser_signature` object on each TrueHD boundary when the option is enabled:
+
+- `status`: `match`, `mismatch`, `incoming_not_decoder_duplicate`, `incoming_not_selected_for_drop`, `output_timing_pair_mismatch`, `output_timing_pair_unavailable`, or `unavailable`.
+- `outgoing_source_offset` / `incoming_source_offset`: elementary-stream offsets identifying the exact compared AUs.
+- `incoming_decoder_duplicate`: the native decoder flag for the incoming AU.
+- `incoming_selected_for_drop` / `incoming_selection_reason`: the actual output-timing selector result for that exact AU, matched by PlayItem and source offset.
+- `outgoing_effective_output_timing_16` / `incoming_effective_output_timing_16` / `timing_pair_matches`: confirm that the two AUs refer to the same output-time interval.
+- `outgoing` / `incoming`: schema, algorithm, SHA-256 digest, parsed substream/block counts, and residual sample-frame count.
+
+The comparison is between the last MPLS-trimmed outgoing AU and first MPLS-trimmed incoming AU, matching the same boundary candidates used by the PCM matcher.
+
+The `truehd-parser-residual-v1` fingerprint covers decoded residual values, bypassed LSBs, effective parser restart configuration and DRC configuration. AU input/output timing, CRCs and transport framing are excluded. It is a normalised parser residual fingerprint, not raw compressed-byte equality. It also cannot represent every persistent decoder DSP/filter/matrix state variable or object-audio metadata exposed by the current parser API, so it must be interpreted alongside PCM comparison, not as proof of identical final output.
+
+Signature generation traverses every parsed TrueHD AU and is therefore CPU-intensive. It is disabled by default and does not affect selection decisions.
+

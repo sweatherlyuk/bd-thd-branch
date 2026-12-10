@@ -177,6 +177,18 @@ GitHub Actions runs formatting, tests and release builds on Linux and Windows fo
 - The tool does not create an MKV. Use MKVToolNix separately to mux the resulting elementary audio with video.
 - Multi-angle alternate-clip resolution and every Blu-ray-specific private PES framing variant are not automated.
 
+## Parser-assisted TrueHD boundary fingerprints
+
+The diagnostic command has an opt-in `--truehd-parser-signatures` switch. When enabled, it computes a SHA-256 fingerprint for each parsed TrueHD access unit and records a comparison between the last MPLS-trimmed outgoing AU and first MPLS-trimmed incoming AU at each playlist join in `frame-matching.json`.
+
+The versioned `truehd-parser-residual-v1` fingerprint includes parsed per-channel residual samples, bypassed LSBs, effective parser restart configuration and DRC configuration. It excludes AU input/output timing, CRCs, and transport framing. It is **not** a compressed-payload byte comparison and is **not** proof of identical final decoder output: the parser API does not expose every persistent decoder DSP/filter/matrix state variable, and object-audio metadata is outside this residual fingerprint. A match is only reported when the incoming AU is actually selected for dropping by the output-timing selector and its effective output time matches the outgoing AU. Treat it as strong evidence that the coded residual/configuration data agrees, not as a replacement for decoded PCM comparison.
+
+This mode walks the residual sample arrays for every TrueHD AU, so it adds CPU cost. It is disabled by default and does not change frame selection or remux output.
+
+```bash
+bd-thd-branch diagnose <DISC_ROOT> <PLAYLIST> --output-dir <REPORT_DIR> --truehd-parser-signatures
+```
+
 ## License
 
 MIT.
