@@ -197,7 +197,9 @@ pub fn signature(
             }
             add_u64(&mut hasher, block.bypassed_lsb.len() as u64);
             for row in &block.bypassed_lsb {
-                hasher.update(row);
+                for sample in row {
+                    hasher.update(sample.to_le_bytes());
+                }
             }
             residual_sample_frames = residual_sample_frames.saturating_add(block.block_data.len());
         }
