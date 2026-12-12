@@ -192,3 +192,15 @@ bd-thd-branch diagnose <DISC_ROOT> <PLAYLIST> --output-dir <REPORT_DIR> --truehd
 ## License
 
 MIT.
+
+### Decomposed TrueHD boundary fingerprints
+
+The opt-in `--truehd-parser-signatures` report now retains the original block-sensitive `digest` and adds independent SHA-256 components:
+
+- `canonical_residual_sha256`: residual sample rows concatenated within each presentation/substream, deliberately ignoring block boundaries.
+- `bypassed_lsb_sha256`: bypassed LSB rows concatenated in the same block-independent way.
+- `restart_configuration_sha256`: effective restart and DRC configuration.
+- `block_layout_sha256` and `block_layout`: block-row counts per presentation/substream, preserving the 3-versus-6-block evidence.
+- `decoded_pcm_sha256`: the valid decoded PCM rows plus sample-rate/channel-layout metadata for that AU.
+
+The boundary record reports whether each component matches between outgoing and incoming AUs. These are diagnostic comparisons only; no frame-selection behaviour changes. Decoder-internal persistent filter/matrix state is not exposed by the current `truehd` API, so it cannot yet be fingerprinted directly. The per-AU decoded PCM digest is the observable output cross-check.
