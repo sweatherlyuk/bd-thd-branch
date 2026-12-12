@@ -457,7 +457,7 @@ mod tests {
         }).unwrap();
         first.finish_diagnostic(|_| Ok(())).unwrap();
         assert!(!first_signatures.is_empty());
-        let report_signature = first_signatures[0].into_signature();
+        let report_signature = first_signatures[0].clone().into_signature();
         assert_eq!(report_signature.digest.len(), 64);
         assert_eq!(report_signature.schema, crate::TrueHdParserSignatureSchema::TrueHdParserResidualV1);
 
