@@ -1368,8 +1368,10 @@ impl PlaylistDiagnosticCapture {
                     previous.play_item_index, frame.play_item_index);
                 let pcm = evaluate_matcher_boundary(&previous, &compact)?;
                 let parser_signature = if frame.codec == StreamCodec::TrueHd && self.parser_signatures_enabled {
-                    let outgoing = previous.truehd_parser_fingerprint.map(|fingerprint| fingerprint.into_signature());
-                    let incoming = compact.truehd_parser_fingerprint.map(|fingerprint| fingerprint.into_signature());
+                    let outgoing = previous.truehd_parser_fingerprint.as_ref()
+                        .map(|fingerprint| fingerprint.clone().into_signature());
+                    let incoming = compact.truehd_parser_fingerprint.as_ref()
+                        .map(|fingerprint| fingerprint.clone().into_signature());
                     Some(ParserSignatureBoundaryComparison {
                         status: "unavailable".to_owned(),
                         outgoing_source_offset: previous.source_offset,
