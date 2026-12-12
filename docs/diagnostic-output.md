@@ -99,3 +99,16 @@ The `truehd-parser-residual-v1` fingerprint covers decoded residual values, bypa
 
 Signature generation traverses every parsed TrueHD AU and is therefore CPU-intensive. It is disabled by default and does not affect selection decisions.
 
+
+
+## Decomposed TrueHD parser fingerprints
+
+When `--truehd-parser-signatures` is enabled, each TrueHD AU signature retains the original block-sensitive `digest` and adds component hashes:
+
+- `canonical_residual_sha256`: residual sample rows concatenated across blocks within each substream; block boundaries do not affect this hash.
+- `bypassed_lsb_sha256`: bypassed LSB rows concatenated across blocks within each substream.
+- `restart_configuration_sha256`: effective restart parameters and DRC state.
+- `block_layout_sha256` plus `block_layout`: per-presentation block sample-row and bypassed-LSB-row counts.
+- `decoded_pcm_sha256`: decoded PCM sample rows and sample-rate/channel-layout metadata.
+
+The boundary comparison adds boolean `canonical_residual_matches`, `bypassed_lsb_matches`, `restart_configuration_matches`, `block_layout_matches` and `decoded_pcm_matches` fields. A matching canonical residual digest does not by itself prove equal decoded output; compare the PCM digest as well. Conversely, the PCM digest directly fingerprints the decoded samples captured for each AU. The current decoder API does not expose persistent DSP/filter/matrix state, so that internal state cannot be separately fingerprinted. No component comparison changes the keep/drop decision.
