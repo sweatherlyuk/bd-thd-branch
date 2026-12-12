@@ -154,6 +154,17 @@ fn add_i8_array<const N: usize>(hasher: &mut Sha256, values: &[i8; N]) {
     }
 }
 
+fn add_canonical_sample_rows<'a, I>(hasher: &mut Sha256, rows: I)
+where
+    I: IntoIterator<Item = &'a [i32; 16]>,
+{
+    for row in rows {
+        for sample in row {
+            hasher.update(sample.to_le_bytes());
+        }
+    }
+}
+
 /// Build a fixed-size fingerprint from an already parsed and decoded AU.
 /// Call only when the optional diagnostic is enabled; this walks every residual
 /// sample in the AU and is intentionally not part of normal processing.
@@ -281,18 +292,17 @@ pub fn signature(
             // Persistent decoder filter/matrix coefficients are not exposed here.
             // Canonical hashes concatenate rows across blocks: block boundaries
             // cannot change these digests when the underlying row sequence is equal.
+            // Preserve the original v1 digest's block-sensitive encoding.
+            add_u64(&mut hasher, block.block_data.len() as u64);
             for row in &block.block_data {
-                for sample in row {
-                    hasher.update(sample.to_le_bytes());
-                    canonical_residual.update(sample.to_le_bytes());
-                }
+                for sample in row { hasher.update(sample.to_le_bytes()); }
             }
+            add_u64(&mut hasher, block.bypassed_lsb.len() as u64);
             for row in &block.bypassed_lsb {
-                for sample in row {
-                    hasher.update(sample.to_le_bytes());
-                    bypassed_lsb.update(sample.to_le_bytes());
-                }
+                for sample in row { hasher.update(sample.to_le_bytes()); }
             }
+            add_canonical_sample_rows(&mut canonical_residual, block.block_data.iter());
+            add_canonical_sample_rows(&mut bypassed_lsb, block.bypassed_lsb.iter());
             layout.block_sample_rows.push(block.block_data.len());
             layout.bypassed_lsb_rows.push(block.bypassed_lsb.len());
             residual_sample_frames = residual_sample_frames.saturating_add(block.block_data.len());
@@ -337,4 +347,40 @@ pub fn signature(
         decoded_pcm_digest,
         block_layout,
     })
+}
+
+
+#[cfg(test)]
+mod canonical_fingerprint_tests {
+    use super::*;
+
+    #[test]
+    fn canonical_residual_hash_ignores_block_partitioning() {
+        let rows = vec![
+            [1; 16],
+            [2; 16],
+            [3; 16],
+            [4; 16],
+            [5; 16],
+            [6; 16],
+        ];
+        let mut split = Sha256::new();
+        let mut joined = Sha256::new();
+        add_canonical_sample_rows(&mut split, rows[..2].iter());
+        add_canonical_sample_rows(&mut split, rows[2..].iter());
+        add_canonical_sample_rows(&mut joined, rows.iter());
+        assert_eq!(split.finalize(), joined.finalize());
+    }
+
+    #[test]
+    fn canonical_residual_hash_detects_sample_changes() {
+        let rows = vec![[1; 16], [2; 16], [3; 16]];
+        let mut original = Sha256::new();
+        let mut changed = Sha256::new();
+        add_canonical_sample_rows(&mut original, rows.iter());
+        let mut altered = rows.clone();
+        altered[1][7] = 99;
+        add_canonical_sample_rows(&mut changed, altered.iter());
+        assert_ne!(original.finalize(), changed.finalize());
+    }
 }
