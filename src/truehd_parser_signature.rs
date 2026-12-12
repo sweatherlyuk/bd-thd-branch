@@ -21,6 +21,19 @@ pub struct TrueHdParserFingerprint {
     pub block_count: usize,
     /// Number of sample rows represented across all parsed substream blocks.
     pub residual_sample_frames: usize,
+    canonical_residual_digest: [u8; 32],
+    bypassed_lsb_digest: [u8; 32],
+    restart_configuration_digest: [u8; 32],
+    block_layout_digest: [u8; 32],
+    decoded_pcm_digest: [u8; 32],
+    pub block_layout: Vec<TrueHdSubstreamBlockLayout>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrueHdSubstreamBlockLayout {
+    pub presentation_index: usize,
+    pub block_sample_rows: Vec<usize>,
+    pub bypassed_lsb_rows: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -43,24 +56,40 @@ pub struct TrueHdParserSignature {
     pub substream_count: usize,
     pub block_count: usize,
     pub residual_sample_frames: usize,
+    pub canonical_residual_sha256: String,
+    pub bypassed_lsb_sha256: String,
+    pub restart_configuration_sha256: String,
+    pub block_layout_sha256: String,
+    pub decoded_pcm_sha256: String,
+    pub block_layout: Vec<TrueHdSubstreamBlockLayout>,
+}
+
+fn digest_hex(bytes: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut digest = String::with_capacity(64);
+    for byte in bytes {
+        digest.push(HEX[(byte >> 4) as usize] as char);
+        digest.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    digest
 }
 
 impl TrueHdParserFingerprint {
     /// Materialise the human-readable report form only for retained boundary AUs.
     pub fn into_signature(self) -> TrueHdParserSignature {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut digest = String::with_capacity(64);
-        for byte in self.digest {
-            digest.push(HEX[(byte >> 4) as usize] as char);
-            digest.push(HEX[(byte & 0x0f) as usize] as char);
-        }
         TrueHdParserSignature {
             schema: TrueHdParserSignatureSchema::TrueHdParserResidualV1,
             algorithm: TrueHdParserSignatureAlgorithm::Sha256,
-            digest,
+            digest: digest_hex(&self.digest),
             substream_count: self.substream_count,
             block_count: self.block_count,
             residual_sample_frames: self.residual_sample_frames,
+            canonical_residual_sha256: digest_hex(&self.canonical_residual_digest),
+            bypassed_lsb_sha256: digest_hex(&self.bypassed_lsb_digest),
+            restart_configuration_sha256: digest_hex(&self.restart_configuration_digest),
+            block_layout_sha256: digest_hex(&self.block_layout_digest),
+            decoded_pcm_sha256: digest_hex(&self.decoded_pcm_digest),
+            block_layout: self.block_layout,
         }
     }
 }
@@ -139,9 +168,29 @@ pub fn signature(
     add_u64(&mut hasher, decoded.channel_count as u64);
     add_debug(&mut hasher, &decoded.channel_labels);
 
+    let mut canonical_residual = Sha256::new();
+    let mut bypassed_lsb = Sha256::new();
+    let mut restart_configuration = Sha256::new();
+    let mut block_layout_hasher = Sha256::new();
+    let mut decoded_pcm = Sha256::new();
+    add_bytes(&mut canonical_residual, b"bd-thd-branch/truehd-canonical-residual-v1");
+    add_bytes(&mut bypassed_lsb, b"bd-thd-branch/truehd-bypassed-lsb-v1");
+    add_bytes(&mut restart_configuration, b"bd-thd-branch/truehd-restart-config-v1");
+    add_bytes(&mut block_layout_hasher, b"bd-thd-branch/truehd-block-layout-v1");
+    add_bytes(&mut decoded_pcm, b"bd-thd-branch/truehd-decoded-pcm-v1");
+
+    add_u64(&mut decoded_pcm, decoded.sampling_frequency as u64);
+    add_u64(&mut decoded_pcm, decoded.channel_count as u64);
+    add_debug(&mut decoded_pcm, &decoded.channel_labels);
+    add_u64(&mut decoded_pcm, decoded.sample_length as u64);
+    for row in decoded.pcm_data.iter().take(decoded.sample_length) {
+        for sample in row { decoded_pcm.update(sample.to_le_bytes()); }
+    }
+
     let mut substream_count = 0usize;
     let mut block_count = 0usize;
     let mut residual_sample_frames = 0usize;
+    let mut block_layout = Vec::new();
 
     for (presentation, segment) in au.substream_segment.iter().enumerate() {
         if segment.block.is_empty() {
@@ -150,6 +199,10 @@ pub fn signature(
         let state = parser.substream_state(presentation)?;
         substream_count += 1;
         add_u64(&mut hasher, presentation as u64);
+        add_u64(&mut canonical_residual, presentation as u64);
+        add_u64(&mut bypassed_lsb, presentation as u64);
+        add_u64(&mut restart_configuration, presentation as u64);
+        add_u64(&mut block_layout_hasher, presentation as u64);
 
         // Hash effective restart parameters, excluding block index and AU timing.
         let restart = &state.restart;
@@ -186,23 +239,69 @@ pub fn signature(
         add_u64(&mut hasher, state.heavy_drc_gain_update as i64 as u64);
         add_u64(&mut hasher, state.heavy_drc_time_update as u64);
 
+        // The same restart/DRC configuration is fingerprinted independently.
+        for value in [
+            restart.restart_sync_word as u64, restart.min_chan as u64,
+            restart.max_chan as u64, restart.max_matrix_chan as u64,
+            restart.max_shift as i64 as u64, restart.max_lsbs as u64,
+            restart.error_protect as u64, restart.block_size as u64,
+            restart.primitive_matrices as u64,
+        ] { add_u64(&mut restart_configuration, value); }
+        add_debug(&mut restart_configuration, &restart.guards);
+        add_u8_array(&mut restart_configuration, &restart.matrix_ch);
+        add_u8_array(&mut restart_configuration, &restart.frac_bits);
+        add_bool_array(&mut restart_configuration, &restart.lsb_bypass_used);
+        add_u16_array(&mut restart_configuration, &restart.cf_mask);
+        add_u8_array(&mut restart_configuration, &restart.delta_bits);
+        add_u8_array(&mut restart_configuration, &restart.lsb_bypass_bit_count);
+        add_i32_array(&mut restart_configuration, &restart.huff_offset);
+        add_usize_array(&mut restart_configuration, &restart.huff_type);
+        add_u32_array(&mut restart_configuration, &restart.huff_lsbs);
+        add_i8_array(&mut restart_configuration, &restart.output_shift);
+        add_u32_array(&mut restart_configuration, &restart.quantiser_step_size);
+        for value in [
+            state.drc_active as u64, state.drc_gain_update as i64 as u64,
+            state.drc_time_update as u64, state.heavy_drc_active as u64,
+            state.heavy_drc_present as u64, state.heavy_drc_gain_update as i64 as u64,
+            state.heavy_drc_time_update as u64,
+        ] { add_u64(&mut restart_configuration, value); }
+
+        let mut layout = TrueHdSubstreamBlockLayout {
+            presentation_index: presentation,
+            block_sample_rows: Vec::with_capacity(segment.block.len()),
+            bypassed_lsb_rows: Vec::with_capacity(segment.block.len()),
+        };
+        let total_residual_rows: usize = segment.block.iter().map(|b| b.block_data.len()).sum();
+        let total_lsb_rows: usize = segment.block.iter().map(|b| b.bypassed_lsb.len()).sum();
+        add_u64(&mut canonical_residual, total_residual_rows as u64);
+        add_u64(&mut bypassed_lsb, total_lsb_rows as u64);
+
         for block in &segment.block {
             block_count += 1;
             // Persistent decoder filter/matrix coefficients are not exposed here.
-            add_u64(&mut hasher, block.block_data.len() as u64);
+            // Canonical hashes concatenate rows across blocks: block boundaries
+            // cannot change these digests when the underlying row sequence is equal.
             for row in &block.block_data {
                 for sample in row {
                     hasher.update(sample.to_le_bytes());
+                    canonical_residual.update(sample.to_le_bytes());
                 }
             }
-            add_u64(&mut hasher, block.bypassed_lsb.len() as u64);
             for row in &block.bypassed_lsb {
                 for sample in row {
                     hasher.update(sample.to_le_bytes());
+                    bypassed_lsb.update(sample.to_le_bytes());
                 }
             }
+            layout.block_sample_rows.push(block.block_data.len());
+            layout.bypassed_lsb_rows.push(block.bypassed_lsb.len());
             residual_sample_frames = residual_sample_frames.saturating_add(block.block_data.len());
         }
+
+        add_u64(&mut block_layout_hasher, layout.block_sample_rows.len() as u64);
+        for rows in &layout.block_sample_rows { add_u64(&mut block_layout_hasher, *rows as u64); }
+        for rows in &layout.bypassed_lsb_rows { add_u64(&mut block_layout_hasher, *rows as u64); }
+        block_layout.push(layout);
 
         if let Some(terminator) = &segment.terminator {
             add_u64(&mut hasher, 1);
@@ -216,10 +315,26 @@ pub fn signature(
     let digest_bytes = hasher.finalize();
     let mut digest = [0u8; 32];
     digest.copy_from_slice(&digest_bytes);
+    let mut canonical_residual_digest = [0u8; 32];
+    canonical_residual_digest.copy_from_slice(&canonical_residual.finalize());
+    let mut bypassed_lsb_digest = [0u8; 32];
+    bypassed_lsb_digest.copy_from_slice(&bypassed_lsb.finalize());
+    let mut restart_configuration_digest = [0u8; 32];
+    restart_configuration_digest.copy_from_slice(&restart_configuration.finalize());
+    let mut block_layout_digest = [0u8; 32];
+    block_layout_digest.copy_from_slice(&block_layout_hasher.finalize());
+    let mut decoded_pcm_digest = [0u8; 32];
+    decoded_pcm_digest.copy_from_slice(&decoded_pcm.finalize());
     Some(TrueHdParserFingerprint {
         digest,
         substream_count,
         block_count,
         residual_sample_frames,
+        canonical_residual_digest,
+        bypassed_lsb_digest,
+        restart_configuration_digest,
+        block_layout_digest,
+        decoded_pcm_digest,
+        block_layout,
     })
 }
