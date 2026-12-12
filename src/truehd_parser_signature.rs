@@ -14,7 +14,7 @@ use truehd::{
     structs::access_unit::AccessUnit,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrueHdParserFingerprint {
     digest: [u8; 32],
     pub substream_count: usize,
@@ -29,7 +29,7 @@ pub struct TrueHdParserFingerprint {
     pub block_layout: Vec<TrueHdSubstreamBlockLayout>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TrueHdSubstreamBlockLayout {
     pub presentation_index: usize,
     pub block_sample_rows: Vec<usize>,
