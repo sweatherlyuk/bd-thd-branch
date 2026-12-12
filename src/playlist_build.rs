@@ -1380,6 +1380,11 @@ impl PlaylistDiagnosticCapture {
                         outgoing_effective_output_timing_16: previous.truehd_effective_output_timing_16,
                         incoming_effective_output_timing_16: compact.truehd_effective_output_timing_16,
                         timing_pair_matches: None,
+                        canonical_residual_matches: outgoing.as_ref().zip(incoming.as_ref()).map(|(a,b)| a.canonical_residual_sha256 == b.canonical_residual_sha256),
+                        bypassed_lsb_matches: outgoing.as_ref().zip(incoming.as_ref()).map(|(a,b)| a.bypassed_lsb_sha256 == b.bypassed_lsb_sha256),
+                        restart_configuration_matches: outgoing.as_ref().zip(incoming.as_ref()).map(|(a,b)| a.restart_configuration_sha256 == b.restart_configuration_sha256),
+                        block_layout_matches: outgoing.as_ref().zip(incoming.as_ref()).map(|(a,b)| a.block_layout_sha256 == b.block_layout_sha256),
+                        decoded_pcm_matches: outgoing.as_ref().zip(incoming.as_ref()).map(|(a,b)| a.decoded_pcm_sha256 == b.decoded_pcm_sha256),
                         outgoing, incoming,
                     })
                 } else {
@@ -3990,6 +3995,16 @@ pub struct ParserSignatureBoundaryComparison {
     pub timing_pair_matches: Option<bool>,
     pub outgoing: Option<crate::TrueHdParserSignature>,
     pub incoming: Option<crate::TrueHdParserSignature>,
+    #[serde(default)]
+    pub canonical_residual_matches: Option<bool>,
+    #[serde(default)]
+    pub bypassed_lsb_matches: Option<bool>,
+    #[serde(default)]
+    pub restart_configuration_matches: Option<bool>,
+    #[serde(default)]
+    pub block_layout_matches: Option<bool>,
+    #[serde(default)]
+    pub decoded_pcm_matches: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
