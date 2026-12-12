@@ -39,6 +39,8 @@ pub struct TrueHdAccessUnit<'a> {
     pub channel_count: Option<usize>,
     /// Valid sample range only; the decoder buffer's unused capacity is excluded.
     pub pcm_samples: Option<&'a [[i32; 16]]>,
+    /// Optional normalized parser residual fingerprint; populated only in opt-in diagnostics.
+    pub parser_fingerprint: Option<crate::TrueHdParserFingerprint>,
 }
 
 /// Counters and byte-frontier information for a completed logical stream.
@@ -68,6 +70,7 @@ pub struct TrueHdStreamProcessor {
     prefix_probe: Vec<u8>,
     allow_unclassified_gaps: bool,
     allowed_timestamp_prefix_ends: HashSet<usize>,
+    parser_signatures_enabled: bool,
 }
 
 impl Default for TrueHdStreamProcessor {
@@ -87,12 +90,21 @@ impl TrueHdStreamProcessor {
             prefix_probe: Vec::with_capacity(16),
             allow_unclassified_gaps: false,
             allowed_timestamp_prefix_ends: HashSet::new(),
+            parser_signatures_enabled: false,
         }
     }
 
     pub fn new_diagnostic() -> Self {
         let mut processor = Self::new();
         processor.allow_unclassified_gaps = true;
+        processor
+    }
+
+    /// Diagnostic mode with expensive parser residual fingerprints enabled.
+    /// Normal processing and ordinary diagnostics leave this disabled.
+    pub fn new_diagnostic_with_parser_signatures() -> Self {
+        let mut processor = Self::new_diagnostic();
+        processor.parser_signatures_enabled = true;
         processor
     }
 
@@ -361,6 +373,11 @@ impl TrueHdStreamProcessor {
                     "TrueHD decoded sample length exceeds PCM buffer capacity"
                 );
             }
+            let parser_fingerprint = if self.parser_signatures_enabled {
+                parsed.as_ref().zip(decoded.as_ref()).and_then(|(access_unit, decoded)| crate::truehd_parser_signature::signature(access_unit, &self.parser, decoded))
+            } else {
+                None
+            };
             let view = TrueHdAccessUnit {
                 offset: frame_start,
                 bytes: &frame.data,
@@ -376,6 +393,7 @@ impl TrueHdStreamProcessor {
                 sample_rate_hz: decoded.as_ref().map(|value| value.sampling_frequency),
                 channel_count: decoded.as_ref().map(|value| value.channel_count),
                 pcm_samples: decoded.as_ref().map(|value| &value.pcm_data[..value.sample_length]),
+                parser_fingerprint,
             };
             on_access_unit(view)?;
 
@@ -426,6 +444,34 @@ mod tests {
         assert_eq!(previous_pcm, incoming_pcm);
     }
 
+
+    #[test]
+    fn parser_signature_mode_emits_deterministic_residual_fingerprints() {
+        let mut first = TrueHdStreamProcessor::new_diagnostic_with_parser_signatures();
+        let mut first_signatures = Vec::new();
+        first.push_bytes(truehd::process::EXAMPLE_DATA, |au| {
+            if let Some(fingerprint) = au.parser_fingerprint {
+                first_signatures.push(fingerprint);
+            }
+            Ok(())
+        }).unwrap();
+        first.finish_diagnostic(|_| Ok(())).unwrap();
+        assert!(!first_signatures.is_empty());
+        let report_signature = first_signatures[0].clone().into_signature();
+        assert_eq!(report_signature.digest.len(), 64);
+        assert_eq!(report_signature.schema, crate::TrueHdParserSignatureSchema::TrueHdParserResidualV1);
+
+        let mut second = TrueHdStreamProcessor::new_diagnostic_with_parser_signatures();
+        let mut second_signatures = Vec::new();
+        second.push_bytes(truehd::process::EXAMPLE_DATA, |au| {
+            if let Some(fingerprint) = au.parser_fingerprint {
+                second_signatures.push(fingerprint);
+            }
+            Ok(())
+        }).unwrap();
+        second.finish_diagnostic(|_| Ok(())).unwrap();
+        assert_eq!(first_signatures, second_signatures);
+    }
 
     #[test]
     fn diagnostic_finish_reports_unclassified_leading_bytes() {

@@ -99,6 +99,8 @@ pub struct StreamFrame {
     pub parser_branch_failed_conditions: Vec<String>,
     /// Native truehd decoder duplicate-time flag; None means no valid decode result.
     pub truehd_decoder_duplicate: Option<bool>,
+    /// Optional parser residual fingerprint, populated only by the opt-in diagnostic.
+    pub truehd_parser_fingerprint: Option<crate::TrueHdParserFingerprint>,
     pub ac3_header: Option<crate::audio_split::Ac3FrameHeader>,
     pub ac3_frame_complete: Option<bool>,
     pub ac3_crc1_valid: Option<bool>,
@@ -211,6 +213,7 @@ impl StreamFrame {
             parser_branch_valid: au.parser_branch_valid,
             parser_branch_failed_conditions: au.parser_branch_failed_conditions,
             truehd_decoder_duplicate: au.decoder_duplicate,
+            truehd_parser_fingerprint: au.parser_fingerprint,
             ac3_header: None,
             ac3_frame_complete: None,
             ac3_crc1_valid: None,
@@ -258,6 +261,7 @@ impl StreamFrame {
             parser_branch_valid: None,
             parser_branch_failed_conditions: Vec::new(),
             truehd_decoder_duplicate: None,
+            truehd_parser_fingerprint: None,
             ac3_header: Some(candidate.header),
             ac3_frame_complete: Some(candidate.complete),
             ac3_crc1_valid: candidate.crc1_valid,
@@ -880,6 +884,7 @@ mod tests {
             parser_branch_valid: None,
             parser_branch_failed_conditions: Vec::new(),
             truehd_decoder_duplicate: None,
+            truehd_parser_fingerprint: None,
             ac3_header: None,
             ac3_frame_complete: None,
             ac3_crc1_valid: None,

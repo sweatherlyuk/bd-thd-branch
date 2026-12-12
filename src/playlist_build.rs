@@ -639,6 +639,7 @@ struct PlaylistDiagnosticCapture {
     truehd_internal_spool_offset: u64,
     audio_timing_writer: Option<BufWriter<fs::File>>,
     boundary_captures: Vec<BoundaryCaptureRawCapture>,
+    parser_signatures_enabled: bool,
 }
 
 impl PlaylistDiagnosticCapture {
@@ -648,6 +649,7 @@ impl PlaylistDiagnosticCapture {
         include_truehd_internal_timing: bool,
         truehd_internal_timing_spool: Option<tempfile::NamedTempFile>,
         boundary_capture_outgoing: &[usize],
+        parser_signatures_enabled: bool,
     ) -> Result<Self> {
         let mut source_ranges = Vec::with_capacity(items.len());
         let mut playlist_bases = Vec::with_capacity(items.len());
@@ -739,6 +741,7 @@ impl PlaylistDiagnosticCapture {
             boundary_captures: boundary_capture_outgoing.iter()
                 .map(|&outgoing| BoundaryCaptureRawCapture::new(outgoing, outgoing + 1, count))
                 .collect(),
+            parser_signatures_enabled,
         })
     }
 
@@ -1364,11 +1367,37 @@ impl PlaylistDiagnosticCapture {
                     "diagnostic frame-matching observer moved backwards from PlayItem {} to {}",
                     previous.play_item_index, frame.play_item_index);
                 let pcm = evaluate_matcher_boundary(&previous, &compact)?;
+                let parser_signature = if frame.codec == StreamCodec::TrueHd && self.parser_signatures_enabled {
+                    let outgoing = previous.truehd_parser_fingerprint.as_ref()
+                        .map(|fingerprint| fingerprint.clone().into_signature());
+                    let incoming = compact.truehd_parser_fingerprint.as_ref()
+                        .map(|fingerprint| fingerprint.clone().into_signature());
+                    Some(ParserSignatureBoundaryComparison {
+                        status: "unavailable".to_owned(),
+                        outgoing_source_offset: previous.source_offset,
+                        incoming_source_offset: compact.source_offset,
+                        incoming_decoder_duplicate: compact.truehd_decoder_duplicate,
+                        incoming_selected_for_drop: None,
+                        incoming_selection_reason: None,
+                        outgoing_effective_output_timing_16: previous.truehd_effective_output_timing_16,
+                        incoming_effective_output_timing_16: compact.truehd_effective_output_timing_16,
+                        timing_pair_matches: None,
+                        canonical_residual_matches: outgoing.as_ref().zip(incoming.as_ref()).map(|(a,b)| a.canonical_residual_sha256 == b.canonical_residual_sha256),
+                        bypassed_lsb_matches: outgoing.as_ref().zip(incoming.as_ref()).map(|(a,b)| a.bypassed_lsb_sha256 == b.bypassed_lsb_sha256),
+                        restart_configuration_matches: outgoing.as_ref().zip(incoming.as_ref()).map(|(a,b)| a.restart_configuration_sha256 == b.restart_configuration_sha256),
+                        block_layout_matches: outgoing.as_ref().zip(incoming.as_ref()).map(|(a,b)| a.block_layout_sha256 == b.block_layout_sha256),
+                        decoded_pcm_matches: outgoing.as_ref().zip(incoming.as_ref()).map(|(a,b)| a.decoded_pcm_sha256 == b.decoded_pcm_sha256),
+                        outgoing, incoming,
+                    })
+                } else {
+                    None
+                };
                 self.frame_matching_boundaries.push(FrameMatchingBoundaryDiagnostic {
                     codec: if frame.codec == StreamCodec::TrueHd { "truehd" } else { "ac3" }.to_owned(),
                     outgoing_play_item_index: previous.play_item_index,
                     incoming_play_item_index: compact.play_item_index,
                     pcm,
+                    parser_signature,
                 });
             }
         }
@@ -1402,9 +1431,51 @@ impl PlaylistDiagnosticCapture {
             output_timing_truehd: self.output_timing_truehd_summary.clone(),
             output_timing_truehd_dropped_aus: self.output_timing_truehd_dropped_aus.clone(),
             output_timing_truehd_retained_for_safety_aus: self.output_timing_truehd_retained_for_safety_aus.clone(),
+            truehd_parser_signatures_enabled: self.parser_signatures_enabled,
             ..FrameMatchingDiagnostics::default()
         };
-        for boundary in &self.frame_matching_boundaries {
+        for boundary in &mut report.boundaries {
+            let Some(signature) = boundary.parser_signature.as_mut() else {
+                continue;
+            };
+            let dropped = report.output_timing_truehd_dropped_aus.iter().find(|au| {
+                au.play_item_index == boundary.incoming_play_item_index
+                    && au.source_offset == signature.incoming_source_offset
+            });
+            let retained = report.output_timing_truehd_retained_for_safety_aus.iter().find(|au| {
+                au.play_item_index == boundary.incoming_play_item_index
+                    && au.source_offset == signature.incoming_source_offset
+            });
+            signature.incoming_selected_for_drop = if dropped.is_some() {
+                Some(true)
+            } else if retained.is_some() {
+                Some(false)
+            } else {
+                None
+            };
+            signature.incoming_selection_reason = dropped.map(|au| au.reason.clone())
+                .or_else(|| retained.map(|au| au.reason.clone()));
+            signature.timing_pair_matches = signature.outgoing_effective_output_timing_16
+                .zip(signature.incoming_effective_output_timing_16)
+                .map(|(outgoing, incoming)| outgoing == incoming);
+            signature.status = match (
+                signature.incoming_decoder_duplicate,
+                signature.incoming_selected_for_drop,
+                signature.timing_pair_matches,
+                &signature.outgoing,
+                &signature.incoming,
+            ) {
+                (Some(false), _, _, _, _) => "incoming_not_decoder_duplicate",
+                (Some(true), Some(false), _, _, _) => "incoming_not_selected_for_drop",
+                (Some(true), Some(true), Some(false), _, _) => "output_timing_pair_mismatch",
+                (Some(true), Some(true), None, _, _) => "output_timing_pair_unavailable",
+                (Some(true), Some(true), Some(true), Some(outgoing), Some(incoming))
+                    if outgoing.digest == incoming.digest => "match",
+                (Some(true), Some(true), Some(true), Some(_), Some(_)) => "mismatch",
+                _ => "unavailable",
+            }.to_owned();
+        }
+        for boundary in &report.boundaries {
             let summary = if boundary.codec == "truehd" {
                 &mut report.pcm_truehd
             } else {
@@ -1758,6 +1829,7 @@ mod playlist_diagnostic_capture_tests {
             parser_branch_valid: None,
             parser_branch_failed_conditions: Vec::new(),
             truehd_decoder_duplicate: None,
+            truehd_parser_fingerprint: None,
             ac3_header: None,
             ac3_frame_complete: None,
             ac3_crc1_valid: None,
@@ -2028,7 +2100,7 @@ mod playlist_diagnostic_capture_tests {
             diagnostic_item(1, &first_path),
             diagnostic_item(2, &second_path),
         ];
-        let mut capture = PlaylistDiagnosticCapture::new(&items, None, false, None, &[]).unwrap();
+        let mut capture = PlaylistDiagnosticCapture::new(&items, None, false, None, &[], false).unwrap();
         let source = |packet_index, packet_byte_offset| crate::PesSourcePosition {
             packet_index,
             packet_byte_offset,
@@ -3902,6 +3974,39 @@ pub struct FrameMatchingBoundaryDiagnostic {
     pub outgoing_play_item_index: usize,
     pub incoming_play_item_index: usize,
     pub pcm: Vec<MatcherFrameDecision>,
+    /// Parser residual fingerprint comparison; None for AC-3 or when disabled.
+    #[serde(default)]
+    pub parser_signature: Option<ParserSignatureBoundaryComparison>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParserSignatureBoundaryComparison {
+    /// match, mismatch, incoming_not_decoder_duplicate, incoming_not_selected_for_drop,
+    /// output_timing_pair_mismatch, output_timing_pair_unavailable, or unavailable.
+    pub status: String,
+    pub outgoing_source_offset: u64,
+    pub incoming_source_offset: u64,
+    pub incoming_decoder_duplicate: Option<bool>,
+    #[serde(default)]
+    pub incoming_selected_for_drop: Option<bool>,
+    #[serde(default)]
+    pub incoming_selection_reason: Option<String>,
+    pub outgoing_effective_output_timing_16: Option<u16>,
+    pub incoming_effective_output_timing_16: Option<u16>,
+    #[serde(default)]
+    pub timing_pair_matches: Option<bool>,
+    pub outgoing: Option<crate::TrueHdParserSignature>,
+    pub incoming: Option<crate::TrueHdParserSignature>,
+    #[serde(default)]
+    pub canonical_residual_matches: Option<bool>,
+    #[serde(default)]
+    pub bypassed_lsb_matches: Option<bool>,
+    #[serde(default)]
+    pub restart_configuration_matches: Option<bool>,
+    #[serde(default)]
+    pub block_layout_matches: Option<bool>,
+    #[serde(default)]
+    pub decoded_pcm_matches: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -3914,6 +4019,8 @@ pub struct FrameMatchingDiagnostics {
     pub output_timing_truehd_exclusions: MatcherExclusionSummary,
     pub output_timing_truehd_dropped_aus: Vec<DecoderDuplicateAuDiagnostic>,
     pub output_timing_truehd_retained_for_safety_aus: Vec<DecoderDuplicateAuDiagnostic>,
+    #[serde(default)]
+    pub truehd_parser_signatures_enabled: bool,
     pub boundaries: Vec<FrameMatchingBoundaryDiagnostic>,
 }
 
@@ -4100,7 +4207,26 @@ pub fn build_playlist_timing_diagnostics_with_boundary_captures(
 
 /// Diagnose using the same selected matching strategy as process. The shared
 /// playlist selector remains the sole source of keep/drop decisions.
+/// Collect the standard diagnostic reports without the optional parser residual fingerprint pass.
 pub fn build_playlist_timing_diagnostics_with_strategy_and_boundary_captures(
+    disc_root: &Path,
+    playlist: &Path,
+    output_dir: &Path,
+    include_truehd_internal_timing: bool,
+    full_truehd_internal_timing: bool,
+    full_audio_timing: bool,
+    decoder_video_validation: bool,
+    frame_matching_strategy: FrameMatchingStrategy,
+    boundary_capture_outgoing: &[usize],
+) -> Result<PlaylistTimingReport> {
+    build_playlist_timing_diagnostics_with_strategy_and_boundary_captures_and_parser_signatures(
+        disc_root, playlist, output_dir, include_truehd_internal_timing,
+        full_truehd_internal_timing, full_audio_timing, decoder_video_validation,
+        frame_matching_strategy, boundary_capture_outgoing, false,
+    )
+}
+
+pub fn build_playlist_timing_diagnostics_with_strategy_and_boundary_captures_and_parser_signatures(
     disc_root: &Path,
     playlist: &Path,
     output_dir: &Path,
@@ -4110,6 +4236,7 @@ pub fn build_playlist_timing_diagnostics_with_strategy_and_boundary_captures(
     decoder_video_validation: bool,
     _frame_matching_strategy: FrameMatchingStrategy,
     boundary_capture_outgoing: &[usize],
+    truehd_parser_signatures: bool,
 ) -> Result<PlaylistTimingReport> {
     let scan = scan_disc_folder(disc_root, playlist)?;
     let connection_conditions = scan.items.iter()
@@ -4192,7 +4319,7 @@ pub fn build_playlist_timing_diagnostics_with_strategy_and_boundary_captures(
         PlaylistDiagnosticCapture::new(
             &scan.items, audio_timing_writer,
             include_truehd_internal_timing, truehd_internal_timing_spool,
-            &boundary_capture_outgoing,
+            &boundary_capture_outgoing, truehd_parser_signatures,
         )?
     ));
     {
@@ -4276,11 +4403,12 @@ pub fn build_playlist_timing_diagnostics_with_strategy_and_boundary_captures(
         Ok(())
     };
     let event_capture = Rc::clone(&capture);
-    let stream_report = stream_plan.run_observed_with_transport_packets(
+    let stream_report = stream_plan.run_observed_with_transport_packets_and_parser_signatures(
         PlaylistDiagnosticObserver(Rc::clone(&capture)),
         PlaylistDiagnosticObserver(Rc::clone(&capture)),
         move |event| event_capture.borrow_mut().observe_pes_event(event),
         &mut capture_video_transport_packet,
+        truehd_parser_signatures,
     ).context("running authoritative playlist audio/video transport diagnostics")?;
     drop(capture_video_transport_packet);
     // Close the final item and any trailing empty logical items. This also
