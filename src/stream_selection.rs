@@ -1296,16 +1296,19 @@ mod tests {
 
         let mut incoming_minor = frame(StreamCodec::TrueHd, 1, 8, 2, Some(false), &[2.0]);
         incoming_minor.truehd_decoder_duplicate = Some(true);
-        let decisions = queue.push(incoming_minor, |f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
+        assert!(queue.push(incoming_minor, |f| { emitted.push(f.source_offset); Ok(()) }).unwrap().is_empty());
+
+        // OutputTiming waits for the next incoming AU before finalising the
+        // PlayItem join. The duplicate decision itself does not depend on its
+        // sync classification.
+        let next = frame(StreamCodec::TrueHd, 1, 12, 3, Some(false), &[3.0]);
+        let decisions = queue.push(next, |f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
         assert_eq!(decisions.len(), 2);
         assert_eq!(decisions[0].disposition, FrameDisposition::Kept);
         assert!(decisions[0].boundary_outgoing);
         assert_eq!(decisions[1].disposition, FrameDisposition::Dropped);
         assert_eq!(decisions[1].reason, "dropped_incoming_minor_sync_duplicate");
         assert_eq!(emitted, vec![0, 4]);
-
-        let next = frame(StreamCodec::TrueHd, 1, 12, 3, Some(false), &[3.0]);
-        queue.push(next, |f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
         queue.finish(|f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
         assert_eq!(emitted, vec![0, 4, 12]);
     }
