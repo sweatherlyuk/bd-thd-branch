@@ -508,6 +508,30 @@ mod tests {
 
 
     #[test]
+    fn streaming_output_repair_regenerates_restart_checks_and_passes_readback_audit() {
+        let captured = include_bytes!("../tests/fixtures/truehd-branch-pair.thd");
+        let mut processor = TrueHdStreamProcessor::new_with_lossless_repair();
+        let mut patched = Vec::with_capacity(captured.len());
+        processor.push_bytes(captured, |au| {
+            patched.extend_from_slice(au.bytes);
+            Ok(())
+        }).unwrap();
+
+        let summary = processor.summary();
+        assert_eq!(summary.access_units, 14);
+        assert!(summary.lossless_checks_examined > 0);
+        assert_eq!(summary.restart_headers_patched, summary.lossless_checks_examined);
+        assert_eq!(patched.len(), captured.len());
+
+        let mut validator = crate::TrueHdStreamValidator::new_all_presentations().unwrap();
+        validator.push_bytes(&patched).unwrap();
+        let report = validator.finish();
+        assert_eq!(report.parse_errors, 0);
+        assert_eq!(report.decode_errors, 0);
+        assert_eq!(report.lossless_check_mismatch_count, 0);
+    }
+
+    #[test]
     fn diagnostic_finish_reports_unclassified_leading_bytes() {
         let mut data = vec![0xaa; 16];
         data.extend_from_slice(truehd::process::EXAMPLE_DATA);
