@@ -75,6 +75,73 @@ pub trait PlaylistFrameSink {
     fn write_frame(&mut self, frame: StreamFrame) -> Result<()>;
 }
 
+/// Summary of the in-stream TrueHD integrity pass performed immediately before
+/// selected access units are written to their destination.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrueHdOutputRepairReport {
+    pub enabled: bool,
+    pub access_units: usize,
+    pub lossless_checks_examined: usize,
+    pub lossless_check_mismatches: usize,
+    pub restart_headers_patched: usize,
+    pub substreams_reintegrity_updated: usize,
+}
+
+/// A selected-frame sink that repairs TrueHD lossless checks and dependent
+/// integrity fields in memory before forwarding each AU. It keeps one parser,
+/// decoder and four presentation accumulators for the complete output stream.
+pub struct TrueHdRepairingFrameSink<W: PlaylistFrameSink> {
+    inner: W,
+    processor: Option<crate::TrueHdStreamProcessor>,
+    report: std::rc::Rc<std::cell::RefCell<TrueHdOutputRepairReport>>,
+}
+
+impl<W: PlaylistFrameSink> TrueHdRepairingFrameSink<W> {
+    pub fn new(
+        inner: W,
+        enabled: bool,
+    ) -> (Self, std::rc::Rc<std::cell::RefCell<TrueHdOutputRepairReport>>) {
+        let report = std::rc::Rc::new(std::cell::RefCell::new(TrueHdOutputRepairReport {
+            enabled,
+            ..TrueHdOutputRepairReport::default()
+        }));
+        let processor = enabled.then(crate::TrueHdStreamProcessor::new_with_lossless_repair);
+        (Self { inner, processor, report: std::rc::Rc::clone(&report) }, report)
+    }
+}
+
+impl<W: PlaylistFrameSink> PlaylistFrameSink for TrueHdRepairingFrameSink<W> {
+    fn write_frame(&mut self, mut frame: StreamFrame) -> Result<()> {
+        if let Some(processor) = self.processor.as_mut() {
+            ensure!(frame.codec == StreamCodec::TrueHd,
+                "TrueHD repair sink received a non-TrueHD frame");
+            let before = processor.summary();
+            let mut patched = Vec::with_capacity(frame.compressed_bytes.len());
+            processor.push_bytes(&frame.compressed_bytes, |au| {
+                patched.extend_from_slice(au.bytes);
+                Ok(())
+            }).context("calculating and patching selected TrueHD output access unit")?;
+            let summary = processor.summary();
+            ensure!(summary.access_units == before.access_units.saturating_add(1),
+                "selected output frame did not produce exactly one complete TrueHD access unit");
+            ensure!(summary.last_complete_au_end_offset == summary.input_bytes,
+                "selected output frame left unclassified bytes after TrueHD access-unit extraction");
+            ensure!(summary.parse_errors == 0 && summary.decode_errors == 0,
+                "selected TrueHD output failed its in-stream parser/decoder audit");
+            ensure!(patched.len() > 0,
+                "selected TrueHD output access unit produced no patched bytes");
+            frame.compressed_bytes = patched;
+            let mut report = self.report.borrow_mut();
+            report.access_units = summary.access_units;
+            report.lossless_checks_examined = summary.lossless_checks_examined;
+            report.lossless_check_mismatches = summary.lossless_check_mismatches;
+            report.restart_headers_patched = summary.restart_headers_patched;
+            report.substreams_reintegrity_updated = summary.substreams_reintegrity_updated;
+        }
+        self.inner.write_frame(frame)
+    }
+}
+
 /// Discards selected compressed frames while preserving the normal streaming
 /// analysis, timing and boundary-selection path. Intended for diagnostics.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
