@@ -451,6 +451,11 @@ pub struct PlaylistStreamWriterReport {
     pub timeline_pts_regression_count: usize,
     pub largest_gap_90khz_subticks: i64,
     pub largest_overlap_90khz_subticks: i64,
+    /// Present when in-stream TrueHD lossless auditing/repair was enabled.
+    pub truehd_lossless_check_count: Option<usize>,
+    pub truehd_lossless_check_mismatch_count: Option<usize>,
+    pub truehd_restart_headers_repaired: Option<usize>,
+    pub truehd_substreams_reintegrity_updated: Option<usize>,
 }
 
 /// Checked arithmetic shared by the streaming writer and diagnostic duration reports.
