@@ -1479,13 +1479,13 @@ impl PlaylistDiagnosticCapture {
     }
 
     fn finish(&mut self) -> Result<()> {
-        if let Some(decision) = self.pcm_truehd_queue.finish(|_| Ok(()))? {
+        for decision in self.pcm_truehd_queue.finish_decisions(|_| Ok())? {
             self.pcm_truehd_exclusions.observe(&decision);
         }
-        if let Some(decision) = self.pcm_ac3_queue.finish(|_| Ok(()))? {
+        for decision in self.pcm_ac3_queue.finish_decisions(|_| Ok())? {
             self.pcm_ac3_exclusions.observe(&decision);
         }
-        if let Some(decision) = self.output_timing_truehd_queue.finish(|_| Ok(()))? {
+        for decision in self.output_timing_truehd_queue.finish_decisions(|_| Ok())? {
             self.observe_decoder_duplicate_decision(&decision);
         }
         let trimmed_truehd_count = self.item_captures.iter()
