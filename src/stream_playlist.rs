@@ -752,10 +752,10 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
 
     fn update_pending_high_water(&mut self) {
         self.report.max_pending_frames = self.report.max_pending_frames.max(
-            self.queue.pending_frame_count()
+            self.queue.max_pending_frames_observed()
         );
         self.report.max_pending_payload_bytes = self.report.max_pending_payload_bytes.max(
-            self.queue.pending_payload_bytes()
+            self.queue.max_pending_payload_bytes_observed()
         );
     }
 
@@ -766,7 +766,7 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
         let writer = &mut self.writer;
         let report = &mut self.report;
         let previous_interval = &mut self.last_continuity_interval;
-        let final_decision = self.queue.finish(|selected| {
+        let final_decisions = self.queue.finish_decisions(|selected| {
             let selected_bytes = selected.compressed_bytes.len() as u64;
             let selected_pts = selected.pts_90khz_subticks
                 .context("final selected streamed frame has no playlist PTS")?;
@@ -795,7 +795,7 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
             }
             Ok(())
         })?;
-        if let Some(decision) = final_decision.as_ref() {
+        for decision in &final_decisions {
             if let Some(observer) = self.observer.as_mut() {
                 observer.on_selection_decision(decision)?;
             }
@@ -1100,7 +1100,8 @@ mod tests {
         assert_eq!(output.len(), 44);
         assert_eq!(report.max_pending_frames, 3,
             "TrueHD PCM matching holds the outgoing AU, first incoming AU, and second incoming lookahead AU");
-        assert!(report.max_pending_payload_bytes <= 4);
+        assert!(report.max_pending_payload_bytes <= 6,
+            "the three-AU lookahead should account for all temporarily buffered payload bytes");
         assert_eq!(
             output.chunks_exact(2).map(|bytes| (bytes[0], bytes[1])).collect::<Vec<_>>(),
             (0u8..=11).map(|index| (1u8, index))
