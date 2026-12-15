@@ -1172,6 +1172,32 @@ mod tests {
     }
 
     #[test]
+    fn truehd_pcm_sync_table_covers_all_outgoing_incoming_and_lookahead_combinations() {
+        for outgoing_major in [false, true] {
+            for incoming_major in [false, true] {
+                for next_major in [false, true] {
+                    let outgoing = frame(StreamCodec::TrueHd, 0, 0, 0, Some(outgoing_major), &[1.0, 2.0]);
+                    let incoming = frame(StreamCodec::TrueHd, 1, 4, 1, Some(incoming_major), &[1.0, 2.0]);
+                    let next = frame(StreamCodec::TrueHd, 1, 8, 2, Some(next_major), &[3.0, 4.0]);
+                    let result = truehd_drop_decision(
+                        FrameMatchingStrategy::Pcm, Some(&outgoing), &incoming,
+                        Some(&next), true, true,
+                    );
+                    let expected = if !incoming_major || next_major {
+                        DropTarget::Incoming
+                    } else {
+                        DropTarget::Outgoing
+                    };
+                    assert_eq!(
+                        result.target, expected,
+                        "outgoing_major={outgoing_major}, incoming_major={incoming_major}, next_major={next_major}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn truehd_pcm_major_incoming_uses_second_incoming_major_sync_to_drop_incoming() {
         let mut queue = BoundaryFrameQueue::new(StreamCodec::TrueHd);
         let mut emitted = Vec::new();
@@ -1188,6 +1214,7 @@ mod tests {
         assert!(decisions[0].boundary_outgoing);
         assert_eq!(decisions[1].disposition, FrameDisposition::Dropped);
         assert_eq!(decisions[1].reason, "dropped_incoming_pcm_duplicate_next_major_sync");
+        assert_eq!(queue.max_pending_frames_observed(), 3);
         assert_eq!(emitted, vec![0]);
         queue.finish(|f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
         assert_eq!(emitted, vec![0, 8]);
