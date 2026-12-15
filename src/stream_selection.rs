@@ -1308,8 +1308,8 @@ mod tests {
         let mut emitted = Vec::new();
         let first = frame(StreamCodec::TrueHd, 0, 0, 0, Some(false), &[1.0]);
         let outgoing = frame(StreamCodec::TrueHd, 0, 4, 1, Some(false), &[2.0]);
-        queue.push(first, |_| Ok(())).unwrap();
-        queue.push(outgoing, |_| Ok(())).unwrap();
+        queue.push(first, |f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
+        queue.push(outgoing, |f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
         let mut incoming = frame(StreamCodec::TrueHd, 1, 8, 2, Some(true), &[2.0]);
         incoming.connection_condition = Some(6);
         incoming.truehd_decoder_duplicate = Some(true);
