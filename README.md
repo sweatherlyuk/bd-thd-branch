@@ -16,7 +16,7 @@ bd-thd-branch process /media/mydisc 00800 --output-dir audio-output --audio-layo
 
 The playlist must be supplied explicitly as a numeric identifier, MPLS filename, or path. A numeric identifier is resolved under `BDMV/PLAYLIST`.
 
-The required `--frame-matching` parameter accepts `pcm` or `output-timing`. The latter selects the decoder-authoritative TrueHD duplicate-time strategy. The required `--audio-layout` accepts:
+The required `--frame-matching` parameter accepts `pcm` or `output-timing`. The latter uses the decoder-authoritative TrueHD duplicate-time flag only at eligible adjacent PlayItem joins. If the incoming duplicate-time AU is a major-sync AU, it is preserved and the outgoing AU is dropped; an incoming minor-sync AU is dropped only when the next incoming AU is a major-sync AU. Otherwise both AUs are retained. The required `--audio-layout` accepts:
 
 - `separate`: write `playlist.thd` and, when present, `playlist.ac3`.
 - `interleaved`: write `playlist.interleaved.thd`, containing selected TrueHD AUs and AC-3 core frames ordered by reconstructed presentation timestamps.
@@ -26,7 +26,7 @@ With `--frame-matching pcm`, both TrueHD and AC-3 tracks are produced according 
 
 ### Diagnose playlist timing and continuity
 
-`diagnose` does not accept `--frame-matching`: it evaluates PCM matching for TrueHD and AC-3 at PlayItem joins, plus the TrueHD decoder duplicate-time flag across every AU in the MPLS-trimmed stream. All three use the same `BoundaryFrameQueue` selector implementation as `process`, in one playlist source traversal. AC-3 output-timing matching is not applicable. The authoritative results are written to `frame-matching.json`; the legacy `audio-selection.json` summarizes the PCM reference pass.
+`diagnose` does not accept `--frame-matching`: it evaluates PCM matching for TrueHD and AC-3 at PlayItem joins, and counts the TrueHD decoder duplicate-time flag across every AU in the MPLS-trimmed stream. Output-timing selection uses that flag only at eligible adjacent PlayItem joins, with major-sync preservation as described above. Both strategies use the same `BoundaryFrameQueue` selector implementation as `process`, in one playlist source traversal. AC-3 output-timing matching is not applicable. The authoritative results are written to `frame-matching.json`; the legacy `audio-selection.json` summarizes the PCM reference pass.
 
 ```sh
 bd-thd-branch diagnose /media/mydisc 00800 --output-dir timing-output
