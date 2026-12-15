@@ -1,5 +1,5 @@
 //! Bounded, playlist-order boundary selection for live compressed frames.
-//! Decoder duplicate-time decisions are applied to every trimmed TrueHD AU.
+//! TrueHD duplicate-time decisions are evaluated at eligible PlayItem joins.
 //! This selector preserves original AU payloads unchanged.
 //! Selection remains streaming and bounded.
 //! Diagnostics reuse this selector rather than reimplementing its decisions.
@@ -495,7 +495,7 @@ fn pcm_duplicate_match(a: &PcmFrame, b: &PcmFrame) -> bool {
         && relative_rms < 0.001 && correlation > 0.999
 }
 
-/// Bounded playlist-order selector. TrueHD PCM matching retains the outgoing
+/// Bounded playlist-order selector. TrueHD matching retains the outgoing
 /// boundary AU and first incoming AU until the second incoming AU is available.
 pub struct BoundaryFrameQueue {
     codec: StreamCodec,
@@ -601,9 +601,9 @@ impl BoundaryFrameQueue {
         Ok(())
     }
 
-    /// Feed one completed AU in PlayItem order. TrueHD PCM boundary decisions
-    /// wait for the second AU of the incoming PlayItem; all other decisions are
-    /// made as soon as their evidence is available.
+    /// Feed one completed AU in PlayItem order. TrueHD boundary decisions wait
+    /// for one AU of lookahead in the incoming PlayItem; AC-3 decisions are made
+    /// as soon as their evidence is available.
     pub fn push<F>(
         &mut self,
         frame: StreamFrame,
@@ -1169,7 +1169,7 @@ mod tests {
                     let next = frame(StreamCodec::TrueHd, 1, 8, 2, Some(next_major), &[3.0, 4.0]);
                     let result = truehd_drop_decision(
                         FrameMatchingStrategy::Pcm, Some(&outgoing), &incoming,
-                        Some(&next), true, true,
+                        Some(&next), true,
                     );
                     let expected = if !incoming_major || next_major {
                         DropTarget::Incoming
