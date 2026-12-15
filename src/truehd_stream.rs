@@ -311,6 +311,9 @@ impl TrueHdStreamProcessor {
             }
 
             let parsed = self.parser.parse_recovering(&frame);
+            // ExtractedFrame stores immutable shared bytes. Only allocate a mutable
+            // AU copy when this processor is explicitly operating as the output patcher.
+            let mut patched_data = self.repair_lossless_checks.then(|| frame.data.to_vec());
             let mut restart_output_timings = Vec::new();
             let mut parser_branch_advance_samples = None;
             let mut parser_branch_valid = None;
@@ -393,7 +396,9 @@ impl TrueHdStreamProcessor {
                                 }
                             }
                             let reintegrated = crate::patch_truehd_access_unit(
-                                access_unit, &mut frame.data, &restart_accumulators,
+                                access_unit,
+                                patched_data.as_deref_mut().expect("repair mode allocated mutable AU bytes"),
+                                &restart_accumulators,
                             ).with_context(|| format!(
                                 "patching selected output TrueHD AU {}", frame.index
                             ))?;
@@ -438,7 +443,7 @@ impl TrueHdStreamProcessor {
             }
             let view = TrueHdAccessUnit {
                 offset: frame_start,
-                bytes: &frame.data,
+                bytes: patched_data.as_deref().unwrap_or_else(|| frame.data.as_ref()),
                 major_sync: frame.is_major_sync(),
                 input_timing_16,
                 initial_timestamp_prefix,
