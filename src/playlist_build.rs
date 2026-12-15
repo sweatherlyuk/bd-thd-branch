@@ -1479,6 +1479,15 @@ impl PlaylistDiagnosticCapture {
     }
 
     fn finish(&mut self) -> Result<()> {
+        if let Some((outgoing, incoming)) = self.pending_truehd_match_boundary.take() {
+            let pcm = evaluate_matcher_boundary(&outgoing, &incoming, None)?;
+            self.frame_matching_boundaries.push(FrameMatchingBoundaryDiagnostic {
+                codec: "truehd".to_owned(),
+                outgoing_play_item_index: outgoing.play_item_index,
+                incoming_play_item_index: incoming.play_item_index,
+                pcm,
+            });
+        }
         for decision in self.pcm_truehd_queue.finish_decisions(|_| Ok())? {
             self.pcm_truehd_exclusions.observe(&decision);
         }
