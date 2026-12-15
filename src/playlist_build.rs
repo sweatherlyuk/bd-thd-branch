@@ -1307,47 +1307,45 @@ impl PlaylistDiagnosticCapture {
     fn observe_decoder_duplicate_decision(&mut self, decision: &FrameSelectionDecision) {
         let summary = &mut self.output_timing_truehd_summary;
         summary.aus_examined = summary.aus_examined.saturating_add(1);
+        if decision.truehd_decoder_duplicate == Some(true) {
+            summary.decoder_flag_true = summary.decoder_flag_true.saturating_add(1);
+        }
+
+        let diagnostic = || DecoderDuplicateAuDiagnostic {
+            play_item_index: decision.play_item_index,
+            clip_id: decision.clip_id.clone(),
+            source_offset: decision.source_offset,
+            elementary_start: decision.elementary_start,
+            elementary_end: decision.elementary_end,
+            physical_sources: decision.physical_sources.clone(),
+            duration_90khz_subticks: decision.duration_90khz_subticks,
+            decoder_duplicate: decision.truehd_decoder_duplicate,
+            major_sync: decision.major_sync,
+            input_timing_16: decision.truehd_input_timing_16,
+            restart_output_timings: decision.truehd_restart_output_timings.clone(),
+            effective_output_timing_16: decision.truehd_effective_output_timing_16,
+            disposition: if decision.disposition == FrameDisposition::Dropped {
+                "dropped".to_owned()
+            } else {
+                "kept".to_owned()
+            },
+            reason: decision.reason.to_owned(),
+        };
+
+        if decision.disposition == FrameDisposition::Dropped {
+            // The selector may drop the outgoing AU to preserve an incoming
+            // duplicate-time major-sync AU. Therefore the dropped AU itself
+            // need not carry decoder_duplicate=true.
+            summary.excluded_after_safety_checks = summary.excluded_after_safety_checks.saturating_add(1);
+            self.output_timing_truehd_exclusions.observe(decision);
+            self.output_timing_truehd_dropped_aus.push(diagnostic());
+            return;
+        }
+
         match decision.truehd_decoder_duplicate {
             Some(true) => {
-                summary.decoder_flag_true = summary.decoder_flag_true.saturating_add(1);
-                if decision.disposition == FrameDisposition::Dropped {
-                    summary.excluded_after_safety_checks = summary.excluded_after_safety_checks.saturating_add(1);
-                    self.output_timing_truehd_exclusions.observe(decision);
-                    self.output_timing_truehd_dropped_aus.push(DecoderDuplicateAuDiagnostic {
-                        play_item_index: decision.play_item_index,
-                        clip_id: decision.clip_id.clone(),
-                        source_offset: decision.source_offset,
-                        elementary_start: decision.elementary_start,
-                        elementary_end: decision.elementary_end,
-                        physical_sources: decision.physical_sources.clone(),
-                        duration_90khz_subticks: decision.duration_90khz_subticks,
-                        decoder_duplicate: decision.truehd_decoder_duplicate,
-                        major_sync: decision.major_sync,
-                        input_timing_16: decision.truehd_input_timing_16,
-                        restart_output_timings: decision.truehd_restart_output_timings.clone(),
-                        effective_output_timing_16: decision.truehd_effective_output_timing_16,
-                        disposition: "dropped".to_owned(),
-                        reason: decision.reason.to_owned(),
-                    });
-                } else {
-                    summary.retained_for_safety_checks = summary.retained_for_safety_checks.saturating_add(1);
-                    self.output_timing_truehd_retained_for_safety_aus.push(DecoderDuplicateAuDiagnostic {
-                        play_item_index: decision.play_item_index,
-                        clip_id: decision.clip_id.clone(),
-                        source_offset: decision.source_offset,
-                        elementary_start: decision.elementary_start,
-                        elementary_end: decision.elementary_end,
-                        physical_sources: decision.physical_sources.clone(),
-                        duration_90khz_subticks: decision.duration_90khz_subticks,
-                        decoder_duplicate: decision.truehd_decoder_duplicate,
-                        major_sync: decision.major_sync,
-                        input_timing_16: decision.truehd_input_timing_16,
-                        restart_output_timings: decision.truehd_restart_output_timings.clone(),
-                        effective_output_timing_16: decision.truehd_effective_output_timing_16,
-                        disposition: "kept".to_owned(),
-                        reason: decision.reason.to_owned(),
-                    });
-                }
+                summary.retained_for_safety_checks = summary.retained_for_safety_checks.saturating_add(1);
+                self.output_timing_truehd_retained_for_safety_aus.push(diagnostic());
             }
             Some(false) => summary.retained_flag_false = summary.retained_flag_false.saturating_add(1),
             None => summary.retained_flag_unavailable = summary.retained_flag_unavailable.saturating_add(1),
