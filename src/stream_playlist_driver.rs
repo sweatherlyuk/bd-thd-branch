@@ -190,8 +190,10 @@ impl PlaylistStreamPlan {
     {
         let pid_schedule = self.pid_schedule()?;
         let items = self.stream_items();
+        let repair_enabled = self.repair_truehd_lossless_checks;
         let mut reader = SegmentedReader::with_sources(self.sources());
         let (truehd_sink, ac3_sink, merge_handle) = InterleavedFrameSink::pair(output);
+        let (truehd_sink, repair_report) = TrueHdRepairingFrameSink::new(truehd_sink, repair_enabled);
         let mut truehd_writer =
             PlaylistStreamWriter::new(StreamCodec::TrueHd, items.clone(), truehd_sink)?;
         let mut ac3_writer =
@@ -214,7 +216,8 @@ impl PlaylistStreamPlan {
                 },
             ).context("processing playlist-wide interleaved audio stream")?;
 
-        let truehd_writer_report = truehd_writer.finish()?;
+        let mut truehd_writer_report = truehd_writer.finish()?;
+        attach_truehd_repair_report(&mut truehd_writer_report, &repair_report);
         let ac3_writer_report = ac3_writer.finish()?;
         drop(truehd_writer.into_inner()?);
         drop(ac3_writer.into_inner()?);
@@ -437,9 +440,11 @@ impl PlaylistStreamPlan {
     {
         let pid_schedule = self.pid_schedule()?;
         let items = self.stream_items();
+        let repair_enabled = self.repair_truehd_lossless_checks;
         let mut reader = SegmentedReader::with_sources(self.sources());
         let (truehd_merge_sink, ac3_merge_sink, merge_handle) = InterleavedFrameSink::pair(interleaved_output);
         let truehd_sink = TeePlaylistFrameSink::new(truehd_output, truehd_merge_sink);
+        let (truehd_sink, repair_report) = TrueHdRepairingFrameSink::new(truehd_sink, repair_enabled);
         let ac3_sink = TeePlaylistFrameSink::new(ac3_output, ac3_merge_sink);
         let mut truehd_writer = PlaylistStreamWriter::new(StreamCodec::TrueHd, items.clone(), truehd_sink)?;
         let mut ac3_writer = PlaylistStreamWriter::new(StreamCodec::Ac3, items, ac3_sink)?;
@@ -451,7 +456,8 @@ impl PlaylistStreamPlan {
                 |candidate, bytes, provenance| { ac3_writer.push_ac3_frame(&candidate, bytes, provenance)?; Ok(()) },
                 &mut on_transport_packet,
             ).context("processing playlist-wide separate/interleaved audio and video outputs")?;
-        let truehd_writer_report = truehd_writer.finish()?;
+        let mut truehd_writer_report = truehd_writer.finish()?;
+        attach_truehd_repair_report(&mut truehd_writer_report, &repair_report);
         let ac3_writer_report = ac3_writer.finish()?;
         let truehd_sinks = truehd_writer.into_inner()?;
         let ac3_sinks = ac3_writer.into_inner()?;
