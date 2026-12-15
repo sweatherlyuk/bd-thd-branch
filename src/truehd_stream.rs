@@ -52,6 +52,14 @@ pub struct TrueHdStreamSummary {
     pub last_complete_au_end_offset: usize,
     pub extractor_error_events: Vec<crate::mixed_split::TrueHdExtractorErrorEvent>,
     pub extractor_error_events_omitted: usize,
+    /// Restart headers whose decoded-PCM lossless check was calculated.
+    pub lossless_checks_examined: usize,
+    /// Stored checks that differed from the calculated output-stream value.
+    pub lossless_check_mismatches: usize,
+    /// Restart headers rewritten during the original output write.
+    pub restart_headers_patched: usize,
+    /// Enclosing substream parity/CRC pairs regenerated during the write.
+    pub substreams_reintegrity_updated: usize,
 }
 
 /// Stateful, forward-only TrueHD processor.
@@ -68,6 +76,8 @@ pub struct TrueHdStreamProcessor {
     prefix_probe: Vec<u8>,
     allow_unclassified_gaps: bool,
     allowed_timestamp_prefix_ends: HashSet<usize>,
+    repair_lossless_checks: bool,
+    lossless_states: [crate::LosslessAuditState; 4],
 }
 
 impl Default for TrueHdStreamProcessor {
@@ -87,7 +97,18 @@ impl TrueHdStreamProcessor {
             prefix_probe: Vec::with_capacity(16),
             allow_unclassified_gaps: false,
             allowed_timestamp_prefix_ends: HashSet::new(),
+            repair_lossless_checks: false,
+            lossless_states: std::array::from_fn(|_| crate::LosslessAuditState::default()),
         }
+    }
+
+    /// Construct a processor that recalculates and patches every restart-header
+    /// lossless check, restart CRC, and enclosing substream integrity fields while
+    /// the selected output stream is being written.
+    pub fn new_with_lossless_repair() -> Self {
+        let mut processor = Self::new();
+        processor.repair_lossless_checks = true;
+        processor
     }
 
     pub fn new_diagnostic() -> Self {
@@ -334,6 +355,53 @@ impl TrueHdStreamProcessor {
                     &[true; truehd::process::MAX_PRESENTATIONS],
                 ) {
                     Ok(presentations) => {
+                        if self.repair_lossless_checks {
+                            let branch_restart = self.parser.branches().iter().any(|branch|
+                                branch.au_index as u64 == frame.index && !branch.conditions.is_valid());
+                            let mut restart_accumulators = Vec::new();
+                            for (presentation, decoded) in presentations.iter().enumerate() {
+                                if let Some(decoded) = decoded {
+                                    let (_, restarts) = self.lossless_states[presentation]
+                                        .consume_access_unit_with_accumulators(
+                                            access_unit, decoded, presentation, frame.index, branch_restart,
+                                        )
+                                        .with_context(|| format!(
+                                            "calculating presentation {presentation} lossless state at selected output AU {}",
+                                            frame.index
+                                        ))?;
+                                    for (block_index, accumulator) in restarts {
+                                        let header = access_unit.substream_segment[presentation].block[block_index]
+                                            .restart_header.as_ref()
+                                            .expect("restart accumulator corresponds to a restart header");
+                                        self.summary.lossless_checks_examined =
+                                            self.summary.lossless_checks_examined.saturating_add(1);
+                                        if crate::truehd_repair::fold_lossless_accumulator(accumulator)
+                                            != header.lossless_check
+                                        {
+                                            self.summary.lossless_check_mismatches =
+                                                self.summary.lossless_check_mismatches.saturating_add(1);
+                                        }
+                                        restart_accumulators.push((presentation, block_index, accumulator));
+                                    }
+                                } else if access_unit.substream_segment[presentation].block.iter()
+                                    .any(|block| block.restart_header.is_some())
+                                {
+                                    anyhow::bail!(
+                                        "presentation {presentation} has restart headers but no decoded PCM at selected output AU {}",
+                                        frame.index
+                                    );
+                                }
+                            }
+                            let reintegrated = crate::patch_truehd_access_unit(
+                                access_unit, &mut frame.data, &restart_accumulators,
+                            ).with_context(|| format!(
+                                "patching selected output TrueHD AU {}", frame.index
+                            ))?;
+                            self.summary.restart_headers_patched = self.summary.restart_headers_patched
+                                .saturating_add(restart_accumulators.len());
+                            self.summary.substreams_reintegrity_updated = self.summary
+                                .substreams_reintegrity_updated.saturating_add(reintegrated);
+                        }
                         let decoded = presentations
                             .into_iter()
                             .flatten()
@@ -344,13 +412,20 @@ impl TrueHdStreamProcessor {
                         }
                         (timing, decoded)
                     }
-                    Err(_) => {
+                    Err(error) => {
                         self.summary.decode_errors = self.summary.decode_errors.saturating_add(1);
+                        if self.repair_lossless_checks {
+                            anyhow::bail!("cannot repair selected output AU {}: {error}", frame.index);
+                        }
                         (timing, None)
                     }
                 }
             } else {
                 self.summary.parse_errors = self.summary.parse_errors.saturating_add(1);
+                if self.repair_lossless_checks {
+                    self.lossless_states = std::array::from_fn(|_| crate::LosslessAuditState::default());
+                    anyhow::bail!("cannot repair selected output AU {}: TrueHD syntax parser could not establish block boundaries", frame.index);
+                }
                 self.decoder.reset_for_next_major_sync();
                 (frame.data.get(2..4).map(|b| u16::from_be_bytes([b[0], b[1]])), None)
             };
