@@ -1488,13 +1488,13 @@ impl PlaylistDiagnosticCapture {
                 pcm,
             });
         }
-        for decision in self.pcm_truehd_queue.finish_decisions(|_| Ok())? {
+        for decision in self.pcm_truehd_queue.finish_decisions(|_| Ok(()))? {
             self.pcm_truehd_exclusions.observe(&decision);
         }
-        for decision in self.pcm_ac3_queue.finish_decisions(|_| Ok())? {
+        for decision in self.pcm_ac3_queue.finish_decisions(|_| Ok(()))? {
             self.pcm_ac3_exclusions.observe(&decision);
         }
-        for decision in self.output_timing_truehd_queue.finish_decisions(|_| Ok())? {
+        for decision in self.output_timing_truehd_queue.finish_decisions(|_| Ok(()))? {
             self.observe_decoder_duplicate_decision(&decision);
         }
         let trimmed_truehd_count = self.item_captures.iter()
@@ -1632,15 +1632,15 @@ fn evaluate_matcher_boundary(
 ) -> Result<Vec<MatcherFrameDecision>> {
     let mut queue = BoundaryFrameQueue::new_with_strategy(outgoing.codec, FrameMatchingStrategy::Pcm);
     queue.push(outgoing.clone(), |_| Ok(()))?;
-    let mut decisions = queue.push(incoming.clone(), |_| Ok())?;
+    let mut decisions = queue.push(incoming.clone(), |_| Ok(()))?;
     if outgoing.codec == StreamCodec::TrueHd {
         if let Some(next) = incoming_next {
-            decisions.extend(queue.push(next.clone(), |_| Ok())?);
+            decisions.extend(queue.push(next.clone(), |_| Ok(()))?);
         } else {
-            decisions.extend(queue.finish_decisions(|_| Ok())?);
+            decisions.extend(queue.finish_decisions(|_| Ok(()))?);
         }
     } else {
-        decisions.extend(queue.finish_decisions(|_| Ok())?);
+        decisions.extend(queue.finish_decisions(|_| Ok(()))?);
     }
     Ok(decisions.into_iter().map(|decision| {
         let source = if decision.source_offset == outgoing.source_offset
