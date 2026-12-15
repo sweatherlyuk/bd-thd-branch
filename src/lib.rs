@@ -427,6 +427,65 @@ fn derive_substream_repair_envelopes(
     Ok(envelopes)
 }
 
+/// Patch every restart header in one already-parsed access unit using accumulators
+/// calculated from the selected output stream's decoded PCM. All restart headers are
+/// rewritten, even when the stored value already matches, so dependent integrity
+/// fields are regenerated as part of the original output write.
+pub(crate) fn patch_truehd_access_unit(
+    au: &AccessUnit,
+    data: &mut [u8],
+    restart_accumulators: &[(usize, usize, u32)],
+) -> Result<usize> {
+    if restart_accumulators.is_empty() {
+        return Ok(0);
+    }
+    let locations = crate::truehd_repair::locate_restart_headers(data)
+        .context("scanning restart headers during streaming output repair")?;
+    let associated = associate_restart_headers(au, data, &locations)?;
+    let envelopes = if au.substream_directory.iter().any(|directory| directory.crc_present) {
+        derive_substream_repair_envelopes(au, data)?
+    } else {
+        Vec::new()
+    };
+    let mut reintegrated = 0usize;
+    for &(presentation, block_index, accumulator) in restart_accumulators {
+        let location = associated.iter()
+            .find(|(p, b, _)| *p == presentation && *b == block_index)
+            .map(|(_, _, location)| *location)
+            .ok_or_else(|| anyhow::anyhow!(
+                "no source offset for presentation {presentation}, block {block_index} during streaming output repair"
+            ))?;
+        if au.substream_directory[presentation].crc_present {
+            let envelope = envelopes.iter().find(|envelope| {
+                if envelope.presentation != presentation { return false; }
+                let protected_end = envelope.parity_bit.unwrap_or(envelope.end_bit);
+                location.header.start >= envelope.protected_data.start
+                    && location.restart_crc_bit + 8 <= protected_end
+            }).ok_or_else(|| anyhow::anyhow!(
+                "restart header is outside its derived substream envelope during streaming output repair"
+            ))?;
+            crate::truehd_repair::patch_restart_integrity(
+                data,
+                crate::truehd_repair::RestartIntegrityLayout {
+                    header: location.header,
+                    lossless_check_bit: location.lossless_check_bit,
+                    restart_crc_bit: location.restart_crc_bit,
+                    substream_data: envelope.protected_data,
+                    substream_parity_bit: envelope.parity_bit
+                        .context("CRC-present substream has no parity field")?,
+                    substream_crc_bit: envelope.crc_bit
+                        .context("CRC-present substream has no CRC field")?,
+                },
+                accumulator,
+            )?;
+            reintegrated = reintegrated.saturating_add(1);
+        } else {
+            crate::truehd_repair::patch_restart_header_lossless(data, location, accumulator)?;
+        }
+    }
+    Ok(reintegrated)
+}
+
 /// Repair restart-header lossless checks in an unpublished candidate elementary stream.
 /// The parser's block tree is cross-checked against the bit scanner, and substream
 /// boundaries are reconstructed from the access-unit end pointers and extra-data offset.
