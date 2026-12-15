@@ -2,7 +2,8 @@
 //! Strategy estimates are accumulated from the same live selector decisions.
 //!
 //! PCM matching compares decoded audio at PlayItem joins; the TrueHD output-timing
-//! strategy uses the native decoder's duplicate-time flag for every trimmed AU.
+//! strategy uses the native decoder's duplicate-time flag only at eligible joins,
+//! while preserving incoming major-sync AUs that carry decoder configuration.
 //! Retained compressed access units are copied unchanged; lossless-check repair
 //! and output validation run before the candidate elementary stream is published.
 
