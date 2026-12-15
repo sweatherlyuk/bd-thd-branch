@@ -212,7 +212,7 @@ impl TrueHdStreamProcessor {
         F: FnMut(TrueHdAccessUnit<'_>) -> Result<()>,
     {
         loop {
-            let frame = match self.extractor.next() {
+            let mut frame = match self.extractor.next() {
                 Some(Ok(frame)) => frame,
                 Some(Err(ExtractError::InsufficientData)) | None => break,
                 Some(Err(error)) => {
