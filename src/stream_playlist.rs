@@ -97,6 +97,10 @@ pub struct TrueHdRepairingFrameSink<W: PlaylistFrameSink> {
 }
 
 impl<W: PlaylistFrameSink> TrueHdRepairingFrameSink<W> {
+    pub fn into_inner(self) -> W {
+        self.inner
+    }
+
     pub fn new(
         inner: W,
         enabled: bool,
