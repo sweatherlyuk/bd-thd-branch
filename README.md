@@ -113,7 +113,7 @@ The selector scans consecutive AUs throughout the trimmed stream, including with
 
 This strategy is TrueHD-only. `process` always writes `playlist.thd`, regardless of `--audio-layout`, and does not generate AC-3 or interleaved output. It prints a warning before processing. `diagnose` reports per-AU decoder flag counts and actual exclusions alongside the separate PCM TrueHD and PCM AC-3 join results; AC-3 is not evaluated by the decoder-flag matcher.
 
-The strategy uses the decoder's duplicate-time flag to select AUs; retained compressed AU payloads and embedded timing fields are not retimed or rewritten by duplicate selection. Output integrity validation and lossless-check repair still run unless `--skip-output-file-validation` is explicitly supplied.
+The strategy uses the decoder's duplicate-time flag to select AUs; duplicate selection does not retime their embedded timing fields. By default, the selected TrueHD output is parsed and decoded in the same streaming write pass. The tool recalculates every restart-header lossless check from the decoded PCM state of the assembled output sequence, rewrites the lossless-check and restart-header CRC fields, and regenerates enclosing substream parity/CRC fields before writing each AU. It does not reread the completed THD file for a separate audit/repair pass. `--skip-output-file-validation` disables this in-stream parser/decoder/repair stage and writes the selected compressed AUs with their original embedded lossless-check and integrity values unchanged.
 
 ## AC-3 duplicate-removal strategy
 
