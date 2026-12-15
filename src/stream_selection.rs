@@ -655,6 +655,9 @@ impl BoundaryFrameQueue {
         // the missing n+1 evidence is treated as "not major-sync".
         if let Some((_, incoming)) = self.pending_truehd_pcm_boundary.as_ref() {
             if frame.play_item_index == incoming.play_item_index {
+                self.max_pending_frames = self.max_pending_frames.max(self.pending_frame_count() + 1);
+                ensure!(self.pending_frame_count() + 1 <= 3,
+                    "TrueHD PCM selector exceeded its three-AU boundary lookahead");
                 self.resolve_truehd_pcm_boundary(Some(&frame), &mut emit, &mut decisions)?;
                 self.pending = Some(frame);
                 self.record_pending_bound()?;
@@ -743,13 +746,15 @@ impl BoundaryFrameQueue {
         F: FnMut(StreamFrame) -> Result<()>,
     {
         let mut decisions = Vec::new();
-        if self.pending_truehd_pcm_boundary.is_some() {
+        let boundary_was_resolved = self.pending_truehd_pcm_boundary.is_some();
+        if boundary_was_resolved {
             self.resolve_truehd_pcm_boundary(None, &mut emit, &mut decisions)?;
         }
         if let Some(frame) = self.pending.take() {
-            let selection = decision(&frame, FrameDisposition::Kept, "logical_eof_no_incoming_boundary");
+            if !boundary_was_resolved {
+                decisions.push(decision(&frame, FrameDisposition::Kept, "logical_eof_no_incoming_boundary"));
+            }
             emit(frame)?;
-            decisions.push(selection);
         }
         Ok(decisions)
     }
