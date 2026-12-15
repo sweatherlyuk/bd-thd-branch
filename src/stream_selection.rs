@@ -502,9 +502,7 @@ pub struct BoundaryFrameQueue {
     strategy: FrameMatchingStrategy,
     current_play_item: Option<usize>,
     pending: Option<StreamFrame>,
-    pending_truehd_pcm_boundary: Option<(Option<StreamFrame>, StreamFrame)>,
-    /// Whether a TrueHD AU has a preceding AU in the trimmed stream.
-    has_predecessor: bool,
+    pending_truehd_boundary: Option<(Option<StreamFrame>, StreamFrame)>,
     max_pending_frames: usize,
     max_pending_payload_bytes: usize,
 }
@@ -517,19 +515,19 @@ impl BoundaryFrameQueue {
     pub fn new_with_strategy(codec: StreamCodec, strategy: FrameMatchingStrategy) -> Self {
         Self {
             codec, strategy, current_play_item: None, pending: None,
-            pending_truehd_pcm_boundary: None, has_predecessor: false,
+            pending_truehd_boundary: None,
             max_pending_frames: 0, max_pending_payload_bytes: 0,
         }
     }
 
     pub fn pending_frame_count(&self) -> usize {
         self.pending.as_ref().map_or(0, |_| 1)
-            + self.pending_truehd_pcm_boundary.as_ref().map_or(0, |_| 2)
+            + self.pending_truehd_boundary.as_ref().map_or(0, |_| 2)
     }
 
     pub fn pending_payload_bytes(&self) -> usize {
         self.pending.as_ref().map_or(0, |f| f.compressed_bytes.len())
-            + self.pending_truehd_pcm_boundary.as_ref().map_or(0, |(outgoing, incoming)| {
+            + self.pending_truehd_boundary.as_ref().map_or(0, |(outgoing, incoming)| {
                 outgoing.as_ref().map_or(0, |f| f.compressed_bytes.len())
                     + incoming.compressed_bytes.len()
             })
@@ -551,7 +549,7 @@ impl BoundaryFrameQueue {
         Ok(())
     }
 
-    fn resolve_truehd_pcm_boundary<F>(
+    fn resolve_truehd_boundary<F>(
         &mut self,
         incoming_next: Option<&StreamFrame>,
         emit: &mut F,
@@ -560,7 +558,7 @@ impl BoundaryFrameQueue {
     where
         F: FnMut(StreamFrame) -> Result<()>,
     {
-        let Some((outgoing, incoming)) = self.pending_truehd_pcm_boundary.take() else {
+        let Some((outgoing, incoming)) = self.pending_truehd_boundary.take() else {
             return Ok(());
         };
         let eligible = outgoing.as_ref().is_some_and(|outgoing| {
@@ -634,7 +632,7 @@ impl BoundaryFrameQueue {
         // second AU of the incoming PlayItem, its major-sync flag is the n+1
         // evidence required by the PCM policy. If a new PlayItem starts first,
         // the missing n+1 evidence is treated as "not major-sync".
-        if let Some((_, incoming)) = self.pending_truehd_pcm_boundary.as_ref() {
+        if let Some((_, incoming)) = self.pending_truehd_boundary.as_ref() {
             if frame.play_item_index == incoming.play_item_index {
                 self.max_pending_frames = self.max_pending_frames.max(self.pending_frame_count() + 1);
                 self.max_pending_payload_bytes = self.max_pending_payload_bytes.max(
@@ -642,7 +640,7 @@ impl BoundaryFrameQueue {
                 );
                 ensure!(self.pending_frame_count() + 1 <= 3,
                     "TrueHD PCM selector exceeded its three-AU boundary lookahead");
-                self.resolve_truehd_pcm_boundary(Some(&frame), &mut emit, &mut decisions)?;
+                self.resolve_truehd_boundary(Some(&frame), &mut emit, &mut decisions)?;
                 self.pending = Some(frame);
                 self.record_pending_bound()?;
                 return Ok(decisions);
@@ -650,7 +648,7 @@ impl BoundaryFrameQueue {
             ensure!(frame.play_item_index > incoming.play_item_index,
                 "streamed PlayItem order moved backwards from {} to {}",
                 incoming.play_item_index, frame.play_item_index);
-            self.resolve_truehd_pcm_boundary(None, &mut emit, &mut decisions)?;
+            self.resolve_truehd_boundary(None, &mut emit, &mut decisions)?;
         }
 
         match self.current_play_item {
@@ -677,7 +675,7 @@ impl BoundaryFrameQueue {
                     && eligible
                     && outgoing.is_some()
                 {
-                    self.pending_truehd_pcm_boundary = Some((outgoing, frame));
+                    self.pending_truehd_boundary = Some((outgoing, frame));
                     self.current_play_item = Some(incoming_item);
                     self.record_pending_bound()?;
                     return Ok(decisions);
@@ -728,9 +726,9 @@ impl BoundaryFrameQueue {
         F: FnMut(StreamFrame) -> Result<()>,
     {
         let mut decisions = Vec::new();
-        let boundary_was_resolved = self.pending_truehd_pcm_boundary.is_some();
+        let boundary_was_resolved = self.pending_truehd_boundary.is_some();
         if boundary_was_resolved {
-            self.resolve_truehd_pcm_boundary(None, &mut emit, &mut decisions)?;
+            self.resolve_truehd_boundary(None, &mut emit, &mut decisions)?;
         }
         if let Some(frame) = self.pending.take() {
             if !boundary_was_resolved {
