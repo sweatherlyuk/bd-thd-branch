@@ -617,6 +617,7 @@ struct PlaylistDiagnosticCapture {
     mpls_trimming_writer: Option<BufWriter<fs::File>>,
     last_truehd_match_frame: Option<StreamFrame>,
     last_ac3_match_frame: Option<StreamFrame>,
+    pending_truehd_match_boundary: Option<(StreamFrame, StreamFrame)>,
     frame_matching_boundaries: Vec<FrameMatchingBoundaryDiagnostic>,
     pcm_truehd_queue: BoundaryFrameQueue,
     pcm_ac3_queue: BoundaryFrameQueue,
@@ -714,6 +715,7 @@ impl PlaylistDiagnosticCapture {
             mpls_trimming_writer: None,
             last_truehd_match_frame: None,
             last_ac3_match_frame: None,
+            pending_truehd_match_boundary: None,
             frame_matching_boundaries: Vec::new(),
             pcm_truehd_queue: BoundaryFrameQueue::new_with_strategy(StreamCodec::TrueHd, FrameMatchingStrategy::Pcm),
             pcm_ac3_queue: BoundaryFrameQueue::new_with_strategy(StreamCodec::Ac3, FrameMatchingStrategy::Pcm),
@@ -1352,24 +1354,44 @@ impl PlaylistDiagnosticCapture {
     }
 
     fn observe_matcher_boundary(&mut self, frame: &StreamFrame) -> Result<()> {
+        let mut compact = frame.clone();
+        compact.compressed_bytes.clear();
+
+        // PCM TrueHD diagnostics need the second incoming AU as lookahead.
+        // Complete the previous join only when that AU arrives, or when a
+        // subsequent PlayItem begins and no second AU was available.
+        if let Some((outgoing, incoming)) = self.pending_truehd_match_boundary.take() {
+            let incoming_next = (frame.play_item_index == incoming.play_item_index)
+                .then_some(&compact);
+            let pcm = evaluate_matcher_boundary(&outgoing, &incoming, incoming_next)?;
+            self.frame_matching_boundaries.push(FrameMatchingBoundaryDiagnostic {
+                codec: "truehd".to_owned(),
+                outgoing_play_item_index: outgoing.play_item_index,
+                incoming_play_item_index: incoming.play_item_index,
+                pcm,
+            });
+        }
+
         let previous = match frame.codec {
             StreamCodec::TrueHd => self.last_truehd_match_frame.take(),
             StreamCodec::Ac3 => self.last_ac3_match_frame.take(),
         };
-        let mut compact = frame.clone();
-        compact.compressed_bytes.clear();
         if let Some(previous) = previous {
             if frame.play_item_index != previous.play_item_index {
                 ensure!(frame.play_item_index > previous.play_item_index,
                     "diagnostic frame-matching observer moved backwards from PlayItem {} to {}",
                     previous.play_item_index, frame.play_item_index);
-                let pcm = evaluate_matcher_boundary(&previous, &compact)?;
-                self.frame_matching_boundaries.push(FrameMatchingBoundaryDiagnostic {
-                    codec: if frame.codec == StreamCodec::TrueHd { "truehd" } else { "ac3" }.to_owned(),
-                    outgoing_play_item_index: previous.play_item_index,
-                    incoming_play_item_index: compact.play_item_index,
-                    pcm,
-                });
+                if frame.codec == StreamCodec::TrueHd {
+                    self.pending_truehd_match_boundary = Some((previous, compact.clone()));
+                } else {
+                    let pcm = evaluate_matcher_boundary(&previous, &compact, None)?;
+                    self.frame_matching_boundaries.push(FrameMatchingBoundaryDiagnostic {
+                        codec: "ac3".to_owned(),
+                        outgoing_play_item_index: previous.play_item_index,
+                        incoming_play_item_index: compact.play_item_index,
+                        pcm,
+                    });
+                }
             }
         }
         match frame.codec {
@@ -1457,13 +1479,22 @@ impl PlaylistDiagnosticCapture {
     }
 
     fn finish(&mut self) -> Result<()> {
-        if let Some(decision) = self.pcm_truehd_queue.finish(|_| Ok(()))? {
+        if let Some((outgoing, incoming)) = self.pending_truehd_match_boundary.take() {
+            let pcm = evaluate_matcher_boundary(&outgoing, &incoming, None)?;
+            self.frame_matching_boundaries.push(FrameMatchingBoundaryDiagnostic {
+                codec: "truehd".to_owned(),
+                outgoing_play_item_index: outgoing.play_item_index,
+                incoming_play_item_index: incoming.play_item_index,
+                pcm,
+            });
+        }
+        for decision in self.pcm_truehd_queue.finish_decisions(|_| Ok(()))? {
             self.pcm_truehd_exclusions.observe(&decision);
         }
-        if let Some(decision) = self.pcm_ac3_queue.finish(|_| Ok(()))? {
+        for decision in self.pcm_ac3_queue.finish_decisions(|_| Ok(()))? {
             self.pcm_ac3_exclusions.observe(&decision);
         }
-        if let Some(decision) = self.output_timing_truehd_queue.finish(|_| Ok(()))? {
+        for decision in self.output_timing_truehd_queue.finish_decisions(|_| Ok(()))? {
             self.observe_decoder_duplicate_decision(&decision);
         }
         let trimmed_truehd_count = self.item_captures.iter()
@@ -1597,13 +1628,19 @@ impl PlaylistDiagnosticCapture {
 fn evaluate_matcher_boundary(
     outgoing: &StreamFrame,
     incoming: &StreamFrame,
+    incoming_next: Option<&StreamFrame>,
 ) -> Result<Vec<MatcherFrameDecision>> {
     let mut queue = BoundaryFrameQueue::new_with_strategy(outgoing.codec, FrameMatchingStrategy::Pcm);
     queue.push(outgoing.clone(), |_| Ok(()))?;
     let mut decisions = queue.push(incoming.clone(), |_| Ok(()))?;
-    if decisions.len() == 1 {
-        decisions.push(queue.finish(|_| Ok(()))?
-            .context("boundary matcher did not retain its incoming frame")?);
+    if outgoing.codec == StreamCodec::TrueHd {
+        if let Some(next) = incoming_next {
+            decisions.extend(queue.push(next.clone(), |_| Ok(()))?);
+        } else {
+            decisions.extend(queue.finish_decisions(|_| Ok(()))?);
+        }
+    } else {
+        decisions.extend(queue.finish_decisions(|_| Ok(()))?);
     }
     Ok(decisions.into_iter().map(|decision| {
         let source = if decision.source_offset == outgoing.source_offset
@@ -1786,9 +1823,10 @@ mod playlist_diagnostic_capture_tests {
         outgoing.truehd_effective_output_timing_16 = Some(100);
         incoming.truehd_effective_output_timing_16 = Some(102);
 
-        let pcm_result = evaluate_matcher_boundary(&outgoing, &incoming).unwrap();
-        assert_eq!(pcm_result[0].disposition, "dropped");
-        assert_eq!(pcm_result[0].reason, "dropped_outgoing_pcm_duplicate");
+        let pcm_result = evaluate_matcher_boundary(&outgoing, &incoming, None).unwrap();
+        assert_eq!(pcm_result[0].disposition, "kept");
+        assert_eq!(pcm_result[1].disposition, "dropped");
+        assert_eq!(pcm_result[1].reason, "dropped_incoming_pcm_duplicate");
         assert_eq!(pcm_result[0].truehd_decoder_duplicate, Some(false));
         assert_eq!(pcm_result[1].truehd_decoder_duplicate, Some(true));
         assert_eq!(pcm_result[0].effective_output_timing_16, Some(100));
@@ -1798,7 +1836,7 @@ mod playlist_diagnostic_capture_tests {
         let mut ac3_incoming = incoming.clone();
         ac3_outgoing.codec = StreamCodec::Ac3;
         ac3_incoming.codec = StreamCodec::Ac3;
-        let ac3_result = evaluate_matcher_boundary(&ac3_outgoing, &ac3_incoming).unwrap();
+        let ac3_result = evaluate_matcher_boundary(&ac3_outgoing, &ac3_incoming, None).unwrap();
         assert_eq!(ac3_result[0].disposition, "dropped");
         assert_eq!(ac3_result[0].reason, "dropped_outgoing_pcm_duplicate");
     }
