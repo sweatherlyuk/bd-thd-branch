@@ -101,6 +101,22 @@ pub fn crc8_bits(data: &[u8], range: BitRange, initial: u8, polynomial: u8) -> R
     Ok(crc)
 }
 
+
+/// Calculate the MLP/TrueHD substream checksum used by FFmpeg.
+///
+/// This is not a conventional CRC over the complete byte range: the CRC-8
+/// (polynomial 0x63, initial value 0x3c) covers all but the final byte, which
+/// is XORed into the result separately.
+pub fn mlp_checksum8(data: &[u8], range: BitRange) -> Result<u8> {
+    ensure!(range.start % 8 == 0 && range.len % 8 == 0,
+        "MLP checksum range must be byte aligned");
+    ensure!(range.len >= 8, "MLP checksum range must include a final byte");
+    ensure!(range.end()? <= data.len() * 8, "MLP checksum range outside buffer");
+    let final_byte = read_bits(data, range.end()? - 8, 8)? as u8;
+    let crc_range = BitRange { start: range.start, len: range.len - 8 };
+    Ok(crc8_bits(data, crc_range, 0x3c, 0x63)? ^ final_byte)
+}
+
 pub fn substream_parity(data: &[u8], range: BitRange) -> Result<u8> {
     ensure!(range.start % 8 == 0 && range.len % 8 == 0, "substream parity range must be byte aligned");
     ensure!(range.end()? <= data.len() * 8, "parity range outside buffer");
@@ -151,7 +167,7 @@ fn patch_restart_integrity_inner(
 
     let parity = substream_parity(data, layout.substream_data)?;
     write_bits(data, layout.substream_parity_bit, 8, u64::from(parity))?;
-    let substream_crc = crc8_bits(data, layout.substream_data, 0xa2, 0x63)?;
+    let substream_crc = mlp_checksum8(data, layout.substream_data)?;
     write_bits(data, layout.substream_crc_bit, 8, u64::from(substream_crc))?;
     Ok(())
 }
@@ -190,6 +206,20 @@ mod tests {
         assert_eq!(crc8_bits(&[0], BitRange { start: 0, len: 0 }, 0xa2, 0x63).unwrap(), 0xa2);
     }
 
+
+    #[test]
+    fn mlp_checksum8_matches_ffmpeg_reference_vector() {
+        let data = [0x12, 0x34, 0x56];
+        assert_eq!(
+            mlp_checksum8(&data, BitRange { start: 0, len: 24 }).unwrap(),
+            0x2c,
+        );
+        assert_ne!(
+            mlp_checksum8(&data, BitRange { start: 0, len: 24 }).unwrap(),
+            crc8_bits(&data, BitRange { start: 0, len: 24 }, 0xa2, 0x63).unwrap(),
+        );
+    }
+
     #[test]
     fn patches_lossless_check_and_all_enclosing_integrity_fields() {
         let mut data = [0u8; 6];
@@ -208,7 +238,7 @@ mod tests {
         assert_eq!(read_bits(&data, 32, 8).unwrap(),
             u64::from(substream_parity(&data, layout.substream_data).unwrap()));
         assert_eq!(read_bits(&data, 40, 8).unwrap(),
-            u64::from(crc8_bits(&data, layout.substream_data, 0xa2, 0x63).unwrap()));
+            u64::from(mlp_checksum8(&data, layout.substream_data).unwrap()));
     }
 
     #[test]
