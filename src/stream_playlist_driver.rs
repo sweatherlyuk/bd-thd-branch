@@ -285,7 +285,7 @@ impl PlaylistStreamPlan {
         let mut truehd_writer_report = truehd_writer.finish()?;
         attach_truehd_repair_report(&mut truehd_writer_report, &repair_report);
         let ac3_writer_report = ac3_writer.finish()?;
-        let truehd_sinks = truehd_writer.into_inner()?;
+        let truehd_sinks = truehd_writer.into_inner()?.into_inner();
         let ac3_sinks = ac3_writer.into_inner()?;
         let (truehd_output, truehd_merge_sink) = truehd_sinks.into_parts();
         let (ac3_output, ac3_merge_sink) = ac3_sinks.into_parts();
@@ -418,7 +418,7 @@ impl PlaylistStreamPlan {
             ).context("processing playlist-wide segmented audio/video stream")?;
         let mut truehd_writer_report = truehd_writer.finish()?;
         attach_truehd_repair_report(&mut truehd_writer_report, &repair_report);
-        let truehd_output = truehd_writer.into_inner()?;
+        let truehd_output = truehd_writer.into_inner()?.into_inner();
         let ac3_writer_report = ac3_writer.finish()?;
         let ac3_output = ac3_writer.into_inner()?;
         Ok(PlaylistStreamRunOutput {
@@ -459,7 +459,7 @@ impl PlaylistStreamPlan {
         let mut truehd_writer_report = truehd_writer.finish()?;
         attach_truehd_repair_report(&mut truehd_writer_report, &repair_report);
         let ac3_writer_report = ac3_writer.finish()?;
-        let truehd_sinks = truehd_writer.into_inner()?;
+        let truehd_sinks = truehd_writer.into_inner()?.into_inner();
         let ac3_sinks = ac3_writer.into_inner()?;
         let (truehd_output, truehd_merge_sink) = truehd_sinks.into_parts();
         let (ac3_output, ac3_merge_sink) = ac3_sinks.into_parts();
