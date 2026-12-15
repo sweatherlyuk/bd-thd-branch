@@ -2,8 +2,8 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 use bd_thd_branch::{
-    build_playlist_candidates_with_strategy,
     build_playlist_timing_diagnostics_with_strategy_and_boundary_captures,
+    build_playlist_candidates_with_strategy_and_video,
     extract_truehd_fragment,
     FrameMatchingStrategy,
 };
@@ -33,6 +33,9 @@ enum Command {
             help="PCM matching at PlayItem joins, native TrueHD decoder duplicate-time flags, or no duplicate matching"
         )]
         frame_matching: String,
+        /// Extract a valid playlist video elementary stream, retaining complete GOP preroll/postroll.
+        #[arg(long)]
+        extract_video: bool,
         /// Skip final TrueHD parser/decoder validation and lossless-check repair.
         /// By default validation runs and safely repairable lossless checks are fixed.
         #[arg(long)]
@@ -169,17 +172,63 @@ fn main(){ if let Err(error)=run(){ eprintln!("error: {error:#}"); std::process:
 
 fn run()->Result<()> {
     match Cli::parse().command {
-        Command::Process{disc_root,playlist,output_dir,audio_layout,frame_matching,skip_output_file_validation}=>{
+        Command::Process{disc_root,playlist,output_dir,audio_layout,frame_matching,extract_video,skip_output_file_validation}=>{
             let playlist=resolve_playlist_argument(&disc_root,&playlist);
             let strategy=parse_frame_matching_strategy(&frame_matching);
             println!("Frame matching strategy:  {}",frame_matching_label(strategy));
             if strategy == FrameMatchingStrategy::OutputTiming {
                 println!("WARNING: output-timing matching uses native decoder duplicate-time flags across the trimmed TrueHD stream and produces a TrueHD-only elementary stream. The first trimmed AU is retained; --audio-layout is ignored and no AC-3 or interleaved output will be generated.");
             }
-            let report=build_playlist_candidates_with_strategy(
-                &disc_root,&playlist,&output_dir,&audio_layout,skip_output_file_validation,strategy,
+            let report=build_playlist_candidates_with_strategy_and_video(
+                &disc_root,&playlist,&output_dir,&audio_layout,skip_output_file_validation,strategy,extract_video,
             ).with_context(||format!("processing playlist {}",playlist.display()))?;
+            let video_extraction = report.video_extraction.as_ref();
             println!("Playlist:  {}",playlist.display());
+            if let Some(video) = &video_extraction {
+                println!("Video output: {} ({} bytes, {} elementary-stream codec)", video.output_path, video.output_bytes, video.codec);
+                let total_frames: usize = video.play_items.iter()
+                    .map(|item| item.copied_access_unit_count).sum();
+                let cadence = video.play_items.first()
+                    .and_then(|item| item.frame_duration_90khz_subticks)
+                    .filter(|duration| video.play_items.iter().all(|item|
+                        item.frame_duration_90khz_subticks == Some(*duration)));
+                let leading_frames = video.play_items.first().and_then(|item| item.preroll_frames);
+                let trailing_frames = video.play_items.last().and_then(|item| item.postroll_frames);
+                if let (Some(frame_duration), Some(leading), Some(trailing)) =
+                    (cadence, leading_frames, trailing_frames)
+                {
+                    let in_subticks = i64::try_from(i128::from(frame_duration) * leading as i128).ok();
+                    let visible_frames = total_frames.saturating_sub(trailing);
+                    let out_subticks = i64::try_from(i128::from(frame_duration) * visible_frames as i128).ok();
+                    println!("Video presentation window (first retained frame = PTS 0): IN {} / OUT {}",
+                        format_stream_length(in_subticks), format_stream_length(out_subticks));
+                    println!("  Retained outside window: {} leading frames; {} trailing frames",
+                        format_count(leading), format_count(trailing));
+                    if video.play_items.len() > 1 {
+                        let mut any_boundary_frames = false;
+                        for pair in video.play_items.windows(2) {
+                            if let (Some(postroll), Some(preroll)) =
+                                (pair[0].postroll_frames, pair[1].preroll_frames)
+                            {
+                                let count = postroll + preroll;
+                                if count > 0 {
+                                    any_boundary_frames = true;
+                                    println!("  Internal boundary {} -> {}: {} retained frames outside both PlayItem windows",
+                                        pair[0].play_item_index, pair[1].play_item_index, format_count(count));
+                                }
+                            }
+                        }
+                        if !any_boundary_frames {
+                            println!("  Internal boundaries: no retained frames wholly outside both adjacent PlayItem windows");
+                        }
+                    }
+                    println!("  Timestamp basis: confirmed fixed cadence of complete frames; times are relative to the first retained frame.");
+                } else {
+                    println!("Video presentation window: unavailable (a single fixed cadence of complete frames could not be confirmed across every PlayItem).");
+                    println!("  Frame-level boundary counts and IN/OUT timestamps are not reported rather than assuming a frame duration.");
+                }
+                println!("  The elementary stream has no container timestamps; assign a continuous timestamp sequence starting at zero when muxing.");
+            }
             println!("PlayItems:  {}",report.disc_scan.play_item_count);
             println!("Audio layout:  {}",report.audio_layout);
             match strategy {
@@ -500,6 +549,10 @@ mod tests {
     #[test] fn validation_is_enabled_by_default(){
         let c=Cli::try_parse_from(["bd-thd-branch","process","/disc","00800","--output-dir","out","--audio-layout","separate","--frame-matching","pcm"]).unwrap();
         match c.command {Command::Process{skip_output_file_validation,..}=>assert!(!skip_output_file_validation),_=>panic!()}
+    }
+    #[test] fn extract_video_is_an_optional_process_flag(){
+        let c=Cli::try_parse_from(["bd-thd-branch","process","/disc","00800","--output-dir","out","--audio-layout","separate","--frame-matching","none","--extract-video"]).unwrap();
+        match c.command {Command::Process{extract_video,..}=>assert!(extract_video),_=>panic!()}
     }
     #[test] fn validation_skip_is_explicit(){
         let c=Cli::try_parse_from(["bd-thd-branch","process","/disc","00800","--output-dir","out","--audio-layout","both","--frame-matching","pcm","--skip-output-file-validation"]).unwrap();

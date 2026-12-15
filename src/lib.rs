@@ -22,6 +22,7 @@ pub mod assemble;
 pub mod playlist_build;
 pub mod mkv_timecodes;
 pub mod video_timing;
+pub mod video_extract;
 pub mod av_timing;
 pub mod native_video;
 pub mod video_stream;
@@ -61,7 +62,8 @@ pub mod truehd_stream;
 pub use truehd_stream::{TrueHdAccessUnit, TrueHdStreamProcessor, TrueHdStreamSummary};
 pub use segmented_reader::{SegmentedReader, SegmentedSource, SegmentBoundary};
 pub use fragment_extract::{extract_truehd_fragment, FragmentExtractionReport};
-pub use playlist_build::{build_playlist_candidates, build_playlist_candidates_with_strategy, build_playlist_timing_diagnostics, build_playlist_timing_diagnostics_with_options, build_playlist_timing_diagnostics_with_report_options, build_playlist_timing_diagnostics_with_decoder_validation, build_playlist_timing_diagnostics_with_boundary_capture, build_playlist_timing_diagnostics_with_boundary_captures, build_playlist_timing_diagnostics_with_strategy_and_boundary_captures, BuiltPlayItemReport, FrameProvenanceSummary, PusiPrefixPlayItemDiagnostic, PlaylistBuildReport, PlaylistTimingReport};
+pub use video_extract::{extract_playlist_video, VideoExtractionReport, VideoPlayItemExtraction};
+pub use playlist_build::{build_playlist_candidates, build_playlist_candidates_with_strategy, build_playlist_candidates_with_strategy_and_video, build_playlist_timing_diagnostics, build_playlist_timing_diagnostics_with_options, build_playlist_timing_diagnostics_with_report_options, build_playlist_timing_diagnostics_with_decoder_validation, build_playlist_timing_diagnostics_with_boundary_capture, build_playlist_timing_diagnostics_with_boundary_captures, build_playlist_timing_diagnostics_with_strategy_and_boundary_captures, BuiltPlayItemReport, FrameProvenanceSummary, PusiPrefixPlayItemDiagnostic, PlaylistBuildReport, PlaylistTimingReport};
 pub use assemble::{
     assemble_interleaved_track, assemble_interleaved_track_to_writer, assemble_selected_track, assemble_selected_track_to_writer, AssembledInterleavedTrack,
     AssembledTrack, AssembledTrackReport, InterleavedTrackReport,
