@@ -506,6 +506,7 @@ pub struct BoundaryFrameQueue {
     /// Whether a TrueHD AU has a preceding AU in the trimmed stream.
     has_predecessor: bool,
     max_pending_frames: usize,
+    max_pending_payload_bytes: usize,
 }
 
 impl BoundaryFrameQueue {
@@ -517,7 +518,7 @@ impl BoundaryFrameQueue {
         Self {
             codec, strategy, current_play_item: None, pending: None,
             pending_truehd_pcm_boundary: None, has_predecessor: false,
-            max_pending_frames: 0,
+            max_pending_frames: 0, max_pending_payload_bytes: 0,
         }
     }
 
@@ -538,8 +539,13 @@ impl BoundaryFrameQueue {
         self.max_pending_frames
     }
 
+    pub fn max_pending_payload_bytes_observed(&self) -> usize {
+        self.max_pending_payload_bytes
+    }
+
     fn record_pending_bound(&mut self) -> Result<()> {
         self.max_pending_frames = self.max_pending_frames.max(self.pending_frame_count());
+        self.max_pending_payload_bytes = self.max_pending_payload_bytes.max(self.pending_payload_bytes());
         ensure!(self.pending_frame_count() <= 3,
             "boundary selector exceeded its three-AU lookahead bound");
         Ok(())
@@ -656,6 +662,9 @@ impl BoundaryFrameQueue {
         if let Some((_, incoming)) = self.pending_truehd_pcm_boundary.as_ref() {
             if frame.play_item_index == incoming.play_item_index {
                 self.max_pending_frames = self.max_pending_frames.max(self.pending_frame_count() + 1);
+                self.max_pending_payload_bytes = self.max_pending_payload_bytes.max(
+                    self.pending_payload_bytes().saturating_add(frame.compressed_bytes.len())
+                );
                 ensure!(self.pending_frame_count() + 1 <= 3,
                     "TrueHD PCM selector exceeded its three-AU boundary lookahead");
                 self.resolve_truehd_pcm_boundary(Some(&frame), &mut emit, &mut decisions)?;
