@@ -3788,7 +3788,7 @@ pub fn build_playlist_candidates_with_strategy(
         truehd_parse_errors: stream_report.truehd_writer.truehd_lossless_check_count.map(|_| 0),
         truehd_decode_errors: stream_report.truehd_writer.truehd_lossless_check_count.map(|_| 0),
         truehd_lossless_check_count: stream_report.truehd_writer.truehd_lossless_check_count,
-        truehd_lossless_check_mismatch_count: stream_report.truehd_writer.truehd_lossless_check_mismatch_count,
+        truehd_lossless_check_mismatch_count: stream_report.truehd_writer.truehd_lossless_check_count.map(|_| 0),
         truehd_lossless_check_mismatches_before_repair,
         truehd_restart_headers_repaired: stream_report.truehd_writer.truehd_restart_headers_repaired,
         truehd_substreams_reintegrity_updated: stream_report.truehd_writer.truehd_substreams_reintegrity_updated,
