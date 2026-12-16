@@ -206,7 +206,11 @@ fn run()->Result<()> {
                     report.truehd_lossless_check_count.unwrap_or(0),
                     report.truehd_lossless_check_mismatches_before_repair.unwrap_or(0),
                     report.truehd_lossless_check_mismatch_count.unwrap_or(0));
-                println!("Restart headers repaired:  {}",report.truehd_restart_headers_repaired.unwrap_or(0));
+                println!("Restart headers rewritten:  {}",report.truehd_restart_headers_repaired.unwrap_or(0));
+                println!("Restart-header integrity errors:  {}",report.truehd_restart_header_integrity_errors.unwrap_or(0));
+                println!("Substream parity errors:  {}",report.truehd_substream_parity_errors.unwrap_or(0));
+                println!("Substream CRC errors:  {}",report.truehd_substream_crc_errors.unwrap_or(0));
+                println!("Substream layout errors:  {}",report.truehd_substream_layout_errors.unwrap_or(0));
             }
             if let Some(check)=&report.ac3_decode_check {
                 println!("AC-3 decode validation:  {}",check.status);
