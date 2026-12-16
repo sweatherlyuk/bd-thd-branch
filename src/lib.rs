@@ -2010,6 +2010,50 @@ mod lossless_audit_tests {
         assert_eq!(report.parse_errors, 0);
         assert_eq!(report.decode_errors, 0);
         assert_eq!(report.lossless_check_mismatch_count, 0);
+        assert_eq!(report.restart_header_integrity_errors, 0);
+        assert_eq!(report.substream_parity_errors, 0);
+        assert_eq!(report.substream_crc_errors, 0);
+        assert_eq!(report.substream_layout_errors, 0);
+    }
+
+    #[test]
+    fn readback_validator_detects_corrupt_truehd_integrity_fields() {
+        let clean = truehd::process::EXAMPLE_DATA.to_vec();
+        let mut extractor = Extractor::default();
+        extractor.push_bytes(&clean);
+        let frame = extractor.next().expect("fixture contains an access unit").unwrap();
+        let mut parser = Parser::default();
+        let au = parser.parse_recovering(&frame).expect("fixture access unit parses");
+        let locations = crate::truehd_repair::locate_restart_headers(&frame.data).unwrap();
+        let location = *locations.first().expect("fixture contains a restart header");
+        let envelopes = derive_substream_repair_envelopes(&au, &frame.data).unwrap();
+        let envelope = envelopes.iter()
+            .find(|item| item.parity_bit.is_some() && item.crc_bit.is_some())
+            .expect("fixture contains a CRC-protected substream");
+        let base = frame.offset as usize;
+        let parity_offset = base + envelope.parity_bit.unwrap() / 8;
+        let crc_offset = base + envelope.crc_bit.unwrap() / 8;
+        let restart_crc_offset = base + location.restart_crc_bit / 8;
+
+        for (offset, expected) in [
+            (parity_offset, "parity"),
+            (crc_offset, "crc"),
+            (restart_crc_offset, "restart"),
+        ] {
+            let mut damaged = clean.clone();
+            damaged[offset] ^= 1;
+            let mut validator = TrueHdStreamValidator::new_all_presentations().unwrap();
+            validator.push_bytes(&damaged).unwrap();
+            let report = validator.finish();
+            match expected {
+                "parity" => assert!(report.substream_parity_errors > 0),
+                "crc" => assert!(report.substream_crc_errors > 0),
+                "restart" => assert!(
+                    report.restart_header_integrity_errors > 0 || report.parse_errors > 0
+                ),
+                _ => unreachable!(),
+            }
+        }
     }
 
     #[test]
