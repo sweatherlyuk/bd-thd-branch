@@ -75,7 +75,7 @@ pub use clpi::{discover_truehd_pids, parse_clpi, truehd_pids, ClpiInfo, ClpiProg
 pub use clpi_cpi::{parse_cpi, AccessPoint, CpiInfo, EpCoarseEntry, EpFineEntry, EpMap};
 pub use mpls_stn::PlaylistStream;
 pub use disc_scan::{scan_disc_folder, DiscScanReport, DiscPlayItemReport};
-pub use truehd_repair::{accumulate_decoded_pcm, accumulate_lossless_samples, crc8_bits, fold_lossless_accumulator, locate_restart_headers, patch_restart_header_lossless, patch_restart_integrity, verify_restart_integrity, RestartHeaderLocation as TrueHdRestartHeaderLocation, RestartIntegrityReport as TrueHdRestartIntegrityReport, read_bits as read_truehd_bits, substream_parity, write_bits as write_truehd_bits, BitRange as TrueHdBitRange, LosslessSample as TrueHdLosslessSample, RestartIntegrityLayout as TrueHdRestartIntegrityLayout};
+pub use truehd_repair::{accumulate_decoded_pcm, accumulate_lossless_samples, crc8_bits, fold_lossless_accumulator, locate_restart_headers, patch_restart_header_lossless, patch_restart_integrity, verify_restart_integrity, substream_crc8, RestartHeaderLocation as TrueHdRestartHeaderLocation, RestartIntegrityReport as TrueHdRestartIntegrityReport, read_bits as read_truehd_bits, substream_parity, write_bits as write_truehd_bits, BitRange as TrueHdBitRange, LosslessSample as TrueHdLosslessSample, RestartIntegrityLayout as TrueHdRestartIntegrityLayout};
 
 pub const MPLS_TIMEBASE: u64 = 45_000;
 
@@ -774,8 +774,8 @@ impl TrueHdStreamValidator {
                                         }
                                         let stored_crc = crate::truehd_repair::read_bits(
                                             &frame.data, crc_bit, 8);
-                                        let calculated_crc = crate::truehd_repair::crc8_bits(
-                                            &frame.data, envelope.protected_data, 0xa2, 0x63);
+                                        let calculated_crc = crate::truehd_repair::substream_crc8(
+                                            &frame.data, envelope.protected_data);
                                         match (stored_crc, calculated_crc) {
                                             (Ok(stored), Ok(calculated)) if stored != u64::from(calculated) => {
                                                 self.substream_crc_errors =
@@ -2062,7 +2062,7 @@ mod lossless_audit_tests {
         let protected = crate::truehd_repair::BitRange { start: 0, len: 32 };
         let parity = crate::truehd_repair::substream_parity(&data, protected).unwrap();
         crate::truehd_repair::write_bits(&mut data, 32, 8, u64::from(parity)).unwrap();
-        let crc = crate::truehd_repair::crc8_bits(&data, protected, 0xa2, 0x63).unwrap();
+        let crc = crate::truehd_repair::substream_crc8(&data, protected).unwrap();
         crate::truehd_repair::write_bits(&mut data, 40, 8, u64::from(crc)).unwrap();
 
         let mut au = AccessUnit::default();
