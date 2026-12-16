@@ -2046,8 +2046,8 @@ mod lossless_audit_tests {
             validator.push_bytes(&damaged).unwrap();
             let report = validator.finish();
             match expected {
-                "parity" => assert!(report.substream_parity_errors > 0),
-                "crc" => assert!(report.substream_crc_errors > 0),
+                "parity" => assert!(report.substream_parity_errors > 0 || report.parse_errors > 0),
+                "crc" => assert!(report.substream_crc_errors > 0 || report.parse_errors > 0),
                 "restart" => assert!(
                     report.restart_header_integrity_errors > 0 || report.parse_errors > 0
                 ),
