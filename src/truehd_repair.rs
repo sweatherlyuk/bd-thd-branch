@@ -40,7 +40,7 @@ pub fn fold_lossless_accumulator(mut value: u32) -> u8 {
 pub fn accumulate_lossless_samples(accumulator: &mut u32, samples: &[LosslessSample]) {
     for sample in samples {
         let value = (sample.value as u32) & 0x00ff_ffff;
-        *accumulator ^= value.wrapping_shl((sample.matrix_channel & 7) as u32);
+        *accumulator ^= value.wrapping_shl(sample.matrix_channel as u32);
     }
 }
 
@@ -174,6 +174,69 @@ mod tests {
             LosslessSample { value: -1, matrix_channel: 1 },
         ]);
         assert_eq!(acc, 0x123456 ^ 0x01fffffe);
+    }
+
+    #[test]
+    fn accumulates_matrix_channels_above_seven_using_full_shift() {
+        let mut accumulator = 0;
+        accumulate_lossless_samples(&mut accumulator, &[
+            LosslessSample { value: 0x123456, matrix_channel: 13 },
+        ]);
+        assert_eq!(accumulator, 0x123456u32.wrapping_shl(13));
+    }
+
+    #[test]
+    fn decoded_pcm_accumulator_matches_ffmpeg_pack_output_mapping() {
+        // The restart-header list maps matrix channel -> output channel. FFmpeg
+        // stores its inverse and then walks output channels while XORing by the
+        // original matrix-channel index. This deliberately uses a non-self-
+        // inverse permutation and matrix channels above seven.
+        let mut matrix_to_output = [0u8; 16];
+        for (index, channel) in matrix_to_output.iter_mut().enumerate() {
+            *channel = index as u8;
+        }
+        matrix_to_output[0] = 2;
+        matrix_to_output[1] = 0;
+        matrix_to_output[2] = 1;
+
+        let matrix_pcm = [
+            [0x123456, 0x234567, 0x345678, 0, 0, 0, 0, 0,
+             0x456789, 0, 0, 0, 0, 0x56789a, 0, 0],
+            [0x654321, 0x543210, 0x432109, 0, 0, 0, 0, 0,
+             0x321098, 0, 0, 0, 0, 0x210987, 0, 0],
+        ];
+        let mut output_pcm = [[0i32; 16]; 2];
+        for (sample_index, matrix_row) in matrix_pcm.iter().enumerate() {
+            for matrix_channel in 0..=13 {
+                output_pcm[sample_index][matrix_to_output[matrix_channel] as usize] =
+                    matrix_row[matrix_channel];
+            }
+        }
+
+        // Literal reference for FFmpeg 5.1.9 ff_mlp_pack_output(): ch_assign
+        // is output-channel -> matrix-channel, and the shift uses mat_ch.
+        let mut ffmpeg_ch_assign = [0u8; 16];
+        for matrix_channel in 0..=13 {
+            ffmpeg_ch_assign[matrix_to_output[matrix_channel] as usize] =
+                matrix_channel as u8;
+        }
+        let mut ffmpeg_accumulator = 0u32;
+        for sample in &output_pcm {
+            for output_channel in 0..=13 {
+                let matrix_channel = ffmpeg_ch_assign[output_channel] as u32;
+                let value = (sample[output_channel] as u32) & 0x00ff_ffff;
+                ffmpeg_accumulator ^= value.wrapping_shl(matrix_channel);
+            }
+        }
+
+        let mut repair_accumulator = 0u32;
+        accumulate_decoded_pcm(
+            &mut repair_accumulator,
+            &output_pcm,
+            &matrix_to_output,
+            13,
+        ).unwrap();
+        assert_eq!(repair_accumulator, ffmpeg_accumulator);
     }
 
     #[test]
@@ -572,7 +635,7 @@ pub fn accumulate_decoded_pcm(
         for matrix_channel in 0..=max_matrix_channel as usize {
             let output_channel = channel_assignment[matrix_channel] as usize;
             let value = (sample[output_channel] as u32) & 0x00ff_ffff;
-            *accumulator ^= value.wrapping_shl((matrix_channel & 7) as u32);
+            *accumulator ^= value.wrapping_shl(matrix_channel as u32);
         }
     }
     Ok(())
