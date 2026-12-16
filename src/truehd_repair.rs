@@ -160,6 +160,69 @@ fn patch_restart_integrity_inner(
 mod tests {
     use super::*;
 
+    fn ffmpeg_crc8_update(mut crc: u8, byte: u8, polynomial: u8) -> u8 {
+        crc ^= byte;
+        for _ in 0..8 {
+            let top = crc & 0x80;
+            crc <<= 1;
+            if top != 0 {
+                crc ^= polynomial;
+            }
+        }
+        crc
+    }
+
+    // Literal bit/byte coverage from FFmpeg 5.1.9 ff_mlp_restart_checksum().
+    fn ffmpeg_restart_checksum(buf: &[u8], bit_size: usize) -> u8 {
+        let num_bytes = (bit_size + 2) / 8;
+        let mut crc = ffmpeg_crc8_update(0, buf[0] & 0x3f, 0x1d);
+        for byte in &buf[1..num_bytes - 1] {
+            crc = ffmpeg_crc8_update(crc, *byte, 0x1d);
+        }
+        crc ^= buf[num_bytes - 1];
+        let mut crc = u16::from(crc);
+        for index in 0..((bit_size + 2) & 7) {
+            crc <<= 1;
+            if crc & 0x100 != 0 {
+                crc ^= 0x11d;
+            }
+            crc ^= u16::from((buf[num_bytes] >> (7 - index)) & 1);
+        }
+        crc as u8
+    }
+
+    // Literal byte coverage from FFmpeg 5.1.9 ff_mlp_checksum8().
+    fn ffmpeg_substream_checksum(buf: &[u8]) -> u8 {
+        let mut crc = 0x3c;
+        for byte in &buf[..buf.len() - 1] {
+            crc = ffmpeg_crc8_update(crc, *byte, 0x63);
+        }
+        crc ^ buf[buf.len() - 1]
+    }
+
+    #[test]
+    fn restart_crc_matches_ffmpeg_5_1_9_non_aligned_coverage() {
+        let data: Vec<u8> = (0..24)
+            .map(|index| (index as u8).wrapping_mul(37).wrapping_add(0x5b))
+            .collect();
+        let bit_size = 137;
+        assert_eq!(
+            crc8_bits(&data, BitRange { start: 2, len: bit_size }, 0, 0x1d).unwrap(),
+            ffmpeg_restart_checksum(&data, bit_size),
+        );
+    }
+
+    #[test]
+    fn substream_crc_matches_ffmpeg_5_1_9_checksum8() {
+        let data: Vec<u8> = (0..29)
+            .map(|index| (index as u8).wrapping_mul(53).wrapping_add(0xa7))
+            .collect();
+        assert_eq!(
+            crc8_bits(&data, BitRange { start: 0, len: data.len() * 8 }, 0xa2, 0x63).unwrap(),
+            ffmpeg_substream_checksum(&data),
+        );
+    }
+
     #[test]
     fn folds_lossless_accumulator_to_eight_bits() {
         assert_eq!(fold_lossless_accumulator(0x1234_5678), 0x08);
