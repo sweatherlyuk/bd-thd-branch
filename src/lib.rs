@@ -761,31 +761,31 @@ impl TrueHdStreamValidator {
                                             &frame.data, parity_bit, 8);
                                         let calculated_parity = crate::truehd_repair::substream_parity(
                                             &frame.data, envelope.protected_data);
-                                        if stored_parity.ok() != calculated_parity.ok() {
-                                            self.substream_parity_errors =
-                                                self.substream_parity_errors.saturating_add(1);
-                                        } else if stored_parity.ok() != calculated_parity.ok() {
-                                            self.substream_parity_errors =
-                                                self.substream_parity_errors.saturating_add(1);
-                                        }
-                                        if stored_parity.ok().zip(calculated_parity.ok())
-                                            .is_some_and(|(stored, calculated)| stored != u64::from(calculated))
-                                        {
-                                            self.substream_parity_errors =
-                                                self.substream_parity_errors.saturating_add(1);
+                                        match (stored_parity, calculated_parity) {
+                                            (Ok(stored), Ok(calculated)) if stored != u64::from(calculated) => {
+                                                self.substream_parity_errors =
+                                                    self.substream_parity_errors.saturating_add(1);
+                                            }
+                                            (Err(_), _) | (_, Err(_)) => {
+                                                self.substream_parity_errors =
+                                                    self.substream_parity_errors.saturating_add(1);
+                                            }
+                                            _ => {}
                                         }
                                         let stored_crc = crate::truehd_repair::read_bits(
                                             &frame.data, crc_bit, 8);
                                         let calculated_crc = crate::truehd_repair::crc8_bits(
                                             &frame.data, envelope.protected_data, 0xa2, 0x63);
-                                        if stored_crc.ok().zip(calculated_crc.ok())
-                                            .is_some_and(|(stored, calculated)| stored != u64::from(calculated))
-                                        {
-                                            self.substream_crc_errors =
-                                                self.substream_crc_errors.saturating_add(1);
-                                        } else if stored_crc.is_err() || calculated_crc.is_err() {
-                                            self.substream_crc_errors =
-                                                self.substream_crc_errors.saturating_add(1);
+                                        match (stored_crc, calculated_crc) {
+                                            (Ok(stored), Ok(calculated)) if stored != u64::from(calculated) => {
+                                                self.substream_crc_errors =
+                                                    self.substream_crc_errors.saturating_add(1);
+                                            }
+                                            (Err(_), _) | (_, Err(_)) => {
+                                                self.substream_crc_errors =
+                                                    self.substream_crc_errors.saturating_add(1);
+                                            }
+                                            _ => {}
                                         }
                                     }
                                 }
