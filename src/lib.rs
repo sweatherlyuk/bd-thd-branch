@@ -641,6 +641,14 @@ pub struct TrueHdValidationSummary {
     pub invalid_branch_count: usize,
     pub lossless_check_count: usize,
     pub lossless_check_mismatch_count: usize,
+    /// Restart-header candidates that failed syntax/CRC association on readback.
+    pub restart_header_integrity_errors: usize,
+    /// Substream parity bytes that disagree with the protected substream data.
+    pub substream_parity_errors: usize,
+    /// Substream CRC bytes that disagree with the protected substream data.
+    pub substream_crc_errors: usize,
+    /// Substream envelopes that could not be reconstructed unambiguously.
+    pub substream_layout_errors: usize,
 }
 
 /// Incremental playlist validator. Keep one instance for the complete assembled
@@ -662,6 +670,10 @@ pub struct TrueHdStreamValidator {
     lossless_states: [LosslessAuditState; 4],
     lossless_check_count: usize,
     lossless_check_mismatch_count: usize,
+    restart_header_integrity_errors: usize,
+    substream_parity_errors: usize,
+    substream_crc_errors: usize,
+    substream_layout_errors: usize,
 }
 
 impl TrueHdStreamValidator {
@@ -689,6 +701,10 @@ impl TrueHdStreamValidator {
             lossless_states: std::array::from_fn(|_| LosslessAuditState::default()),
             lossless_check_count: 0,
             lossless_check_mismatch_count: 0,
+            restart_header_integrity_errors: 0,
+            substream_parity_errors: 0,
+            substream_crc_errors: 0,
+            substream_layout_errors: 0,
         })
     }
 
@@ -710,6 +726,76 @@ impl TrueHdStreamValidator {
             self.access_units += 1;
             match self.parser.parse_recovering(&frame) {
                 Some(au) => {
+                    // Audit the integrity bytes in the AU that was actually read back.
+                    // locate_restart_headers only returns candidates with a valid restart
+                    // CRC; the parsed syntax tree supplies the expected header count and
+                    // associate_restart_headers cross-checks their exact locations.
+                    let expected_restart_headers = au.substream_segment.iter()
+                        .map(|segment| segment.block.iter()
+                            .filter(|block| block.restart_header.is_some()).count())
+                        .sum::<usize>();
+                    match crate::truehd_repair::locate_restart_headers(&frame.data) {
+                        Ok(locations) if locations.len() == expected_restart_headers => {
+                            if associate_restart_headers(&au, &frame.data, &locations).is_err() {
+                                self.restart_header_integrity_errors =
+                                    self.restart_header_integrity_errors.saturating_add(1);
+                            }
+                        }
+                        Ok(locations) => {
+                            self.restart_header_integrity_errors = self.restart_header_integrity_errors
+                                .saturating_add(expected_restart_headers.abs_diff(locations.len()).max(1));
+                        }
+                        Err(_) => {
+                            self.restart_header_integrity_errors =
+                                self.restart_header_integrity_errors.saturating_add(1);
+                        }
+                    }
+                    if au.substream_directory.iter().any(|directory| directory.crc_present) {
+                        match derive_substream_repair_envelopes(&au, &frame.data) {
+                            Ok(envelopes) => {
+                                for envelope in envelopes {
+                                    if let (Some(parity_bit), Some(crc_bit)) =
+                                        (envelope.parity_bit, envelope.crc_bit)
+                                    {
+                                        let stored_parity = crate::truehd_repair::read_bits(
+                                            &frame.data, parity_bit, 8);
+                                        let calculated_parity = crate::truehd_repair::substream_parity(
+                                            &frame.data, envelope.protected_data);
+                                        if stored_parity.ok() != calculated_parity.ok() {
+                                            self.substream_parity_errors =
+                                                self.substream_parity_errors.saturating_add(1);
+                                        } else if stored_parity.ok() != calculated_parity.ok() {
+                                            self.substream_parity_errors =
+                                                self.substream_parity_errors.saturating_add(1);
+                                        }
+                                        if stored_parity.ok().zip(calculated_parity.ok())
+                                            .is_some_and(|(stored, calculated)| stored != u64::from(calculated))
+                                        {
+                                            self.substream_parity_errors =
+                                                self.substream_parity_errors.saturating_add(1);
+                                        }
+                                        let stored_crc = crate::truehd_repair::read_bits(
+                                            &frame.data, crc_bit, 8);
+                                        let calculated_crc = crate::truehd_repair::crc8_bits(
+                                            &frame.data, envelope.protected_data, 0xa2, 0x63);
+                                        if stored_crc.ok().zip(calculated_crc.ok())
+                                            .is_some_and(|(stored, calculated)| stored != u64::from(calculated))
+                                        {
+                                            self.substream_crc_errors =
+                                                self.substream_crc_errors.saturating_add(1);
+                                        } else if stored_crc.is_err() || calculated_crc.is_err() {
+                                            self.substream_crc_errors =
+                                                self.substream_crc_errors.saturating_add(1);
+                                        }
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                self.substream_layout_errors =
+                                    self.substream_layout_errors.saturating_add(1);
+                            }
+                        }
+                    }
                     let decoded = if let Some(presentation) = self.presentation {
                         self.decoder.decode_presentation(&au, presentation)
                             .map(|value| vec![(presentation, value)])
@@ -771,6 +857,10 @@ impl TrueHdStreamValidator {
             invalid_branch_count: branches.iter().filter(|branch| !branch.conditions.is_valid()).count(),
             lossless_check_count: self.lossless_check_count,
             lossless_check_mismatch_count: self.lossless_check_mismatch_count,
+            restart_header_integrity_errors: self.restart_header_integrity_errors,
+            substream_parity_errors: self.substream_parity_errors,
+            substream_crc_errors: self.substream_crc_errors,
+            substream_layout_errors: self.substream_layout_errors,
         }
     }
 }
