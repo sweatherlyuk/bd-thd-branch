@@ -101,6 +101,33 @@ pub fn crc8_bits(data: &[u8], range: BitRange, initial: u8, polynomial: u8) -> R
     Ok(crc)
 }
 
+/// Calculate FFmpeg's MLP/TrueHD substream checksum (mlp.c).
+/// FFmpeg runs CRC-8/0x63 with initial value 0x3c over every protected byte
+/// except the last, then XORs that final byte directly into the result.
+/// This is intentionally not the same as crc8_bits() over the whole range.
+pub fn substream_crc8(data: &[u8], range: BitRange) -> Result<u8> {
+    ensure!(range.start % 8 == 0 && range.len % 8 == 0,
+        "substream CRC range must be byte aligned");
+    let end = range.end()?;
+    ensure!(end <= data.len() * 8, "substream CRC range outside buffer");
+    ensure!(range.len >= 8, "substream CRC range must contain at least one byte");
+    let first = range.start / 8;
+    let last = end / 8;
+    let bytes = &data[first..last];
+    let mut crc = 0x3c;
+    for &byte in &bytes[..bytes.len() - 1] {
+        crc ^= byte;
+        for _ in 0..8 {
+            let top = crc & 0x80;
+            crc <<= 1;
+            if top != 0 {
+                crc ^= 0x63;
+            }
+        }
+    }
+    Ok(crc ^ bytes[bytes.len() - 1])
+}
+
 pub fn substream_parity(data: &[u8], range: BitRange) -> Result<u8> {
     ensure!(range.start % 8 == 0 && range.len % 8 == 0, "substream parity range must be byte aligned");
     ensure!(range.end()? <= data.len() * 8, "parity range outside buffer");
@@ -151,7 +178,7 @@ fn patch_restart_integrity_inner(
 
     let parity = substream_parity(data, layout.substream_data)?;
     write_bits(data, layout.substream_parity_bit, 8, u64::from(parity))?;
-    let substream_crc = crc8_bits(data, layout.substream_data, 0xa2, 0x63)?;
+    let substream_crc = substream_crc8(data, layout.substream_data)?;
     write_bits(data, layout.substream_crc_bit, 8, u64::from(substream_crc))?;
     Ok(())
 }
@@ -218,7 +245,7 @@ mod tests {
             .map(|index| (index as u8).wrapping_mul(53).wrapping_add(0xa7))
             .collect();
         assert_eq!(
-            crc8_bits(&data, BitRange { start: 0, len: data.len() * 8 }, 0xa2, 0x63).unwrap(),
+            substream_crc8(&data, BitRange { start: 0, len: data.len() * 8 }).unwrap(),
             ffmpeg_substream_checksum(&data),
         );
     }
@@ -335,7 +362,7 @@ mod tests {
         assert_eq!(read_bits(&data, 32, 8).unwrap(),
             u64::from(substream_parity(&data, layout.substream_data).unwrap()));
         assert_eq!(read_bits(&data, 40, 8).unwrap(),
-            u64::from(crc8_bits(&data, layout.substream_data, 0xa2, 0x63).unwrap()));
+            u64::from(substream_crc8(&data, layout.substream_data).unwrap()));
     }
 
     #[test]
