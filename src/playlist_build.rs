@@ -1825,7 +1825,7 @@ mod playlist_diagnostic_capture_tests {
         let pcm_result = evaluate_matcher_boundary(&outgoing, &incoming, None).unwrap();
         assert_eq!(pcm_result[0].disposition, "kept");
         assert_eq!(pcm_result[1].disposition, "dropped");
-        assert_eq!(pcm_result[1].reason, "dropped_incoming_pcm_duplicate");
+        assert_eq!(pcm_result[1].reason, "dropped_incoming_minor_sync_pcm_duplicate");
         assert_eq!(pcm_result[0].truehd_decoder_duplicate, Some(false));
         assert_eq!(pcm_result[1].truehd_decoder_duplicate, Some(true));
         assert_eq!(pcm_result[0].effective_output_timing_16, Some(100));
