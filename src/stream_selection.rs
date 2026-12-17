@@ -854,9 +854,11 @@ struct DropDecision {
 
 /// The sole TrueHD removal policy for both matching strategies. Both strategies
 /// operate only at eligible PlayItem joins. OutputTiming uses the decoder's
-/// duplicate-time flag; PCM uses decoded-sample equality. When a duplicate
-/// incoming AU is major-sync, retain it and drop the outgoing AU. When it is
-/// minor-sync, retain the outgoing AU and drop the incoming duplicate.
+/// duplicate-time flag; PCM uses decoded-sample equality. A parser-validated
+/// branch restart must be retained even when another major-sync AU follows:
+/// its branch advance is part of the incoming decoder-state transition. For
+/// other major-sync duplicates, PCM uses the following AU's sync state to
+/// choose which side to remove.
 fn truehd_drop_decision(
     strategy: FrameMatchingStrategy,
     outgoing: Option<&StreamFrame>,
@@ -902,7 +904,17 @@ fn truehd_drop_decision(
                     target: DropTarget::Incoming, reason: "dropped_incoming_pcm_duplicate",
                 },
                 (Some(_), Some(true)) => {
-                    if incoming_next.is_some_and(|next| next.major_sync == Some(true)) {
+                    // A valid parser-identified branch restart is not an ordinary
+                    // redundant major-sync AU. Dropping it would also discard the
+                    // branch advance needed to seed lossless state for the next AU.
+                    if incoming.parser_branch_valid == Some(true)
+                        && incoming.parser_branch_advance_samples.is_some()
+                    {
+                        DropDecision {
+                            target: DropTarget::Outgoing,
+                            reason: "dropped_outgoing_pcm_duplicate_before_valid_branch_restart",
+                        }
+                    } else if incoming_next.is_some_and(|next| next.major_sync == Some(true)) {
                         DropDecision { target: DropTarget::Incoming, reason: "dropped_incoming_pcm_duplicate_next_major_sync" }
                     } else {
                         DropDecision { target: DropTarget::Outgoing, reason: "dropped_outgoing_pcm_duplicate_next_not_major_sync" }
@@ -1208,6 +1220,50 @@ mod tests {
         assert_eq!(emitted, vec![0]);
         queue.finish(|f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
         assert_eq!(emitted, vec![0, 8]);
+    }
+
+    #[test]
+    fn truehd_pcm_preserves_valid_branch_restart_when_followed_by_major_sync() {
+        let mut queue = BoundaryFrameQueue::new(StreamCodec::TrueHd);
+        let mut emitted = Vec::new();
+        let outgoing = frame(StreamCodec::TrueHd, 72, 1_650_969_954, 10, Some(false), &[1.0, 2.0]);
+        queue.push(outgoing, |_| Ok(())).unwrap();
+
+        let mut incoming_branch = frame(
+            StreamCodec::TrueHd, 73, 1_650_973_046, 20, Some(true), &[1.0, 2.0],
+        );
+        incoming_branch.parser_branch_advance_samples = Some(1688);
+        incoming_branch.parser_branch_valid = Some(true);
+        assert!(queue.push(incoming_branch, |f| {
+            emitted.push(f.source_offset);
+            Ok(())
+        }).unwrap().is_empty());
+
+        // This is the captured next AU: also major-sync, but not a branch AU.
+        let incoming_next = frame(
+            StreamCodec::TrueHd, 73, 1_650_974_002, 21, Some(true), &[3.0, 4.0],
+        );
+        let decisions = queue.push(incoming_next, |f| {
+            emitted.push(f.source_offset);
+            Ok(())
+        }).unwrap();
+
+        assert_eq!(decisions.len(), 2);
+        assert_eq!(decisions[0].disposition, FrameDisposition::Dropped);
+        assert!(decisions[0].boundary_outgoing);
+        assert_eq!(
+            decisions[0].reason,
+            "dropped_outgoing_pcm_duplicate_before_valid_branch_restart",
+        );
+        assert_eq!(decisions[1].disposition, FrameDisposition::Kept);
+        assert_eq!(decisions[1].source_offset, 1_650_973_046);
+        assert_eq!(emitted, vec![1_650_973_046]);
+
+        queue.finish(|f| {
+            emitted.push(f.source_offset);
+            Ok(())
+        }).unwrap();
+        assert_eq!(emitted, vec![1_650_973_046, 1_650_974_002]);
     }
 
     #[test]
