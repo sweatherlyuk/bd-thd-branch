@@ -253,7 +253,12 @@ impl LosslessAuditState {
         for (block_index, block) in au.substream_segment[presentation].block.iter().enumerate() {
             if let Some(header) = &block.restart_header {
                 let accumulator = self.accumulator;
-                restart_accumulators.push((block_index, accumulator));
+                // The check on a branch AU can include samples from before the splice,
+                // which are not present in the assembled output. Keep the decoder state
+                // transition, but do not compare or rewrite this restart header.
+                if !branch_restart {
+                    restart_accumulators.push((block_index, accumulator));
+                }
                 let calculated = crate::truehd_repair::fold_lossless_accumulator(accumulator);
                 reports.push(LosslessCheckReport {
                     access_unit_index,
@@ -319,6 +324,9 @@ pub struct TrueHdRepairSummary {
     pub restart_headers_examined: usize,
     pub lossless_check_mismatches: usize,
     pub restart_headers_patched: usize,
+    /// Restart headers left untouched because their checks cross a branch boundary.
+    #[serde(default)]
+    pub restart_headers_skipped_after_branch: usize,
     pub substreams_reintegrity_updated: usize,
 }
 
@@ -504,6 +512,7 @@ pub fn repair_truehd_file(path: &Path) -> Result<TrueHdRepairSummary> {
         restart_headers_examined: 0,
         lossless_check_mismatches: 0,
         restart_headers_patched: 0,
+        restart_headers_skipped_after_branch: 0,
         substreams_reintegrity_updated: 0,
     };
     let mut buffer = [0u8; 64 * 1024];
@@ -532,15 +541,19 @@ pub fn repair_truehd_file(path: &Path) -> Result<TrueHdRepairSummary> {
                 .with_context(|| format!("decoding access unit {} for lossless-check repair", frame.index))?;
 
             let mut pending = Vec::new();
+            let branch_restart = parser.branches().iter()
+                .any(|branch| branch.au_index as u64 == frame.index);
             for presentation in 0..4 {
                 if let Some(decoded_presentation) = decoded[presentation].as_ref() {
+                    let restart_header_count = au.substream_segment[presentation].block.iter()
+                        .filter(|block| block.restart_header.is_some()).count();
                     let (_, restart_accumulators) = states[presentation]
                         .consume_access_unit_with_accumulators(
-                            &au, decoded_presentation, presentation, frame.index,
-                            parser.branches().iter().any(|branch|
-                                branch.au_index as u64 == frame.index && !branch.conditions.is_valid()),
+                            &au, decoded_presentation, presentation, frame.index, branch_restart,
                         )
                         .with_context(|| format!("calculating presentation {presentation} lossless state at AU {}", frame.index))?;
+                    summary.restart_headers_skipped_after_branch +=
+                        restart_header_count.saturating_sub(restart_accumulators.len());
                     for (block_index, accumulator) in restart_accumulators {
                         let block = &au.substream_segment[presentation].block[block_index];
                         let header = block.restart_header.as_ref().expect("accumulator only recorded for restart header");
@@ -641,6 +654,9 @@ pub struct TrueHdValidationSummary {
     pub invalid_branch_count: usize,
     pub lossless_check_count: usize,
     pub lossless_check_mismatch_count: usize,
+    /// Restart-header checks deliberately not compared at a seamless branch.
+    #[serde(default)]
+    pub lossless_checks_skipped_after_branch: usize,
     /// Restart-header candidates that failed syntax/CRC association on readback.
     pub restart_header_integrity_errors: usize,
     /// Substream parity bytes that disagree with the protected substream data.
@@ -670,6 +686,7 @@ pub struct TrueHdStreamValidator {
     lossless_states: [LosslessAuditState; 4],
     lossless_check_count: usize,
     lossless_check_mismatch_count: usize,
+    lossless_checks_skipped_after_branch: usize,
     restart_header_integrity_errors: usize,
     substream_parity_errors: usize,
     substream_crc_errors: usize,
@@ -701,6 +718,7 @@ impl TrueHdStreamValidator {
             lossless_states: std::array::from_fn(|_| LosslessAuditState::default()),
             lossless_check_count: 0,
             lossless_check_mismatch_count: 0,
+            lossless_checks_skipped_after_branch: 0,
             restart_header_integrity_errors: 0,
             substream_parity_errors: 0,
             substream_crc_errors: 0,
@@ -806,8 +824,8 @@ impl TrueHdStreamValidator {
                                 .collect::<Vec<_>>()
                         })
                     };
-                    let branch_restart = self.parser.branches().iter().any(|branch|
-                        branch.au_index as u64 == frame.index && !branch.conditions.is_valid());
+                    let branch_restart = self.parser.branches().iter()
+                        .any(|branch| branch.au_index as u64 == frame.index);
                     match decoded {
                         Ok(decoded_units) if !decoded_units.is_empty() => {
                             for (presentation, decoded) in decoded_units {
@@ -818,8 +836,14 @@ impl TrueHdStreamValidator {
                                     &au, &decoded, presentation, self.access_units - 1, branch_restart,
                                 ) {
                                     Ok(checks) => {
-                                        self.lossless_check_count += checks.len();
-                                        self.lossless_check_mismatch_count += checks.iter()
+                                        let skipped = checks.iter()
+                                            .filter(|check| check.status == "not-compared-after-branch")
+                                            .count();
+                                        self.lossless_checks_skipped_after_branch += skipped;
+                                        let compared = checks.iter()
+                                            .filter(|check| check.status != "not-compared-after-branch");
+                                        self.lossless_check_count += compared.clone().count();
+                                        self.lossless_check_mismatch_count += compared
                                             .filter(|check| check.expected != check.calculated).count();
                                     }
                                     Err(_) => {
@@ -857,6 +881,7 @@ impl TrueHdStreamValidator {
             invalid_branch_count: branches.iter().filter(|branch| !branch.conditions.is_valid()).count(),
             lossless_check_count: self.lossless_check_count,
             lossless_check_mismatch_count: self.lossless_check_mismatch_count,
+            lossless_checks_skipped_after_branch: self.lossless_checks_skipped_after_branch,
             restart_header_integrity_errors: self.restart_header_integrity_errors,
             substream_parity_errors: self.substream_parity_errors,
             substream_crc_errors: self.substream_crc_errors,
@@ -921,8 +946,8 @@ pub fn inspect_truehd(bytes: &[u8], input_name: &str, presentation: usize) -> Re
                 report.decoded_samples = Some(decoded.sample_length);
                 report.sample_rate = Some(decoded.sampling_frequency);
                 report.channels = Some(decoded.channel_count);
-                let branch_restart = parser.branches().iter().any(|branch|
-                    branch.au_index as u64 == frame.index && !branch.conditions.is_valid());
+                let branch_restart = parser.branches().iter()
+                    .any(|branch| branch.au_index as u64 == frame.index);
                 match lossless_state.consume_access_unit(&au, &decoded, presentation, frame.index, branch_restart) {
                     Ok(mut checks) => lossless_checks.append(&mut checks),
                     Err(e) => {
