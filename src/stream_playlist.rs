@@ -1351,7 +1351,7 @@ mod tests {
         assert_eq!(decisions.len(), 22, "each of the 22 in-window frames receives one selector decision");
         assert!(decisions.iter().any(|(_, disposition, reason)|
             *disposition == FrameDisposition::Dropped
-                && reason == "dropped_incoming_pcm_duplicate_next_major_sync"
+                && reason == "dropped_outgoing_pcm_duplicate_before_incoming_major_sync"
         ));
         assert_eq!(report.selected_frame_count, 21);
         assert_eq!(report.dropped_frame_count, 1);
