@@ -1210,15 +1210,15 @@ mod tests {
         let incoming_second = frame(StreamCodec::TrueHd, 1, 8, 21, Some(true), &[3.0, 4.0]);
         let decisions = queue.push(incoming_second, |f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
         assert_eq!(decisions.len(), 2);
-        assert_eq!(decisions[0].disposition, FrameDisposition::Kept);
-        assert!(decisions[0].boundary_outgoing);
-        assert_eq!(decisions[1].disposition, FrameDisposition::Dropped);
         assert_eq!(decisions[0].disposition, FrameDisposition::Dropped);
+        assert!(decisions[0].boundary_outgoing);
         assert_eq!(decisions[0].reason, "dropped_outgoing_pcm_duplicate_before_incoming_major_sync");
+        assert_eq!(decisions[1].disposition, FrameDisposition::Kept);
+        assert_eq!(decisions[1].source_offset, 4);
         assert_eq!(queue.max_pending_frames_observed(), 3);
-        assert_eq!(emitted, vec![0]);
+        assert_eq!(emitted, vec![4]);
         queue.finish(|f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
-        assert_eq!(emitted, vec![0, 8]);
+        assert_eq!(emitted, vec![4, 8]);
     }
 
     #[test]
