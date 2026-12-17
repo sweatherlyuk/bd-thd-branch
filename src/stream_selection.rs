@@ -852,79 +852,77 @@ struct DropDecision {
     reason: &'static str,
 }
 
-/// The sole TrueHD removal policy for both matching strategies. Both strategies
-/// operate only at eligible PlayItem joins. OutputTiming uses the decoder's
-/// duplicate-time flag; PCM uses decoded-sample equality. A parser-validated
-/// branch restart must be retained even when another major-sync AU follows:
-/// its branch advance is part of the incoming decoder-state transition. For
-/// other major-sync duplicates, PCM uses the following AU's sync state to
-/// choose which side to remove.
+/// The sole TrueHD removal policy for both matching strategies. Duplicate
+/// detection is strategy-specific: OutputTiming uses the decoder duplicate-time
+/// flag; PCM uses decoded-sample equality. Once a duplicate is confirmed, the
+/// incoming AU's sync state alone determines which side is removed.
 fn truehd_drop_decision(
     strategy: FrameMatchingStrategy,
     outgoing: Option<&StreamFrame>,
     incoming: &StreamFrame,
-    incoming_next: Option<&StreamFrame>,
+    _incoming_next: Option<&StreamFrame>,
     eligible_boundary: bool,
 ) -> DropDecision {
-    match strategy {
-        FrameMatchingStrategy::OutputTiming => {
-            if !eligible_boundary {
-                return DropDecision { target: DropTarget::None, reason: "output_timing_not_eligible_boundary" };
-            }
-            if outgoing.is_none() {
-                return DropDecision { target: DropTarget::None, reason: "no_outgoing_boundary_frame" };
-            }
-            match incoming.truehd_decoder_duplicate {
-                Some(true) => match incoming.major_sync {
-                    Some(true) => DropDecision { target: DropTarget::Outgoing, reason: "dropped_outgoing_duplicate_before_incoming_major_sync" },
-                    Some(false) => DropDecision {
-                        target: DropTarget::Incoming,
-                        reason: "dropped_incoming_minor_sync_duplicate",
-                    },
-                    None => DropDecision { target: DropTarget::None, reason: "duplicate_sync_state_unknown_retained" },
-                },
-                Some(false) => DropDecision { target: DropTarget::None, reason: "decoder_flag_false" },
-                None => DropDecision { target: DropTarget::None, reason: "decoder_flag_unavailable_retained" },
-            }
-        }
-        FrameMatchingStrategy::Pcm => {
-            let Some(outgoing) = outgoing else {
-                return DropDecision { target: DropTarget::None, reason: "no_outgoing_boundary_frame" };
-            };
-            if !eligible_boundary {
-                return DropDecision { target: DropTarget::None, reason: "unsupported_or_non_adjacent_boundary" };
-            }
-            let duplicate = outgoing.pcm.as_ref().zip(incoming.pcm.as_ref())
-                .is_some_and(|(a, b)| pcm_duplicate_match(a, b));
-            if !duplicate {
-                return DropDecision { target: DropTarget::None, reason: "pcm_duplicate_not_confirmed" };
-            }
-            match (outgoing.major_sync, incoming.major_sync) {
-                (Some(_), Some(false)) => DropDecision {
-                    target: DropTarget::Incoming, reason: "dropped_incoming_pcm_duplicate",
-                },
-                (Some(_), Some(true)) => {
-                    // A valid parser-identified branch restart is not an ordinary
-                    // redundant major-sync AU. Dropping it would also discard the
-                    // branch advance needed to seed lossless state for the next AU.
-                    if incoming.parser_branch_valid == Some(true)
-                        && incoming.parser_branch_advance_samples.is_some()
-                    {
-                        DropDecision {
-                            target: DropTarget::Outgoing,
-                            reason: "dropped_outgoing_pcm_duplicate_before_valid_branch_restart",
-                        }
-                    } else if incoming_next.is_some_and(|next| next.major_sync == Some(true)) {
-                        DropDecision { target: DropTarget::Incoming, reason: "dropped_incoming_pcm_duplicate_next_major_sync" }
-                    } else {
-                        DropDecision { target: DropTarget::Outgoing, reason: "dropped_outgoing_pcm_duplicate_next_not_major_sync" }
-                    }
-                }
-                _ => DropDecision { target: DropTarget::None, reason: "retain_both_unknown_major_sync" },
-            }
-        }
-        FrameMatchingStrategy::None => DropDecision {
-            target: DropTarget::None, reason: "duplicate_matching_disabled",
+    if !eligible_boundary {
+        return DropDecision {
+            target: DropTarget::None,
+            reason: match strategy {
+                FrameMatchingStrategy::OutputTiming => "output_timing_not_eligible_boundary",
+                FrameMatchingStrategy::Pcm => "unsupported_or_non_adjacent_boundary",
+                FrameMatchingStrategy::None => "duplicate_matching_disabled",
+            },
+        };
+    }
+    if outgoing.is_none() {
+        return DropDecision { target: DropTarget::None, reason: "no_outgoing_boundary_frame" };
+    }
+
+    let duplicate = match strategy {
+        FrameMatchingStrategy::OutputTiming => match incoming.truehd_decoder_duplicate {
+            Some(value) => value,
+            None => return DropDecision {
+                target: DropTarget::None,
+                reason: "decoder_flag_unavailable_retained",
+            },
+        },
+        FrameMatchingStrategy::Pcm => outgoing
+            .and_then(|outgoing| outgoing.pcm.as_ref())
+            .zip(incoming.pcm.as_ref())
+            .is_some_and(|(a, b)| pcm_duplicate_match(a, b)),
+        FrameMatchingStrategy::None => false,
+    };
+
+    if !duplicate {
+        return DropDecision {
+            target: DropTarget::None,
+            reason: match strategy {
+                FrameMatchingStrategy::OutputTiming => "decoder_flag_false",
+                FrameMatchingStrategy::Pcm => "pcm_duplicate_not_confirmed",
+                FrameMatchingStrategy::None => "duplicate_matching_disabled",
+            },
+        };
+    }
+
+    match incoming.major_sync {
+        Some(true) => DropDecision {
+            target: DropTarget::Outgoing,
+            reason: match strategy {
+                FrameMatchingStrategy::OutputTiming => "dropped_outgoing_duplicate_before_incoming_major_sync",
+                FrameMatchingStrategy::Pcm => "dropped_outgoing_pcm_duplicate_before_incoming_major_sync",
+                FrameMatchingStrategy::None => "duplicate_matching_disabled",
+            },
+        },
+        Some(false) => DropDecision {
+            target: DropTarget::Incoming,
+            reason: match strategy {
+                FrameMatchingStrategy::OutputTiming => "dropped_incoming_minor_sync_duplicate",
+                FrameMatchingStrategy::Pcm => "dropped_incoming_minor_sync_pcm_duplicate",
+                FrameMatchingStrategy::None => "duplicate_matching_disabled",
+            },
+        },
+        None => DropDecision {
+            target: DropTarget::None,
+            reason: "duplicate_sync_state_unknown_retained",
         },
     }
 }
@@ -1174,7 +1172,7 @@ mod tests {
     }
 
     #[test]
-    fn truehd_pcm_sync_table_covers_all_outgoing_incoming_and_lookahead_combinations() {
+    fn truehd_pcm_duplicate_resolution_uses_only_incoming_sync_state() {
         for outgoing_major in [false, true] {
             for incoming_major in [false, true] {
                 for next_major in [false, true] {
@@ -1185,10 +1183,10 @@ mod tests {
                         FrameMatchingStrategy::Pcm, Some(&outgoing), &incoming,
                         Some(&next), true,
                     );
-                    let expected = if !incoming_major || next_major {
-                        DropTarget::Incoming
-                    } else {
+                    let expected = if incoming_major {
                         DropTarget::Outgoing
+                    } else {
+                        DropTarget::Incoming
                     };
                     assert_eq!(
                         result.target, expected,
@@ -1200,7 +1198,7 @@ mod tests {
     }
 
     #[test]
-    fn truehd_pcm_major_incoming_uses_second_incoming_major_sync_to_drop_incoming() {
+    fn truehd_pcm_major_incoming_drops_outgoing_even_when_second_incoming_is_major() {
         let mut queue = BoundaryFrameQueue::new(StreamCodec::TrueHd);
         let mut emitted = Vec::new();
         queue.push(frame(StreamCodec::TrueHd, 0, 0, 10, Some(false), &[1.0, 2.0]), |_| Ok(())).unwrap();
@@ -1215,7 +1213,8 @@ mod tests {
         assert_eq!(decisions[0].disposition, FrameDisposition::Kept);
         assert!(decisions[0].boundary_outgoing);
         assert_eq!(decisions[1].disposition, FrameDisposition::Dropped);
-        assert_eq!(decisions[1].reason, "dropped_incoming_pcm_duplicate_next_major_sync");
+        assert_eq!(decisions[0].disposition, FrameDisposition::Dropped);
+        assert_eq!(decisions[0].reason, "dropped_outgoing_pcm_duplicate_before_incoming_major_sync");
         assert_eq!(queue.max_pending_frames_observed(), 3);
         assert_eq!(emitted, vec![0]);
         queue.finish(|f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
