@@ -2105,6 +2105,42 @@ mod lossless_audit_tests {
     }
 
     #[test]
+    fn skips_lossless_check_repair_at_branch_restart() {
+        let mut au = AccessUnit::default();
+        let mut block = Block::default();
+        block.restart_header = Some(restart(0x7f));
+        au.substream_segment[0].block.push(block);
+
+        let mut pcm = [[0; 16]; 8];
+        for (index, sample) in pcm.iter_mut().enumerate() {
+            sample[0] = (index + 1) as i32;
+        }
+        let decoded = DecodedAccessUnit {
+            sampling_frequency: 48000,
+            sample_length: 8,
+            channel_count: 1,
+            pcm_data: pcm.to_vec(),
+            channel_labels: Vec::new(),
+            oamd: Vec::new(),
+            is_duplicate: false,
+            substream_info_changed: false,
+        };
+
+        let mut state = LosslessAuditState::default();
+        state.accumulator = 0x1234_5678;
+        let (checks, restart_accumulators) = state
+            .consume_access_unit_with_accumulators(&au, &decoded, 0, 9, true)
+            .unwrap();
+
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].status, "not-compared-after-branch");
+        assert!(restart_accumulators.is_empty(),
+            "a branch restart header must not be rewritten from the outgoing stream's PCM");
+        assert_eq!(state.accumulator, 8,
+            "the new stream's samples must still seed the following lossless check");
+    }
+
+    #[test]
     fn audits_pcm_accumulator_across_blocks_and_resets_at_restart() {
         let mut au = AccessUnit::default();
         let mut first = Block::default();
