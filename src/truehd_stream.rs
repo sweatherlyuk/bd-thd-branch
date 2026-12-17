@@ -56,6 +56,8 @@ pub struct TrueHdStreamSummary {
     pub lossless_checks_examined: usize,
     /// Stored checks that differed from the calculated output-stream value.
     pub lossless_check_mismatches: usize,
+    /// Restart-header checks deliberately not compared at a seamless branch.
+    pub lossless_checks_skipped_after_branch: usize,
     /// Restart headers rewritten during the original output write.
     pub restart_headers_patched: usize,
     /// Enclosing substream parity/CRC pairs regenerated during the write.
@@ -359,11 +361,13 @@ impl TrueHdStreamProcessor {
                 ) {
                     Ok(presentations) => {
                         if self.repair_lossless_checks {
-                            let branch_restart = self.parser.branches().iter().any(|branch|
-                                branch.au_index as u64 == frame.index && !branch.conditions.is_valid());
+                            let branch_restart = self.parser.branches().iter()
+                                .any(|branch| branch.au_index as u64 == frame.index);
                             let mut restart_accumulators = Vec::new();
                             for (presentation, decoded) in presentations.iter().enumerate() {
                                 if let Some(decoded) = decoded {
+                                    let restart_header_count = access_unit.substream_segment[presentation].block.iter()
+                                        .filter(|block| block.restart_header.is_some()).count();
                                     let (_, restarts) = self.lossless_states[presentation]
                                         .consume_access_unit_with_accumulators(
                                             access_unit, decoded, presentation, frame.index, branch_restart,
@@ -372,6 +376,10 @@ impl TrueHdStreamProcessor {
                                             "calculating presentation {presentation} lossless state at selected output AU {}",
                                             frame.index
                                         ))?;
+                                    self.summary.lossless_checks_skipped_after_branch =
+                                        self.summary.lossless_checks_skipped_after_branch.saturating_add(
+                                            restart_header_count.saturating_sub(restarts.len())
+                                        );
                                     for (block_index, accumulator) in restarts {
                                         let header = access_unit.substream_segment[presentation].block[block_index]
                                             .restart_header.as_ref()
