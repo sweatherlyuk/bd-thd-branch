@@ -84,6 +84,7 @@ pub struct TrueHdOutputRepairReport {
     pub lossless_checks_examined: usize,
     pub lossless_check_mismatches: usize,
     pub lossless_mismatch_details: Vec<crate::TrueHdLosslessMismatch>,
+    pub lossless_mismatch_details_omitted: usize,
     pub restart_headers_patched: usize,
     pub substreams_reintegrity_updated: usize,
 }
@@ -154,6 +155,7 @@ impl<W: PlaylistFrameSink> PlaylistFrameSink for TrueHdRepairingFrameSink<W> {
                     mismatch
                 });
             report.lossless_mismatch_details.extend(new_mismatches);
+            report.lossless_mismatch_details_omitted = summary.lossless_mismatch_details_omitted;
             report.restart_headers_patched = summary.restart_headers_patched;
             report.substreams_reintegrity_updated = summary.substreams_reintegrity_updated;
         }
@@ -474,6 +476,7 @@ pub struct PlaylistStreamWriterReport {
     pub truehd_lossless_check_count: Option<usize>,
     pub truehd_lossless_check_mismatch_count: Option<usize>,
     pub truehd_lossless_mismatch_details: Vec<crate::TrueHdLosslessMismatch>,
+    pub truehd_lossless_mismatch_details_omitted: usize,
     pub truehd_restart_headers_repaired: Option<usize>,
     pub truehd_substreams_reintegrity_updated: Option<usize>,
 }

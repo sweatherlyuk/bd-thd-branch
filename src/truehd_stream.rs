@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
 const MAX_UNCONSUMED_TRUEHD_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TRUEHD_LOSSLESS_MISMATCH_DETAILS: usize = 256;
 use truehd::process::{
     decode::Decoder,
     extract::Extractor,
@@ -79,6 +80,8 @@ pub struct TrueHdStreamSummary {
     pub lossless_check_mismatches: usize,
     /// Bounded audit records for the mismatches counted above.
     pub lossless_mismatch_details: Vec<TrueHdLosslessMismatch>,
+    /// Additional mismatches beyond the bounded detail-record limit.
+    pub lossless_mismatch_details_omitted: usize,
     /// Restart-header checks deliberately not compared at a seamless branch.
     pub lossless_checks_skipped_after_branch: usize,
     /// Restart headers rewritten during the original output write.
@@ -413,7 +416,8 @@ impl TrueHdStreamProcessor {
                                         if calculated_check != header.lossless_check {
                                             self.summary.lossless_check_mismatches =
                                                 self.summary.lossless_check_mismatches.saturating_add(1);
-                                            self.summary.lossless_mismatch_details.push(
+                                            if self.summary.lossless_mismatch_details.len() < MAX_TRUEHD_LOSSLESS_MISMATCH_DETAILS {
+                                                self.summary.lossless_mismatch_details.push(
                                                 TrueHdLosslessMismatch {
                                                     output_access_unit_index: frame.index,
                                                     output_access_unit_byte_offset: frame_start as u64,
@@ -430,7 +434,11 @@ impl TrueHdStreamProcessor {
                                                     pes_anchors: Vec::new(),
                                                     physical_sources: Vec::new(),
                                                 }
-                                            );
+                                                );
+                                            } else {
+                                                self.summary.lossless_mismatch_details_omitted = self.summary
+                                                    .lossless_mismatch_details_omitted.saturating_add(1);
+                                            }
                                         }
                                         restart_accumulators.push((presentation, block_index, accumulator));
                                     }

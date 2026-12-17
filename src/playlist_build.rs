@@ -2782,6 +2782,7 @@ pub struct PlaylistBuildReport {
     pub truehd_lossless_check_mismatch_count: Option<usize>,
     pub truehd_lossless_check_mismatches_before_repair: Option<usize>,
     pub truehd_lossless_mismatch_details: Vec<crate::TrueHdLosslessMismatch>,
+    pub truehd_lossless_mismatch_details_omitted: usize,
     pub truehd_lossless_mismatch_report: Option<String>,
     pub truehd_restart_header_integrity_errors: Option<usize>,
     pub truehd_substream_parity_errors: Option<usize>,
@@ -3732,14 +3733,21 @@ pub fn build_playlist_candidates_with_strategy(
         stream_report.truehd_writer.truehd_lossless_check_mismatch_count;
     let truehd_lossless_mismatch_details =
         stream_report.truehd_writer.truehd_lossless_mismatch_details.clone();
+    let truehd_lossless_mismatch_details_omitted =
+        stream_report.truehd_writer.truehd_lossless_mismatch_details_omitted;
     let truehd_lossless_mismatch_report = if truehd_lossless_check_mismatches_before_repair.is_some() {
         let path = output_dir.join("truehd-lossless-mismatches.json");
-        let json = serde_json::to_vec_pretty(&truehd_lossless_mismatch_details)
-            .context("serializing TrueHD lossless mismatch audit")?;
+        let json = serde_json::to_vec_pretty(&serde_json::json!({
+            "schema_version": 1,
+            "mismatch_count": truehd_lossless_check_mismatches_before_repair.unwrap_or(0),
+            "records_omitted": truehd_lossless_mismatch_details_omitted,
+            "records": truehd_lossless_mismatch_details,
+        })).context("serializing TrueHD lossless mismatch audit")?;
         fs::write(&path, json)
             .with_context(|| format!("writing {}", path.display()))?;
         Some(path.display().to_string())
     } else {
+        remove_optional_report_if_present(&output_dir.join("truehd-lossless-mismatches.json"))?;
         None
     };
     let truehd_output_validation = if skip_output_file_validation {
@@ -3825,6 +3833,7 @@ pub fn build_playlist_candidates_with_strategy(
         truehd_lossless_check_mismatch_count: truehd_output_validation.as_ref().map(|summary| summary.lossless_check_mismatch_count),
         truehd_lossless_check_mismatches_before_repair,
         truehd_lossless_mismatch_details,
+        truehd_lossless_mismatch_details_omitted,
         truehd_lossless_mismatch_report,
         truehd_restart_header_integrity_errors: truehd_output_validation.as_ref().map(|summary| summary.restart_header_integrity_errors),
         truehd_substream_parity_errors: truehd_output_validation.as_ref().map(|summary| summary.substream_parity_errors),
