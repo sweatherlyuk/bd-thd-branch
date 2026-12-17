@@ -1252,7 +1252,7 @@ mod tests {
         assert!(decisions[0].boundary_outgoing);
         assert_eq!(
             decisions[0].reason,
-            "dropped_outgoing_pcm_duplicate_before_valid_branch_restart",
+            "dropped_outgoing_pcm_duplicate_before_incoming_major_sync",
         );
         assert_eq!(decisions[1].disposition, FrameDisposition::Kept);
         assert_eq!(decisions[1].source_offset, 1_650_973_046);
@@ -1277,7 +1277,7 @@ mod tests {
         assert_eq!(decisions[0].disposition, FrameDisposition::Dropped);
         assert!(decisions[0].boundary_outgoing);
         assert_eq!(decisions[1].disposition, FrameDisposition::Kept);
-        assert_eq!(decisions[1].reason, "dropped_outgoing_pcm_duplicate_next_not_major_sync");
+        assert_eq!(decisions[1].reason, "dropped_outgoing_pcm_duplicate_before_incoming_major_sync");
         assert_eq!(emitted, vec![4]);
         queue.finish(|f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
         assert_eq!(emitted, vec![4, 8]);
@@ -1311,7 +1311,7 @@ mod tests {
             let decisions = queue.push(incoming_second, |f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
             assert_eq!(decisions[0].disposition, FrameDisposition::Kept);
             assert_eq!(decisions[1].disposition, FrameDisposition::Dropped);
-            assert_eq!(decisions[1].reason, "dropped_incoming_pcm_duplicate");
+            assert_eq!(decisions[1].reason, "dropped_incoming_minor_sync_pcm_duplicate");
             assert_eq!(emitted, vec![0]);
         }
     }
