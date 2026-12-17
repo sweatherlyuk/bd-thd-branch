@@ -6,6 +6,7 @@
 //! Only the extractor's incomplete-AU/sync-search tail and codec state persist.
 
 use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
 const MAX_UNCONSUMED_TRUEHD_BYTES: usize = 16 * 1024 * 1024;
@@ -41,6 +42,26 @@ pub struct TrueHdAccessUnit<'a> {
     pub pcm_samples: Option<&'a [[i32; 16]]>,
 }
 
+/// One lossless-check mismatch observed before the selected-output repair patch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrueHdLosslessMismatch {
+    pub output_access_unit_index: u64,
+    pub output_access_unit_byte_offset: u64,
+    pub presentation_index: usize,
+    pub block_index: usize,
+    pub stored_check: u8,
+    pub calculated_check: u8,
+    pub lossless_accumulator: u32,
+    pub major_sync: bool,
+    /// Filled by the selected-frame sink, which has the source provenance.
+    pub play_item_index: Option<usize>,
+    pub clip_id: Option<String>,
+    pub source_offset: Option<u64>,
+    pub playlist_pts_90khz_subticks: Option<i64>,
+    pub pes_anchors: Vec<crate::PesFrameAnchor>,
+    pub physical_sources: Vec<crate::PhysicalSourceSpan>,
+}
+
 /// Counters and byte-frontier information for a completed logical stream.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrueHdStreamSummary {
@@ -56,6 +77,8 @@ pub struct TrueHdStreamSummary {
     pub lossless_checks_examined: usize,
     /// Stored checks that differed from the calculated output-stream value.
     pub lossless_check_mismatches: usize,
+    /// Bounded audit records for the mismatches counted above.
+    pub lossless_mismatch_details: Vec<TrueHdLosslessMismatch>,
     /// Restart-header checks deliberately not compared at a seamless branch.
     pub lossless_checks_skipped_after_branch: usize,
     /// Restart headers rewritten during the original output write.
@@ -386,11 +409,28 @@ impl TrueHdStreamProcessor {
                                             .expect("restart accumulator corresponds to a restart header");
                                         self.summary.lossless_checks_examined =
                                             self.summary.lossless_checks_examined.saturating_add(1);
-                                        if crate::truehd_repair::fold_lossless_accumulator(accumulator)
-                                            != header.lossless_check
-                                        {
+                                        let calculated_check = crate::truehd_repair::fold_lossless_accumulator(accumulator);
+                                        if calculated_check != header.lossless_check {
                                             self.summary.lossless_check_mismatches =
                                                 self.summary.lossless_check_mismatches.saturating_add(1);
+                                            self.summary.lossless_mismatch_details.push(
+                                                TrueHdLosslessMismatch {
+                                                    output_access_unit_index: frame.index,
+                                                    output_access_unit_byte_offset: frame_start as u64,
+                                                    presentation_index: presentation,
+                                                    block_index,
+                                                    stored_check: header.lossless_check,
+                                                    calculated_check,
+                                                    lossless_accumulator: accumulator,
+                                                    major_sync: frame.is_major_sync(),
+                                                    play_item_index: None,
+                                                    clip_id: None,
+                                                    source_offset: None,
+                                                    playlist_pts_90khz_subticks: None,
+                                                    pes_anchors: Vec::new(),
+                                                    physical_sources: Vec::new(),
+                                                }
+                                            );
                                         }
                                         restart_accumulators.push((presentation, block_index, accumulator));
                                     }

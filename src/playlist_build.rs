@@ -2781,6 +2781,8 @@ pub struct PlaylistBuildReport {
     pub truehd_lossless_check_count: Option<usize>,
     pub truehd_lossless_check_mismatch_count: Option<usize>,
     pub truehd_lossless_check_mismatches_before_repair: Option<usize>,
+    pub truehd_lossless_mismatch_details: Vec<crate::TrueHdLosslessMismatch>,
+    pub truehd_lossless_mismatch_report: Option<String>,
     pub truehd_restart_header_integrity_errors: Option<usize>,
     pub truehd_substream_parity_errors: Option<usize>,
     pub truehd_substream_crc_errors: Option<usize>,
@@ -3728,6 +3730,18 @@ pub fn build_playlist_candidates_with_strategy(
     // reopen the completed candidate and audit the bytes that will actually be published.
     let truehd_lossless_check_mismatches_before_repair =
         stream_report.truehd_writer.truehd_lossless_check_mismatch_count;
+    let truehd_lossless_mismatch_details =
+        stream_report.truehd_writer.truehd_lossless_mismatch_details.clone();
+    let truehd_lossless_mismatch_report = if truehd_lossless_check_mismatches_before_repair.is_some() {
+        let path = output_dir.join("truehd-lossless-mismatches.json");
+        let json = serde_json::to_vec_pretty(&truehd_lossless_mismatch_details)
+            .context("serializing TrueHD lossless mismatch audit")?;
+        fs::write(&path, json)
+            .with_context(|| format!("writing {}", path.display()))?;
+        Some(path.display().to_string())
+    } else {
+        None
+    };
     let truehd_output_validation = if skip_output_file_validation {
         None
     } else {
@@ -3810,6 +3824,8 @@ pub fn build_playlist_candidates_with_strategy(
         truehd_lossless_check_count: truehd_output_validation.as_ref().map(|summary| summary.lossless_check_count),
         truehd_lossless_check_mismatch_count: truehd_output_validation.as_ref().map(|summary| summary.lossless_check_mismatch_count),
         truehd_lossless_check_mismatches_before_repair,
+        truehd_lossless_mismatch_details,
+        truehd_lossless_mismatch_report,
         truehd_restart_header_integrity_errors: truehd_output_validation.as_ref().map(|summary| summary.restart_header_integrity_errors),
         truehd_substream_parity_errors: truehd_output_validation.as_ref().map(|summary| summary.substream_parity_errors),
         truehd_substream_crc_errors: truehd_output_validation.as_ref().map(|summary| summary.substream_crc_errors),

@@ -83,6 +83,7 @@ pub struct TrueHdOutputRepairReport {
     pub access_units: usize,
     pub lossless_checks_examined: usize,
     pub lossless_check_mismatches: usize,
+    pub lossless_mismatch_details: Vec<crate::TrueHdLosslessMismatch>,
     pub restart_headers_patched: usize,
     pub substreams_reintegrity_updated: usize,
 }
@@ -139,6 +140,20 @@ impl<W: PlaylistFrameSink> PlaylistFrameSink for TrueHdRepairingFrameSink<W> {
             report.access_units = summary.access_units;
             report.lossless_checks_examined = summary.lossless_checks_examined;
             report.lossless_check_mismatches = summary.lossless_check_mismatches;
+            let new_mismatches = summary.lossless_mismatch_details
+                .iter()
+                .skip(before.lossless_mismatch_details.len())
+                .cloned()
+                .map(|mut mismatch| {
+                    mismatch.play_item_index = Some(frame.play_item_index);
+                    mismatch.clip_id = Some(frame.clip_id.clone());
+                    mismatch.source_offset = Some(frame.source_offset);
+                    mismatch.playlist_pts_90khz_subticks = frame.pts_90khz_subticks;
+                    mismatch.pes_anchors = frame.provenance.pes_anchors.clone();
+                    mismatch.physical_sources = frame.provenance.physical_sources.clone();
+                    mismatch
+                });
+            report.lossless_mismatch_details.extend(new_mismatches);
             report.restart_headers_patched = summary.restart_headers_patched;
             report.substreams_reintegrity_updated = summary.substreams_reintegrity_updated;
         }
@@ -458,6 +473,7 @@ pub struct PlaylistStreamWriterReport {
     /// Present when in-stream TrueHD lossless auditing/repair was enabled.
     pub truehd_lossless_check_count: Option<usize>,
     pub truehd_lossless_check_mismatch_count: Option<usize>,
+    pub truehd_lossless_mismatch_details: Vec<crate::TrueHdLosslessMismatch>,
     pub truehd_restart_headers_repaired: Option<usize>,
     pub truehd_substreams_reintegrity_updated: Option<usize>,
 }
