@@ -3727,8 +3727,8 @@ pub fn build_playlist_candidates_with_strategy(
             "interleaved output was requested but the streaming merge did not complete");
     }
 
-    // The streaming writer's counters describe the source AUs it processed. Independently
-    // reopen the completed candidate and audit the bytes that will actually be published.
+    // The independent validator consumes each patched AU in memory immediately before
+    // the sink writes it. Its summary describes the exact output byte sequence.
     let truehd_lossless_check_mismatches_before_repair =
         stream_report.truehd_writer.truehd_lossless_check_mismatch_count;
     let truehd_lossless_mismatch_details =
@@ -3750,27 +3750,8 @@ pub fn build_playlist_candidates_with_strategy(
         remove_optional_report_if_present(&output_dir.join("truehd-lossless-mismatches.json"))?;
         None
     };
-    let truehd_output_validation = if skip_output_file_validation {
-        None
-    } else {
-        let mut validator = crate::TrueHdStreamValidator::new_all_presentations()
-            .context("creating completed TrueHD output validator")?;
-        for &offset in &stream_report.truehd_writer.truehd_branch_restart_output_offsets {
-            validator.mark_branch_restart_at_offset(offset);
-        }
-        let mut reader = BufReader::new(
-            truehd_temp.reopen().context("reopening completed temporary TrueHD output for readback")?
-        );
-        let mut buffer = [0u8; 64 * 1024];
-        loop {
-            let count = reader.read(&mut buffer)
-                .context("reading completed temporary TrueHD output for readback")?;
-            if count == 0 { break; }
-            validator.push_bytes(&buffer[..count])
-                .context("validating completed temporary TrueHD output")?;
-        }
-        Some(validator.finish())
-    };
+    let truehd_output_validation =
+        stream_report.truehd_writer.truehd_output_validation.clone();
 
     // Publish only after streaming and the independent completed-file audit finish.
     if write_separate {
