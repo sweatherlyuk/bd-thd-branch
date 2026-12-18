@@ -1636,3 +1636,137 @@ mod tests {
         assert_eq!(sink, DiscardPlaylistFrameSink);
     }
 }
+
+
+#[cfg(test)]
+mod truehd_rate_only_branch_normalizer_tests {
+    use super::*;
+
+    fn frame(
+        bytes: &[u8],
+        output_timing: u16,
+        branch_advance: Option<usize>,
+    ) -> StreamFrame {
+        let input_timing = u16::from_be_bytes([bytes[2], bytes[3]]);
+        StreamFrame {
+            codec: StreamCodec::TrueHd,
+            play_item_index: 1,
+            clip_id: "00875".to_string(),
+            connection_condition: Some(5),
+            source_offset: 0,
+            pts_90khz_subticks: Some(0),
+            duration_90khz_subticks: Some(117_600),
+            truehd_filtered_offset: None,
+            truehd_initial_timestamp_prefix: false,
+            truehd_input_timing_16: Some(input_timing),
+            truehd_restart_output_timings: vec![crate::audio_split::TrueHdRestartTiming {
+                presentation_index: 0,
+                block_index: 0,
+                restart_sync_word: 0x31ea,
+                output_timing_16: output_timing,
+            }],
+            truehd_effective_output_timing_16: Some(output_timing),
+            parser_branch_advance_samples: branch_advance,
+            parser_branch_valid: branch_advance.map(|_| true),
+            parser_branch_failed_conditions: Vec::new(),
+            truehd_decoder_duplicate: None,
+            ac3_header: None,
+            ac3_frame_complete: None,
+            ac3_crc1_valid: None,
+            ac3_crc2_valid: None,
+            major_sync: Some(true),
+            pcm: Some(crate::stream_selection::PcmFrame {
+                sample_rate_hz: 48_000,
+                channel_count: 2,
+                samples: vec![0.0; 80],
+            }),
+            pcm_decode_error: None,
+            provenance: Default::default(),
+            compressed_bytes: bytes.to_vec(),
+        }
+    }
+
+    #[test]
+    fn normalises_rate_only_branch_and_following_major_syncs_without_retiming() {
+        let outgoing = [
+            0x90, 0xec, 0x97, 0x10, 0xf8, 0x72, 0x6f, 0xba,
+            0x00, 0x17, 0x80, 0x4f, 0xb7, 0x52, 0x00, 0x00,
+            0x00, 0x00, 0x87, 0x7d, 0x30, 0x7c, 0x00, 0x3e,
+            0x4b, 0x4f, 0xe9, 0x07, 0xe3, 0x00, 0xcf, 0x20,
+        ];
+        let incoming_first = [
+            0xe1, 0xdd, 0x9d, 0x3c, 0xf8, 0x72, 0x6f, 0xba,
+            0x00, 0x17, 0x80, 0x4f, 0xb7, 0x52, 0x00, 0x00,
+            0x00, 0x00, 0x86, 0x14, 0x30, 0x7c, 0x00, 0x3f,
+            0x4b, 0x4f, 0xe9, 0x07, 0xe3, 0x00, 0x6d, 0xd6,
+        ];
+        let incoming_second = [
+            0xf1, 0xf4, 0x9d, 0x8b, 0xf8, 0x72, 0x6f, 0xba,
+            0x00, 0x17, 0x80, 0x4f, 0xb7, 0x52, 0x00, 0x00,
+            0x00, 0x00, 0x86, 0x14, 0x30, 0x7c, 0x00, 0x3f,
+            0x4b, 0x4f, 0xe9, 0x07, 0xe3, 0x00, 0x6d, 0xd6,
+        ];
+
+        let mut normalizer = TrueHdRateOnlyBranchNormalizer::default();
+        let mut outgoing = frame(&outgoing, 40_512, None);
+        assert_eq!(
+            normalizer.observe(&mut outgoing).unwrap(),
+            TrueHdRateNormalization::NotApplied
+        );
+
+        let mut incoming = frame(&incoming_first, 40_552, Some(260));
+        assert_eq!(
+            normalizer.observe(&mut incoming).unwrap(),
+            TrueHdRateNormalization::BranchPoint
+        );
+        assert_eq!(u16::from_be_bytes([
+            incoming.compressed_bytes[18], incoming.compressed_bytes[19]
+        ]) & 0x7fff, 1917);
+        assert_eq!(u16::from_be_bytes([
+            incoming.compressed_bytes[2], incoming.compressed_bytes[3]
+        ]), 40_252);
+        assert_eq!(incoming.truehd_effective_output_timing_16, Some(40_552));
+        assert_eq!(incoming.parser_branch_advance_samples, None);
+
+        let mut incoming_next = frame(&incoming_second, 40_592, None);
+        assert_eq!(
+            normalizer.observe(&mut incoming_next).unwrap(),
+            TrueHdRateNormalization::Continuation
+        );
+        assert_eq!(u16::from_be_bytes([
+            incoming_next.compressed_bytes[18], incoming_next.compressed_bytes[19]
+        ]) & 0x7fff, 1917);
+        assert_eq!(u16::from_be_bytes([
+            incoming_next.compressed_bytes[2], incoming_next.compressed_bytes[3]
+        ]), 40_331);
+    }
+
+    #[test]
+    fn leaves_rate_change_untouched_when_output_clock_is_discontinuous() {
+        let outgoing = [
+            0x90, 0xec, 0x97, 0x10, 0xf8, 0x72, 0x6f, 0xba,
+            0x00, 0x17, 0x80, 0x4f, 0xb7, 0x52, 0x00, 0x00,
+            0x00, 0x00, 0x87, 0x7d, 0x30, 0x7c, 0x00, 0x3e,
+            0x4b, 0x4f, 0xe9, 0x07, 0xe3, 0x00, 0xcf, 0x20,
+        ];
+        let incoming = [
+            0xe1, 0xdd, 0x9d, 0x3c, 0xf8, 0x72, 0x6f, 0xba,
+            0x00, 0x17, 0x80, 0x4f, 0xb7, 0x52, 0x00, 0x00,
+            0x00, 0x00, 0x86, 0x14, 0x30, 0x7c, 0x00, 0x3f,
+            0x4b, 0x4f, 0xe9, 0x07, 0xe3, 0x00, 0x6d, 0xd6,
+        ];
+
+        let mut normalizer = TrueHdRateOnlyBranchNormalizer::default();
+        let mut outgoing = frame(&outgoing, 40_512, None);
+        normalizer.observe(&mut outgoing).unwrap();
+        let mut incoming = frame(&incoming, 40_553, Some(260));
+        assert_eq!(
+            normalizer.observe(&mut incoming).unwrap(),
+            TrueHdRateNormalization::NotApplied
+        );
+        assert_eq!(incoming.parser_branch_advance_samples, Some(260));
+        assert_eq!(u16::from_be_bytes([
+            incoming.compressed_bytes[18], incoming.compressed_bytes[19]
+        ]) & 0x7fff, 1556);
+    }
+}
