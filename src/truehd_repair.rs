@@ -523,6 +523,7 @@ mod tests {
         assert_eq!(u16::from_be_bytes([au[30], au[31]]), 0x729d);
         assert_eq!(au[0] & 0xf0, original_check_nibble);
     }
+}
 
 /// Values observed in a restart/substream integrity envelope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
