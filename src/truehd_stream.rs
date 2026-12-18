@@ -446,6 +446,7 @@ impl TrueHdStreamProcessor {
                                                         play_item_index: None,
                                                         clip_id: None,
                                                         source_offset: None,
+                                                        playlist_pts_90khz_subticks: None,
                                                         pes_anchors: Vec::new(),
                                                         physical_sources: Vec::new(),
                                                     }

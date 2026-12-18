@@ -87,7 +87,8 @@ pub struct TrueHdOutputRepairReport {
     pub lossless_mismatch_details_omitted: usize,
     pub restart_headers_patched: usize,
     pub substreams_reintegrity_updated: usize,
-    /// Output byte offsets of selected AUs identified as source-side branch restarts.
+    /// Output byte offsets of selected AUs identified as source-side branch restarts
+    /// that could not be safely normalised into the continuous timing model.
     pub branch_restart_output_offsets: Vec<u64>,
     /// Independent audit of the patched bytes supplied to the output sink.
     pub validation_summary: Option<crate::TrueHdValidationSummary>,
@@ -135,7 +136,8 @@ impl<W: PlaylistFrameSink> PlaylistFrameSink for TrueHdRepairingFrameSink<W> {
                 "TrueHD repair sink received a non-TrueHD frame");
             let before = processor.summary();
             let mut patched = Vec::with_capacity(frame.compressed_bytes.len());
-            // Preserve every source-side branch marker in the assembled output.
+            // Preserve a source-side branch marker unless the normalizer has
+            // proved that this was only a peak-rate declaration change.
             if frame.parser_branch_advance_samples.is_some() {
                 processor.mark_next_access_unit_as_branch_restart();
                 self.report.borrow_mut().branch_restart_output_offsets
@@ -504,7 +506,8 @@ pub struct PlaylistStreamWriterReport {
     pub truehd_lossless_mismatch_details_omitted: usize,
     pub truehd_restart_headers_repaired: Option<usize>,
     pub truehd_substreams_reintegrity_updated: Option<usize>,
-    /// Source-confirmed branch restart offsets in the assembled TrueHD output.
+    /// Source-confirmed branch restart offsets in the assembled TrueHD output
+    /// that remain after conservative normalisation.
     pub truehd_branch_restart_output_offsets: Vec<u64>,
     /// Independent validator summary from the same in-memory bytes sent to the sink.
     pub truehd_output_validation: Option<crate::TrueHdValidationSummary>,
