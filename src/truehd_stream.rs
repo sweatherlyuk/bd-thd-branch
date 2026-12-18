@@ -596,6 +596,8 @@ mod tests {
         let summary = processor.summary();
         assert_eq!(summary.access_units, 14);
         assert!(summary.lossless_checks_examined > 0);
+        assert!(summary.lossless_checks_skipped_after_branch > 0,
+            "fixture must exercise a detected branch restart");
         assert_eq!(
             summary.restart_headers_patched,
             summary.lossless_checks_examined + summary.lossless_checks_skipped_after_branch,
@@ -632,6 +634,11 @@ mod tests {
         assert_eq!(summary.decode_errors, 0);
         assert_eq!(summary.lossless_checks_examined, 0);
         assert!(summary.lossless_checks_skipped_after_branch >= 3);
+        assert_eq!(
+            summary.restart_headers_patched,
+            summary.lossless_checks_skipped_after_branch,
+            "branch restart checks must still be patched"
+        );
         assert!(!patched.is_empty());
     }
 
