@@ -6,7 +6,7 @@
 
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{fs::{self, OpenOptions}, io::{Read, Seek, SeekFrom, Write}, path::Path};
+use std::{collections::HashSet, fs::{self, OpenOptions}, io::{Read, Seek, SeekFrom, Write}, path::Path};
 use truehd::{process::{decode::{Decoder, DecodedAccessUnit}, extract::Extractor, parse::Parser}, structs::access_unit::AccessUnit, utils::errors::ExtractError};
 
 pub mod disc_scan;
@@ -691,6 +691,7 @@ pub struct TrueHdStreamValidator {
     substream_parity_errors: usize,
     substream_crc_errors: usize,
     substream_layout_errors: usize,
+    source_branch_restart_offsets: HashSet<u64>,
 }
 
 impl TrueHdStreamValidator {
@@ -723,7 +724,14 @@ impl TrueHdStreamValidator {
             substream_parity_errors: 0,
             substream_crc_errors: 0,
             substream_layout_errors: 0,
+            source_branch_restart_offsets: HashSet::new(),
         })
+    }
+
+    /// Mark an output AU whose source-side playlist diagnostics confirmed a branch.
+    /// This survives read-back validation, where the outgoing AU is no longer present.
+    pub fn mark_branch_restart_at_offset(&mut self, output_byte_offset: u64) {
+        self.source_branch_restart_offsets.insert(output_byte_offset);
     }
 
     /// Feed another byte range and drain every complete AU currently available.
@@ -824,8 +832,9 @@ impl TrueHdStreamValidator {
                                 .collect::<Vec<_>>()
                         })
                     };
-                    let branch_restart = self.parser.branches().iter()
-                        .any(|branch| branch.au_index as u64 == frame.index);
+                    let branch_restart = self.source_branch_restart_offsets.contains(&(frame.offset as u64))
+                        || self.parser.branches().iter()
+                            .any(|branch| branch.byte_offset == frame.offset);
                     match decoded {
                         Ok(decoded_units) if !decoded_units.is_empty() => {
                             for (presentation, decoded) in decoded_units {
