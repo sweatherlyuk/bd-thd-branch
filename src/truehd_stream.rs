@@ -414,44 +414,51 @@ impl TrueHdStreamProcessor {
                                             "calculating presentation {presentation} lossless state at selected output AU {}",
                                             frame.index
                                         ))?;
-                                    self.summary.lossless_checks_skipped_after_branch =
-                                        self.summary.lossless_checks_skipped_after_branch.saturating_add(
-                                            restart_header_count.saturating_sub(restarts.len())
-                                        );
+                                    if branch_restart {
+                                        // oadec/truehdd skip this comparison, but FFmpeg
+                                        // checks it against the pre-branch PCM accumulator.
+                                        self.summary.lossless_checks_skipped_after_branch =
+                                            self.summary.lossless_checks_skipped_after_branch
+                                                .saturating_add(restart_header_count);
+                                    }
                                     for (block_index, accumulator) in restarts {
                                         let header = access_unit.substream_segment[presentation].block[block_index]
                                             .restart_header.as_ref()
                                             .expect("restart accumulator corresponds to a restart header");
-                                        self.summary.lossless_checks_examined =
-                                            self.summary.lossless_checks_examined.saturating_add(1);
                                         let calculated_check = crate::truehd_repair::fold_lossless_accumulator(accumulator);
-                                        if calculated_check != header.lossless_check {
-                                            self.summary.lossless_check_mismatches =
-                                                self.summary.lossless_check_mismatches.saturating_add(1);
-                                            if self.summary.lossless_mismatch_details.len() < MAX_TRUEHD_LOSSLESS_MISMATCH_DETAILS {
-                                                self.summary.lossless_mismatch_details.push(
-                                                TrueHdLosslessMismatch {
-                                                    output_access_unit_index: frame.index,
-                                                    output_access_unit_byte_offset: frame_start as u64,
-                                                    presentation_index: presentation,
-                                                    block_index,
-                                                    stored_check: header.lossless_check,
-                                                    calculated_check,
-                                                    lossless_accumulator: accumulator,
-                                                    major_sync: frame.is_major_sync(),
-                                                    play_item_index: None,
-                                                    clip_id: None,
-                                                    source_offset: None,
-                                                    playlist_pts_90khz_subticks: None,
-                                                    pes_anchors: Vec::new(),
-                                                    physical_sources: Vec::new(),
+                                        if !branch_restart {
+                                            self.summary.lossless_checks_examined =
+                                                self.summary.lossless_checks_examined.saturating_add(1);
+                                            if calculated_check != header.lossless_check {
+                                                self.summary.lossless_check_mismatches =
+                                                    self.summary.lossless_check_mismatches.saturating_add(1);
+                                                if self.summary.lossless_mismatch_details.len() < MAX_TRUEHD_LOSSLESS_MISMATCH_DETAILS {
+                                                    self.summary.lossless_mismatch_details.push(
+                                                    TrueHdLosslessMismatch {
+                                                        output_access_unit_index: frame.index,
+                                                        output_access_unit_byte_offset: frame_start as u64,
+                                                        presentation_index: presentation,
+                                                        block_index,
+                                                        stored_check: header.lossless_check,
+                                                        calculated_check,
+                                                        lossless_accumulator: accumulator,
+                                                        major_sync: frame.is_major_sync(),
+                                                        play_item_index: None,
+                                                        clip_id: None,
+                                                        source_offset: None,
+                                                        pes_anchors: Vec::new(),
+                                                        physical_sources: Vec::new(),
+                                                    }
+                                                    );
+                                                } else {
+                                                    self.summary.lossless_mismatch_details_omitted = self.summary
+                                                        .lossless_mismatch_details_omitted.saturating_add(1);
                                                 }
-                                                );
-                                            } else {
-                                                self.summary.lossless_mismatch_details_omitted = self.summary
-                                                    .lossless_mismatch_details_omitted.saturating_add(1);
                                             }
                                         }
+                                        // Always patch: at a branch this is the preceding
+                                        // output interval's check required by FFmpeg; at
+                                        // ordinary restarts it is the section-local check.
                                         restart_accumulators.push((presentation, block_index, accumulator));
                                     }
                                 } else if access_unit.substream_segment[presentation].block.iter()

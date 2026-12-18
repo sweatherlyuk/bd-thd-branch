@@ -2791,7 +2791,6 @@ pub struct PlaylistBuildReport {
     pub truehd_substream_layout_errors: Option<usize>,
     pub truehd_restart_headers_repaired: Option<usize>,
     pub truehd_substreams_reintegrity_updated: Option<usize>,
-    pub truehd_rate_only_branch_points_normalized: Option<usize>,
     pub ac3_crc_valid: Option<bool>,
     pub ac3_decode_check: Option<CodecDecodeCheck>,
     pub truehd_timeline_continuity: TimelineContinuityCheck,
@@ -3828,8 +3827,6 @@ pub fn build_playlist_candidates_with_strategy(
         truehd_substream_layout_errors: truehd_output_validation.as_ref().map(|summary| summary.substream_layout_errors),
         truehd_restart_headers_repaired: stream_report.truehd_writer.truehd_restart_headers_repaired,
         truehd_substreams_reintegrity_updated: stream_report.truehd_writer.truehd_substreams_reintegrity_updated,
-        truehd_rate_only_branch_points_normalized: stream_report.truehd_writer.truehd_lossless_check_count
-            .map(|_| stream_report.truehd_writer.truehd_normalized_branch_output_offsets.len()),
         ac3_crc_valid,
         ac3_decode_check,
         truehd_timeline_continuity,
@@ -3843,7 +3840,7 @@ pub fn build_playlist_candidates_with_strategy(
         warning: if output_timing_only {
             "WARNING: --frame-matching output-timing produces a TrueHD-only elementary stream. The requested --audio-layout is ignored and no AC-3 output is generated. AUs marked as duplicate-time by the native TrueHD decoder are excluded, except the first trimmed AU which has no preceding trimmed AU; false or unavailable decoder flags are retained.".to_string()
         } else {
-            "PCM matching is applied independently to TrueHD and AC-3 boundary pairs. Safe rate-only TrueHD branch markers are normalised by raising later peak_data_rate declarations to the first output major-sync rate; original input_timing and output_timing values are preserved. Branches with independent input/output timing jumps remain marked as branches. AC-3 boundary PCM is decoded with a fresh decoder per frame; reference-disc and player interoperability have not yet been validated.".to_string()
+            "PCM matching is applied independently to TrueHD and AC-3 boundary pairs. Source-confirmed TrueHD branch markers and timing declarations are preserved. At each branch restart, the lossless-check value is regenerated from the preceding selected output PCM so continuous-accumulator decoders can validate the boundary; branch-aware decoders may skip that comparison and reset their accumulator for the incoming section. AC-3 boundary PCM is decoded with a fresh decoder per frame; reference-disc and player interoperability have not yet been validated.".to_string()
         },
     })
 }

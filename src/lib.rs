@@ -253,12 +253,11 @@ impl LosslessAuditState {
         for (block_index, block) in au.substream_segment[presentation].block.iter().enumerate() {
             if let Some(header) = &block.restart_header {
                 let accumulator = self.accumulator;
-                // The check on a branch AU can include samples from before the splice,
-                // which are not present in the assembled output. Keep the decoder state
-                // transition, but do not compare or rewrite this restart header.
-                if !branch_restart {
-                    restart_accumulators.push((block_index, accumulator));
-                }
+                // FFmpeg checks this header against the PCM accumulated before the
+                // branch and then resets its accumulator. Branch-aware validators skip
+                // the comparison but perform the same reset. Rewrite the stored value
+                // from the assembled output's preceding PCM so both models agree.
+                restart_accumulators.push((block_index, accumulator));
                 let calculated = crate::truehd_repair::fold_lossless_accumulator(accumulator);
                 reports.push(LosslessCheckReport {
                     access_unit_index,
@@ -266,7 +265,7 @@ impl LosslessAuditState {
                     expected: header.lossless_check,
                     calculated,
                     status: if branch_restart {
-                        "not-compared-after-branch".into()
+                        "branch-check-rewritten-for-continuous-decoder".into()
                     } else if calculated == header.lossless_check {
                         "passed".into()
                     } else {
@@ -2145,7 +2144,7 @@ mod lossless_audit_tests {
     }
 
     #[test]
-    fn skips_lossless_check_repair_at_branch_restart() {
+    fn supplies_pre_branch_accumulator_for_branch_restart_repair() {
         let mut au = AccessUnit::default();
         let mut block = Block::default();
         block.restart_header = Some(restart(0x7f));
@@ -2173,9 +2172,9 @@ mod lossless_audit_tests {
             .unwrap();
 
         assert_eq!(checks.len(), 1);
-        assert_eq!(checks[0].status, "not-compared-after-branch");
-        assert!(restart_accumulators.is_empty(),
-            "a branch restart header must not be rewritten from the outgoing stream's PCM");
+        assert_eq!(checks[0].status, "branch-check-rewritten-for-continuous-decoder");
+        assert_eq!(restart_accumulators, vec![(0, 0x1234_5678)],
+            "the branch restart check must be rewritten for FFmpeg's pre-branch accumulator");
         assert_eq!(state.accumulator, 8,
             "the new stream's samples must still seed the following lossless check");
     }

@@ -506,23 +506,6 @@ mod tests {
         assert_eq!(data, before);
     }
 
-    #[test]
-    fn patches_major_sync_peak_rate_and_recalculates_dolby_crc16() {
-        let mut au = vec![
-            0xe1, 0xdd, 0x9d, 0x3c, 0xf8, 0x72, 0x6f, 0xba,
-            0x00, 0x17, 0x80, 0x4f, 0xb7, 0x52, 0x00, 0x00,
-            0x00, 0x00, 0x86, 0x14, 0x30, 0x7c, 0x00, 0x3f,
-            0x4b, 0x4f, 0xe9, 0x07, 0xe3, 0x00, 0x6d, 0xd6,
-        ];
-        let original_check_nibble = au[0] & 0xf0;
-        assert_eq!(
-            patch_major_sync_peak_data_rate(&mut au, 1917).unwrap(),
-            1556
-        );
-        assert_eq!(u16::from_be_bytes([au[18], au[19]]) & 0x7fff, 1917);
-        assert_eq!(u16::from_be_bytes([au[30], au[31]]), 0x729d);
-        assert_eq!(au[0] & 0xf0, original_check_nibble);
-    }
 }
 
 /// Values observed in a restart/substream integrity envelope.
@@ -720,69 +703,6 @@ pub fn patch_restart_header_lossless(
     Ok(())
 }
 
-
-/// Rewrite the peak-data-rate declaration in an FBA/FBB major-sync header.
-///
-/// The peak rate is a 15-bit upper bound in the major-sync syntax. This helper
-/// preserves the variable-rate flag and recalculates the major-sync CRC-16
-/// (polynomial 0x002D, zero initial state) transactionally. The AU header
-/// check nibble does not cover the major-sync payload and is therefore
-/// unaffected.
-pub fn patch_major_sync_peak_data_rate(data: &mut [u8], peak_data_rate: u16) -> Result<u16> {
-    ensure!(peak_data_rate > 0 && peak_data_rate <= 0x7fff,
-        "TrueHD peak data rate must fit the non-zero 15-bit field");
-    ensure!(data.len() >= 32, "TrueHD major-sync AU is shorter than its fixed syntax");
-    let sync = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
-    ensure!(matches!(sync, 0xf872_6fba | 0xf872_6fbb),
-        "access unit does not begin with an FBA/FBB major-sync word");
-
-    let mut staged = data.to_vec();
-    let rate_word = u16::from_be_bytes([staged[18], staged[19]]);
-    let previous_rate = rate_word & 0x7fff;
-    if previous_rate == peak_data_rate {
-        return Ok(previous_rate);
-    }
-
-    let crc_offset = if sync == 0xf872_6fba && (staged[29] & 0x01) != 0 {
-        let upper = staged.len().saturating_sub(2).min(256);
-        (32..=upper).step_by(2)
-            .find(|offset| {
-                mlp_crc16(&staged[4..*offset])
-                    == u16::from_be_bytes([staged[*offset], staged[*offset + 1]])
-            })
-            .ok_or_else(|| anyhow::anyhow!(
-                "could not locate CRC-16 after extended FBA channel-meaning data"
-            ))?
-    } else {
-        30
-    };
-    ensure!(crc_offset + 2 <= staged.len(), "major-sync CRC-16 lies outside the access unit");
-    let stored_crc = u16::from_be_bytes([staged[crc_offset], staged[crc_offset + 1]]);
-    ensure!(mlp_crc16(&staged[4..crc_offset]) == stored_crc,
-        "major-sync CRC-16 is invalid before peak-rate patching");
-
-    let updated_word = (rate_word & 0x8000) | peak_data_rate;
-    staged[18..20].copy_from_slice(&updated_word.to_be_bytes());
-    let updated_crc = mlp_crc16(&staged[4..crc_offset]);
-    staged[crc_offset..crc_offset + 2].copy_from_slice(&updated_crc.to_be_bytes());
-    data.copy_from_slice(&staged);
-    Ok(previous_rate)
-}
-
-fn mlp_crc16(data: &[u8]) -> u16 {
-    let mut crc = 0u16;
-    for byte in data {
-        for _ in 0..8 {
-            let top = crc & 0x8000 != 0;
-            crc <<= 1;
-            if top {
-                crc ^= 0x002d;
-            }
-        }
-        crc ^= u16::from(*byte);
-    }
-    crc
-}
 
 /// Accumulate the TrueHD lossless check from decoded, output-shifted PCM.
 /// PCM is sample-major with output channels in their assigned positions;
