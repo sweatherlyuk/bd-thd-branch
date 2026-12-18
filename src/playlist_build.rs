@@ -3755,6 +3755,9 @@ pub fn build_playlist_candidates_with_strategy(
     } else {
         let mut validator = crate::TrueHdStreamValidator::new_all_presentations()
             .context("creating completed TrueHD output validator")?;
+        for &offset in &stream_report.truehd_writer.truehd_branch_restart_output_offsets {
+            validator.mark_branch_restart_at_offset(offset);
+        }
         let mut reader = BufReader::new(
             truehd_temp.reopen().context("reopening completed temporary TrueHD output for readback")?
         );
