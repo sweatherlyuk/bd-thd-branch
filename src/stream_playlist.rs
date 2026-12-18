@@ -1002,15 +1002,20 @@ mod tests {
 
     #[test]
     fn output_sink_independently_validates_the_patched_bytes_in_memory() {
+        let mut extractor = truehd::process::extract::Extractor::default();
+        extractor.push_bytes(truehd::process::EXAMPLE_DATA);
+        let access_unit = extractor.next().expect("fixture contains an access unit").unwrap();
+        let input = access_unit.data.to_vec();
+
         let mut frame = merge_frame(StreamCodec::TrueHd, 1, 0, 100, b'x');
-        frame.compressed_bytes = truehd::process::EXAMPLE_DATA.to_vec();
+        frame.compressed_bytes = input.clone();
         frame.provenance.elementary_end = frame.compressed_bytes.len() as u64;
 
         let (mut sink, report) = TrueHdRepairingFrameSink::new(Vec::<u8>::new(), true).unwrap();
         sink.write_frame(frame).unwrap();
         let output = sink.into_inner();
 
-        assert_eq!(output.len(), truehd::process::EXAMPLE_DATA.len());
+        assert_eq!(output.len(), input.len());
         let report = report.borrow();
         let validation = report.validation_summary.as_ref()
             .expect("in-memory output validator was finalised with the sink");
