@@ -595,7 +595,11 @@ mod tests {
         let summary = processor.summary();
         assert_eq!(summary.access_units, 14);
         assert!(summary.lossless_checks_examined > 0);
-        assert_eq!(summary.restart_headers_patched, summary.lossless_checks_examined);
+        assert_eq!(
+            summary.restart_headers_patched,
+            summary.lossless_checks_examined + summary.lossless_checks_skipped_after_branch,
+            "every restart header, including branch restarts, must be rewritten",
+        );
         assert!(!patched.is_empty());
 
         let mut validator = crate::TrueHdStreamValidator::new_all_presentations().unwrap();
