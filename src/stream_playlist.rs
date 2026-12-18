@@ -89,6 +89,8 @@ pub struct TrueHdOutputRepairReport {
     pub substreams_reintegrity_updated: usize,
     /// Output byte offsets of selected AUs identified as source-side branch restarts.
     pub branch_restart_output_offsets: Vec<u64>,
+    /// Independent audit of the patched bytes supplied to the output sink.
+    pub validation_summary: Option<crate::TrueHdValidationSummary>,
 }
 
 /// A selected-frame sink that repairs TrueHD lossless checks and dependent
@@ -97,24 +99,29 @@ pub struct TrueHdOutputRepairReport {
 pub struct TrueHdRepairingFrameSink<W: PlaylistFrameSink> {
     inner: W,
     processor: Option<crate::TrueHdStreamProcessor>,
+    validator: Option<crate::TrueHdStreamValidator>,
     report: std::rc::Rc<std::cell::RefCell<TrueHdOutputRepairReport>>,
 }
 
 impl<W: PlaylistFrameSink> TrueHdRepairingFrameSink<W> {
-    pub fn into_inner(self) -> W {
+    pub fn into_inner(mut self) -> W {
+        if let Some(validator) = self.validator.take() {
+            self.report.borrow_mut().validation_summary = Some(validator.finish());
+        }
         self.inner
     }
 
     pub fn new(
         inner: W,
         enabled: bool,
-    ) -> (Self, std::rc::Rc<std::cell::RefCell<TrueHdOutputRepairReport>>) {
+    ) -> Result<(Self, std::rc::Rc<std::cell::RefCell<TrueHdOutputRepairReport>>)> {
         let report = std::rc::Rc::new(std::cell::RefCell::new(TrueHdOutputRepairReport {
             enabled,
             ..TrueHdOutputRepairReport::default()
         }));
         let processor = enabled.then(crate::TrueHdStreamProcessor::new_with_lossless_repair);
-        (Self { inner, processor, report: std::rc::Rc::clone(&report) }, report)
+        let validator = enabled.then(crate::TrueHdStreamValidator::new_all_presentations).transpose()?;
+        Ok((Self { inner, processor, validator, report: std::rc::Rc::clone(&report) }, report))
     }
 }
 
@@ -167,6 +174,13 @@ impl<W: PlaylistFrameSink> PlaylistFrameSink for TrueHdRepairingFrameSink<W> {
             report.lossless_mismatch_details_omitted = summary.lossless_mismatch_details_omitted;
             report.restart_headers_patched = summary.restart_headers_patched;
             report.substreams_reintegrity_updated = summary.substreams_reintegrity_updated;
+        }
+        if let Some(validator) = self.validator.as_mut() {
+            if frame.parser_branch_advance_samples.is_some() {
+                validator.mark_next_access_unit_as_branch_restart();
+            }
+            validator.push_bytes(&frame.compressed_bytes)
+                .context("independently validating patched selected TrueHD output access unit")?;
         }
         self.inner.write_frame(frame)
     }
@@ -490,6 +504,8 @@ pub struct PlaylistStreamWriterReport {
     pub truehd_substreams_reintegrity_updated: Option<usize>,
     /// Source-confirmed branch restart offsets in the assembled TrueHD output.
     pub truehd_branch_restart_output_offsets: Vec<u64>,
+    /// Independent validator summary from the same in-memory bytes sent to the sink.
+    pub truehd_output_validation: Option<crate::TrueHdValidationSummary>,
 }
 
 /// Checked arithmetic shared by the streaming writer and diagnostic duration reports.
@@ -982,6 +998,29 @@ mod tests {
             },
             compressed_bytes: vec![byte],
         }
+    }
+
+    #[test]
+    fn output_sink_independently_validates_the_patched_bytes_in_memory() {
+        let mut frame = merge_frame(StreamCodec::TrueHd, 1, 0, 100, b'x');
+        frame.compressed_bytes = truehd::process::EXAMPLE_DATA.to_vec();
+        frame.provenance.elementary_end = frame.compressed_bytes.len() as u64;
+
+        let (mut sink, report) = TrueHdRepairingFrameSink::new(Vec::<u8>::new(), true).unwrap();
+        sink.write_frame(frame).unwrap();
+        let output = sink.into_inner();
+
+        assert_eq!(output.len(), truehd::process::EXAMPLE_DATA.len());
+        let report = report.borrow();
+        let validation = report.validation_summary.as_ref()
+            .expect("in-memory output validator was finalised with the sink");
+        assert_eq!(validation.access_units, 1);
+        assert_eq!(validation.parse_errors, 0);
+        assert_eq!(validation.decode_errors, 0);
+        assert_eq!(validation.lossless_check_mismatch_count, 0);
+        assert_eq!(validation.restart_header_integrity_errors, 0);
+        assert_eq!(validation.substream_parity_errors, 0);
+        assert_eq!(validation.substream_crc_errors, 0);
     }
 
     #[test]
