@@ -329,7 +329,7 @@ pub struct TrueHdRepairSummary {
     pub restart_headers_examined: usize,
     pub lossless_check_mismatches: usize,
     pub restart_headers_patched: usize,
-    /// Restart headers left untouched because their checks cross a branch boundary.
+    /// Branch restart checks skipped by comparison; their values are repaired when needed for continuous decoders.
     #[serde(default)]
     pub restart_headers_skipped_after_branch: usize,
     pub substreams_reintegrity_updated: usize,
@@ -557,8 +557,9 @@ pub fn repair_truehd_file(path: &Path) -> Result<TrueHdRepairSummary> {
                             &au, decoded_presentation, presentation, frame.index, branch_restart,
                         )
                         .with_context(|| format!("calculating presentation {presentation} lossless state at AU {}", frame.index))?;
-                    summary.restart_headers_skipped_after_branch +=
-                        restart_header_count.saturating_sub(restart_accumulators.len());
+                    if branch_restart {
+                        summary.restart_headers_skipped_after_branch += restart_header_count;
+                    }
                     for (block_index, accumulator) in restart_accumulators {
                         let block = &au.substream_segment[presentation].block[block_index];
                         let header = block.restart_header.as_ref().expect("accumulator only recorded for restart header");
