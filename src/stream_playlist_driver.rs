@@ -57,6 +57,7 @@ fn attach_truehd_repair_report(
         report.truehd_lossless_mismatch_details_omitted = repair.lossless_mismatch_details_omitted;
         report.truehd_restart_headers_repaired = Some(repair.restart_headers_patched);
         report.truehd_substreams_reintegrity_updated = Some(repair.substreams_reintegrity_updated);
+        report.truehd_branch_restart_output_offsets = repair.branch_restart_output_offsets.clone();
     }
 }
 
