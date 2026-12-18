@@ -657,7 +657,7 @@ pub struct TrueHdValidationSummary {
     /// Restart-header checks deliberately not compared at a seamless branch.
     #[serde(default)]
     pub lossless_checks_skipped_after_branch: usize,
-    /// Restart-header candidates that failed syntax/CRC association on readback.
+    /// Restart-header candidates that failed syntax/CRC association in the output stream.
     pub restart_header_integrity_errors: usize,
     /// Substream parity bytes that disagree with the protected substream data.
     pub substream_parity_errors: usize,
@@ -731,7 +731,7 @@ impl TrueHdStreamValidator {
     }
 
     /// Mark an output AU whose source-side playlist diagnostics confirmed a branch.
-    /// This survives read-back validation, where the outgoing AU is no longer present.
+    /// This survives streaming validation, where the outgoing AU is no longer present.
     pub fn mark_branch_restart_at_offset(&mut self, output_byte_offset: u64) {
         self.source_branch_restart_offsets.insert(output_byte_offset);
     }
@@ -2076,7 +2076,7 @@ mod lossless_audit_tests {
     }
 
     #[test]
-    fn readback_validator_detects_corrupt_truehd_integrity_fields() {
+    fn output_validator_detects_corrupt_truehd_integrity_fields() {
         let clean = truehd::process::EXAMPLE_DATA.to_vec();
         let mut extractor = Extractor::default();
         extractor.push_bytes(&clean);
