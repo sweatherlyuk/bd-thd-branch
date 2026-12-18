@@ -87,10 +87,213 @@ pub struct TrueHdOutputRepairReport {
     pub lossless_mismatch_details_omitted: usize,
     pub restart_headers_patched: usize,
     pub substreams_reintegrity_updated: usize,
-    /// Output byte offsets of selected AUs identified as source-side branch restarts.
+    /// Output byte offsets of selected AUs identified as source-side branch restarts
+    /// that could not be safely normalised into the continuous timing model.
     pub branch_restart_output_offsets: Vec<u64>,
+    /// Output byte offsets where a rate-only branch marker was normalised. The
+    /// original input_timing and output_timing values are preserved.
+    pub normalized_branch_output_offsets: Vec<u64>,
     /// Independent audit of the patched bytes supplied to the output sink.
     pub validation_summary: Option<crate::TrueHdValidationSummary>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrueHdRateNormalization {
+    NotApplied,
+    BranchPoint,
+    Continuation,
+}
+
+/// Conservatively removes a rate-only branch marker from an assembled stream.
+///
+/// The Blu-ray input/output clocks are not retimed. A branch is normalised only
+/// when the source parser marked it valid, the input interval passes the FIFO,
+/// peak-rate and 75 ms tests, and every restart output clock continues exactly
+/// from the preceding selected AU. Later major syncs carrying the same source
+/// rate are raised to the first stream rate so they do not reintroduce the
+/// marker. Rate increases and branches with independent timing jumps are left
+/// untouched.
+#[derive(Debug, Default)]
+struct TrueHdRateOnlyBranchNormalizer {
+    canonical_peak_data_rate: Option<u16>,
+    active_source_peak_data_rate: Option<u16>,
+    previous_input_timing_16: Option<u16>,
+    previous_output_timing_16: Option<u16>,
+    previous_access_unit_length_words: Option<u32>,
+    previous_samples_per_au: Option<u32>,
+    previous_sample_rate_hz: Option<u32>,
+    previous_peak_data_rate: Option<u16>,
+    previous_variable_rate: Option<bool>,
+}
+
+impl TrueHdRateOnlyBranchNormalizer {
+    fn observe(&mut self, frame: &mut StreamFrame) -> Result<TrueHdRateNormalization> {
+        ensure!(frame.codec == StreamCodec::TrueHd,
+            "TrueHD timing normalizer received a non-TrueHD frame");
+        ensure!(frame.compressed_bytes.len() >= 4,
+            "TrueHD access unit is shorter than its four-byte header");
+
+        let input_timing = u16::from_be_bytes([
+            frame.compressed_bytes[2],
+            frame.compressed_bytes[3],
+        ]);
+        if let Some(parsed_input_timing) = frame.truehd_input_timing_16 {
+            ensure!(parsed_input_timing == input_timing,
+                "TrueHD input_timing metadata disagrees with the access-unit header");
+        }
+        let length_words = u32::from(
+            u16::from_be_bytes([
+                frame.compressed_bytes[0] & 0x0f,
+                frame.compressed_bytes[1],
+            ]) & 0x0fff
+        );
+        let current_sample_count = frame.pcm.as_ref().and_then(|pcm| {
+            (pcm.channel_count > 0 && pcm.samples.len() % pcm.channel_count == 0)
+                .then_some((pcm.samples.len() / pcm.channel_count) as u32)
+        });
+        let current_sample_rate = frame.pcm.as_ref().map(|pcm| pcm.sample_rate_hz);
+        let current_output_timing = frame.truehd_effective_output_timing_16;
+        let mut current_peak_rate = self.previous_peak_data_rate;
+        let mut current_variable_rate = self.previous_variable_rate.unwrap_or(false);
+        let mut normalization = TrueHdRateNormalization::NotApplied;
+
+        if frame.major_sync == Some(true) {
+            ensure!(frame.compressed_bytes.len() >= 32,
+                "TrueHD major-sync access unit is shorter than its fixed syntax");
+            let rate_word = u16::from_be_bytes([
+                frame.compressed_bytes[18],
+                frame.compressed_bytes[19],
+            ]);
+            current_variable_rate = rate_word & 0x8000 != 0;
+            let source_peak_rate = rate_word & 0x7fff;
+            if self.canonical_peak_data_rate.is_none() {
+                self.canonical_peak_data_rate = Some(source_peak_rate);
+            }
+            let canonical_peak_rate = self.canonical_peak_data_rate.unwrap();
+            let source_branch = frame.parser_branch_advance_samples.is_some();
+
+            if source_peak_rate == canonical_peak_rate {
+                self.active_source_peak_data_rate = None;
+                current_peak_rate = Some(source_peak_rate);
+            } else if source_branch {
+                self.active_source_peak_data_rate = None;
+                let valid_rate_only_branch =
+                    frame.parser_branch_valid == Some(true)
+                    && source_peak_rate < canonical_peak_rate
+                    && self.previous_peak_data_rate
+                        .is_some_and(|previous| previous <= canonical_peak_rate)
+                    && !self.input_timing_is_jump(
+                        input_timing,
+                        current_variable_rate,
+                        current_sample_count,
+                        current_sample_rate,
+                    )
+                    && !self.output_timing_is_jump(frame);
+
+                if valid_rate_only_branch {
+                    crate::truehd_repair::patch_major_sync_peak_data_rate(
+                        &mut frame.compressed_bytes,
+                        canonical_peak_rate,
+                    )?;
+                    self.active_source_peak_data_rate = Some(source_peak_rate);
+                    current_peak_rate = Some(canonical_peak_rate);
+                    frame.parser_branch_advance_samples = None;
+                    frame.parser_branch_valid = None;
+                    frame.parser_branch_failed_conditions.clear();
+                    normalization = TrueHdRateNormalization::BranchPoint;
+                } else {
+                    current_peak_rate = Some(source_peak_rate);
+                }
+            } else if self.active_source_peak_data_rate == Some(source_peak_rate)
+                && self.previous_peak_data_rate == Some(canonical_peak_rate)
+            {
+                crate::truehd_repair::patch_major_sync_peak_data_rate(
+                    &mut frame.compressed_bytes,
+                    canonical_peak_rate,
+                )?;
+                current_peak_rate = Some(canonical_peak_rate);
+                normalization = TrueHdRateNormalization::Continuation;
+            } else {
+                self.active_source_peak_data_rate = None;
+                current_peak_rate = Some(source_peak_rate);
+            }
+        }
+
+        self.previous_input_timing_16 = Some(input_timing);
+        self.previous_output_timing_16 = current_output_timing;
+        self.previous_access_unit_length_words = Some(length_words);
+        self.previous_samples_per_au = current_sample_count.or(self.previous_samples_per_au);
+        self.previous_sample_rate_hz = current_sample_rate.or(self.previous_sample_rate_hz);
+        self.previous_peak_data_rate = current_peak_rate;
+        self.previous_variable_rate = Some(current_variable_rate);
+        Ok(normalization)
+    }
+
+    fn input_timing_is_jump(
+        &self,
+        input_timing: u16,
+        variable_rate: bool,
+        current_samples_per_au: Option<u32>,
+        current_sample_rate_hz: Option<u32>,
+    ) -> bool {
+        let (
+            Some(previous_input),
+            Some(previous_length_words),
+            Some(previous_peak_rate),
+            Some(previous_samples_per_au),
+            Some(previous_sample_rate_hz),
+        ) = (
+            self.previous_input_timing_16,
+            self.previous_access_unit_length_words,
+            self.previous_peak_data_rate,
+            self.previous_samples_per_au,
+            self.previous_sample_rate_hz,
+        ) else {
+            return true;
+        };
+        if previous_peak_rate == 0
+            || previous_samples_per_au == 0
+            || previous_sample_rate_hz == 0
+            || current_samples_per_au.is_some_and(|samples| samples != previous_samples_per_au)
+            || current_sample_rate_hz.is_some_and(|rate| rate != previous_sample_rate_hz)
+        {
+            return true;
+        }
+
+        let interval = u32::from(input_timing.wrapping_sub(previous_input));
+        let previous_fifo_duration = (
+            (u64::from(previous_length_words) << 8)
+                + u64::from(previous_peak_rate)
+                - 1
+        ) / u64::from(previous_peak_rate);
+        let too_short = interval < (previous_samples_per_au >> 2);
+        let under_fifo = u64::from(interval) < previous_fifo_duration;
+        let over_rate = variable_rate
+            && (u64::from(previous_length_words) << 8)
+                > u64::from(interval) * u64::from(previous_peak_rate);
+        let too_long = u64::from(interval)
+            > (u64::from(previous_sample_rate_hz) * 3 + 39) / 40;
+        too_short || under_fifo || over_rate || too_long
+    }
+
+    fn output_timing_is_jump(&self, frame: &StreamFrame) -> bool {
+        let (
+            Some(previous_output),
+            Some(previous_samples_per_au),
+            Some(current_output),
+        ) = (
+            self.previous_output_timing_16,
+            self.previous_samples_per_au,
+            frame.truehd_effective_output_timing_16,
+        ) else {
+            return true;
+        };
+        let expected = previous_output.wrapping_add(previous_samples_per_au as u16);
+        current_output != expected
+            || frame.truehd_restart_output_timings.is_empty()
+            || frame.truehd_restart_output_timings.iter()
+                .any(|timing| timing.output_timing_16 != expected)
+    }
 }
 
 /// A selected-frame sink that repairs TrueHD lossless checks and dependent
@@ -100,6 +303,7 @@ pub struct TrueHdRepairingFrameSink<W: PlaylistFrameSink> {
     inner: W,
     processor: Option<crate::TrueHdStreamProcessor>,
     validator: Option<Box<crate::TrueHdStreamValidator>>,
+    normalizer: Option<TrueHdRateOnlyBranchNormalizer>,
     report: std::rc::Rc<std::cell::RefCell<TrueHdOutputRepairReport>>,
 }
 
@@ -125,7 +329,8 @@ impl<W: PlaylistFrameSink> TrueHdRepairingFrameSink<W> {
         } else {
             None
         };
-        Ok((Self { inner, processor, validator, report: std::rc::Rc::clone(&report) }, report))
+        let normalizer = enabled.then(TrueHdRateOnlyBranchNormalizer::default);
+        Ok((Self { inner, processor, validator, normalizer, report: std::rc::Rc::clone(&report) }, report))
     }
 }
 
@@ -135,9 +340,18 @@ impl<W: PlaylistFrameSink> PlaylistFrameSink for TrueHdRepairingFrameSink<W> {
             ensure!(frame.codec == StreamCodec::TrueHd,
                 "TrueHD repair sink received a non-TrueHD frame");
             let before = processor.summary();
+            let normalization = if let Some(normalizer) = self.normalizer.as_mut() {
+                normalizer.observe(&mut frame)?
+            } else {
+                TrueHdRateNormalization::NotApplied
+            };
+            if normalization == TrueHdRateNormalization::BranchPoint {
+                self.report.borrow_mut().normalized_branch_output_offsets
+                    .push(before.input_bytes as u64);
+            }
             let mut patched = Vec::with_capacity(frame.compressed_bytes.len());
-            // Preserve the source-side branch marker: the selected output may no
-            // longer contain the outgoing AU that let the output parser infer it.
+            // Preserve a source-side branch marker unless the normalizer has
+            // proved that this was only a peak-rate declaration change.
             if frame.parser_branch_advance_samples.is_some() {
                 processor.mark_next_access_unit_as_branch_restart();
                 self.report.borrow_mut().branch_restart_output_offsets
@@ -506,8 +720,12 @@ pub struct PlaylistStreamWriterReport {
     pub truehd_lossless_mismatch_details_omitted: usize,
     pub truehd_restart_headers_repaired: Option<usize>,
     pub truehd_substreams_reintegrity_updated: Option<usize>,
-    /// Source-confirmed branch restart offsets in the assembled TrueHD output.
+    /// Source-confirmed branch restart offsets in the assembled TrueHD output
+    /// that remain after conservative normalisation.
     pub truehd_branch_restart_output_offsets: Vec<u64>,
+    /// Source-confirmed rate-only branch points normalised without changing
+    /// input_timing or output_timing.
+    pub truehd_normalized_branch_output_offsets: Vec<u64>,
     /// Independent validator summary from the same in-memory bytes sent to the sink.
     pub truehd_output_validation: Option<crate::TrueHdValidationSummary>,
 }
