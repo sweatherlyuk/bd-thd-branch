@@ -461,9 +461,9 @@ impl PlaylistStreamPlan {
                 &mut on_transport_packet,
             ).context("processing playlist-wide separate/interleaved audio and video outputs")?;
         let mut truehd_writer_report = truehd_writer.finish()?;
-        attach_truehd_repair_report(&mut truehd_writer_report, &repair_report);
         let ac3_writer_report = ac3_writer.finish()?;
         let truehd_sinks = truehd_writer.into_inner()?.into_inner();
+        attach_truehd_repair_report(&mut truehd_writer_report, &repair_report);
         let ac3_sinks = ac3_writer.into_inner()?;
         let (truehd_output, truehd_merge_sink) = truehd_sinks.into_parts();
         let (ac3_output, ac3_merge_sink) = ac3_sinks.into_parts();
