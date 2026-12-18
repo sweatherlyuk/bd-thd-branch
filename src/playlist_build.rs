@@ -3753,7 +3753,7 @@ pub fn build_playlist_candidates_with_strategy(
     let truehd_output_validation =
         stream_report.truehd_writer.truehd_output_validation.clone();
 
-    // Publish only after streaming and the independent completed-file audit finish.
+    // Publish only after streaming and the independent in-memory output audit finish.
     if write_separate {
         truehd_temp.persist(&truehd_output_path)
             .map_err(|error| error.error)
