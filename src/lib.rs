@@ -643,7 +643,7 @@ pub struct StreamReport {
 }
 
 /// Aggregate result from a streaming TrueHD parser/decoder pass.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TrueHdValidationSummary {
     pub access_units: u64,
     pub total_decoded_samples: u64,
@@ -692,6 +692,7 @@ pub struct TrueHdStreamValidator {
     substream_crc_errors: usize,
     substream_layout_errors: usize,
     source_branch_restart_offsets: HashSet<u64>,
+    input_bytes: u64,
 }
 
 impl TrueHdStreamValidator {
@@ -725,6 +726,7 @@ impl TrueHdStreamValidator {
             substream_crc_errors: 0,
             substream_layout_errors: 0,
             source_branch_restart_offsets: HashSet::new(),
+            input_bytes: 0,
         })
     }
 
@@ -734,11 +736,19 @@ impl TrueHdStreamValidator {
         self.source_branch_restart_offsets.insert(output_byte_offset);
     }
 
+    /// Mark the next access unit at the current streaming input position as a
+    /// source-confirmed branch restart. This keeps markers aligned without readback.
+    pub fn mark_next_access_unit_as_branch_restart(&mut self) {
+        self.source_branch_restart_offsets.insert(self.input_bytes);
+    }
+
     /// Feed another byte range and drain every complete AU currently available.
     pub fn push_bytes(&mut self, bytes: &[u8]) -> Result<()> {
         if bytes.is_empty() {
             return Ok(());
         }
+        self.input_bytes = self.input_bytes.checked_add(bytes.len() as u64)
+            .context("TrueHD validator input byte count overflow")?;
         self.extractor.push_bytes(bytes);
         while let Some(extracted) = self.extractor.next() {
             let frame = match extracted {
