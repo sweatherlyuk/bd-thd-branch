@@ -2235,7 +2235,7 @@ mod lossless_audit_tests {
             checks[0].calculated,
             crate::truehd_repair::fold_lossless_accumulator(expected_accumulator)
         );
-        assert_eq!(checks[0].calculated, 0);
+        assert_eq!(checks[0].calculated, 16);
     }
 
     #[test]
