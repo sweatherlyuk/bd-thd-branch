@@ -59,6 +59,7 @@ fn attach_truehd_repair_report(
         report.truehd_substreams_reintegrity_updated = Some(repair.substreams_reintegrity_updated);
         report.truehd_branch_restart_output_offsets = repair.branch_restart_output_offsets.clone();
     }
+    report.truehd_output_validation = repair.validation_summary.clone();
 }
 
 impl PlaylistStreamPlan {
@@ -196,7 +197,7 @@ impl PlaylistStreamPlan {
         let repair_enabled = self.repair_truehd_lossless_checks;
         let mut reader = SegmentedReader::with_sources(self.sources());
         let (truehd_sink, ac3_sink, merge_handle) = InterleavedFrameSink::pair(output);
-        let (truehd_sink, repair_report) = TrueHdRepairingFrameSink::new(truehd_sink, repair_enabled);
+        let (truehd_sink, repair_report) = TrueHdRepairingFrameSink::new(truehd_sink, repair_enabled)?;
         let mut truehd_writer =
             PlaylistStreamWriter::new(StreamCodec::TrueHd, items.clone(), truehd_sink)?;
         let mut ac3_writer =
@@ -220,9 +221,9 @@ impl PlaylistStreamPlan {
             ).context("processing playlist-wide interleaved audio stream")?;
 
         let mut truehd_writer_report = truehd_writer.finish()?;
-        attach_truehd_repair_report(&mut truehd_writer_report, &repair_report);
         let ac3_writer_report = ac3_writer.finish()?;
-        drop(truehd_writer.into_inner()?);
+        drop(truehd_writer.into_inner()?.into_inner());
+        attach_truehd_repair_report(&mut truehd_writer_report, &repair_report);
         drop(ac3_writer.into_inner()?);
         let (interleaved_merge, output) = merge_handle.finish()?;
 
@@ -261,7 +262,7 @@ impl PlaylistStreamPlan {
         let (truehd_merge_sink, ac3_merge_sink, merge_handle) =
             InterleavedFrameSink::pair(interleaved_output);
         let truehd_sink = TeePlaylistFrameSink::new(truehd_output, truehd_merge_sink);
-        let (truehd_sink, repair_report) = TrueHdRepairingFrameSink::new(truehd_sink, repair_enabled);
+        let (truehd_sink, repair_report) = TrueHdRepairingFrameSink::new(truehd_sink, repair_enabled)?;
         let ac3_sink = TeePlaylistFrameSink::new(ac3_output, ac3_merge_sink);
         let mut truehd_writer =
             PlaylistStreamWriter::new(StreamCodec::TrueHd, items.clone(), truehd_sink)?;
@@ -286,9 +287,9 @@ impl PlaylistStreamPlan {
             ).context("processing playlist-wide separate and interleaved audio outputs")?;
 
         let mut truehd_writer_report = truehd_writer.finish()?;
-        attach_truehd_repair_report(&mut truehd_writer_report, &repair_report);
         let ac3_writer_report = ac3_writer.finish()?;
         let truehd_sinks = truehd_writer.into_inner()?.into_inner();
+        attach_truehd_repair_report(&mut truehd_writer_report, &repair_report);
         let ac3_sinks = ac3_writer.into_inner()?;
         let (truehd_output, truehd_merge_sink) = truehd_sinks.into_parts();
         let (ac3_output, ac3_merge_sink) = ac3_sinks.into_parts();
@@ -408,7 +409,7 @@ impl PlaylistStreamPlan {
         let items = self.stream_items();
         let repair_enabled = self.repair_truehd_lossless_checks;
         let mut reader = SegmentedReader::with_sources(self.sources());
-        let (truehd_sink, repair_report) = TrueHdRepairingFrameSink::new(truehd_output, repair_enabled);
+        let (truehd_sink, repair_report) = TrueHdRepairingFrameSink::new(truehd_output, repair_enabled)?;
         let mut truehd_writer = PlaylistStreamWriter::new(StreamCodec::TrueHd, items.clone(), truehd_sink)?;
         let mut ac3_writer = PlaylistStreamWriter::new(StreamCodec::Ac3, items, ac3_output)?;
         let (demux, mixed_audio, truehd) =
@@ -420,8 +421,8 @@ impl PlaylistStreamPlan {
                 &mut on_transport_packet,
             ).context("processing playlist-wide segmented audio/video stream")?;
         let mut truehd_writer_report = truehd_writer.finish()?;
-        attach_truehd_repair_report(&mut truehd_writer_report, &repair_report);
         let truehd_output = truehd_writer.into_inner()?.into_inner();
+        attach_truehd_repair_report(&mut truehd_writer_report, &repair_report);
         let ac3_writer_report = ac3_writer.finish()?;
         let ac3_output = ac3_writer.into_inner()?;
         Ok(PlaylistStreamRunOutput {
@@ -447,7 +448,7 @@ impl PlaylistStreamPlan {
         let mut reader = SegmentedReader::with_sources(self.sources());
         let (truehd_merge_sink, ac3_merge_sink, merge_handle) = InterleavedFrameSink::pair(interleaved_output);
         let truehd_sink = TeePlaylistFrameSink::new(truehd_output, truehd_merge_sink);
-        let (truehd_sink, repair_report) = TrueHdRepairingFrameSink::new(truehd_sink, repair_enabled);
+        let (truehd_sink, repair_report) = TrueHdRepairingFrameSink::new(truehd_sink, repair_enabled)?;
         let ac3_sink = TeePlaylistFrameSink::new(ac3_output, ac3_merge_sink);
         let mut truehd_writer = PlaylistStreamWriter::new(StreamCodec::TrueHd, items.clone(), truehd_sink)?;
         let mut ac3_writer = PlaylistStreamWriter::new(StreamCodec::Ac3, items, ac3_sink)?;
