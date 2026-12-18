@@ -2051,6 +2051,21 @@ mod lossless_audit_tests {
     }
 
     #[test]
+    fn readback_validator_honours_source_branch_restart_marker() {
+        const OUTGOING_LEN: usize = 6404;
+        let captured = include_bytes!("../tests/fixtures/truehd-branch-pair.thd");
+        let incoming = &captured[OUTGOING_LEN..];
+        let mut validator = TrueHdStreamValidator::new_all_presentations().unwrap();
+        validator.mark_branch_restart_at_offset(0);
+        validator.push_bytes(incoming).unwrap();
+        let report = validator.finish();
+        assert_eq!(report.parse_errors, 0);
+        assert_eq!(report.decode_errors, 0);
+        assert_eq!(report.lossless_check_mismatch_count, 0);
+        assert!(report.lossless_checks_skipped_after_branch >= 3);
+    }
+
+    #[test]
     fn readback_validator_detects_corrupt_truehd_integrity_fields() {
         let clean = truehd::process::EXAMPLE_DATA.to_vec();
         let mut extractor = Extractor::default();
