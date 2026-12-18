@@ -123,6 +123,11 @@ impl<W: PlaylistFrameSink> PlaylistFrameSink for TrueHdRepairingFrameSink<W> {
                 "TrueHD repair sink received a non-TrueHD frame");
             let before = processor.summary();
             let mut patched = Vec::with_capacity(frame.compressed_bytes.len());
+            // Preserve the source-side branch marker: the selected output may no
+            // longer contain the outgoing AU that let the output parser infer it.
+            if frame.parser_branch_advance_samples.is_some() {
+                processor.mark_next_access_unit_as_branch_restart();
+            }
             processor.push_bytes(&frame.compressed_bytes, |au| {
                 patched.extend_from_slice(au.bytes);
                 Ok(())
