@@ -265,7 +265,7 @@ impl LosslessAuditState {
                     expected: header.lossless_check,
                     calculated,
                     status: if branch_restart {
-                        "branch-check-rewritten-for-continuous-decoder".into()
+                        "not-compared-after-branch".into()
                     } else if calculated == header.lossless_check {
                         "passed".into()
                     } else {
@@ -2172,7 +2172,7 @@ mod lossless_audit_tests {
             .unwrap();
 
         assert_eq!(checks.len(), 1);
-        assert_eq!(checks[0].status, "branch-check-rewritten-for-continuous-decoder");
+        assert_eq!(checks[0].status, "not-compared-after-branch");
         assert_eq!(restart_accumulators, vec![(0, 0x1234_5678)],
             "the branch restart check must be rewritten for FFmpeg's pre-branch accumulator");
         assert_eq!(state.accumulator, 8,

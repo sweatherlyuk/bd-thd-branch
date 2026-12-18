@@ -10,9 +10,11 @@ use std::{cell::RefCell, collections::HashMap, io::Write, rc::Rc};
 
 use crate::{
     Ac3Candidate, FrameDisposition, FrameProvenance, FrameSelectionDecision,
-    PesFrameAnchor, PhysicalSourceSpan, PlayItemTiming, PlaylistPtsMapper,
-    FrameMatchingStrategy, StreamCodec, StreamFrame, TrueHdAccessUnit,
+    PlayItemTiming, PlaylistPtsMapper, FrameMatchingStrategy, StreamCodec, StreamFrame,
+    TrueHdAccessUnit,
 };
+#[cfg(test)]
+use crate::{PesFrameAnchor, PhysicalSourceSpan};
 
 #[derive(Debug, Clone)]
 pub struct StreamPlaylistItem {
