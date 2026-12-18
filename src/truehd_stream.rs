@@ -105,6 +105,9 @@ pub struct TrueHdStreamProcessor {
     allow_unclassified_gaps: bool,
     allowed_timestamp_prefix_ends: HashSet<usize>,
     repair_lossless_checks: bool,
+    /// The playlist selector can identify a branch from the source stream even
+    /// when dropping the outgoing AU means the output parser no longer sees it.
+    next_access_unit_is_branch_restart: bool,
     lossless_states: [crate::LosslessAuditState; 4],
 }
 
@@ -126,6 +129,7 @@ impl TrueHdStreamProcessor {
             allow_unclassified_gaps: false,
             allowed_timestamp_prefix_ends: HashSet::new(),
             repair_lossless_checks: false,
+            next_access_unit_is_branch_restart: false,
             lossless_states: std::array::from_fn(|_| crate::LosslessAuditState::default()),
         }
     }
@@ -149,6 +153,12 @@ impl TrueHdStreamProcessor {
     /// timestamp prefix. The prefix remains in the byte stream, but is not an AU.
     pub fn allow_timestamp_prefix_end(&mut self, filtered_end_offset: usize) {
         self.allowed_timestamp_prefix_ends.insert(filtered_end_offset);
+    }
+
+    /// Mark the next extracted AU as the incoming side of a source-confirmed
+    /// playlist branch. The marker is consumed by exactly one AU.
+    pub fn mark_next_access_unit_as_branch_restart(&mut self) {
+        self.next_access_unit_is_branch_restart = true;
     }
 
     /// Supply another input chunk and synchronously deliver every complete AU
@@ -338,6 +348,7 @@ impl TrueHdStreamProcessor {
                 }
             }
 
+            let explicit_branch_restart = std::mem::take(&mut self.next_access_unit_is_branch_restart);
             let parsed = self.parser.parse_recovering(&frame);
             // ExtractedFrame stores immutable shared bytes. Only allocate a mutable
             // AU copy when this processor is explicitly operating as the output patcher.
@@ -387,8 +398,9 @@ impl TrueHdStreamProcessor {
                 ) {
                     Ok(presentations) => {
                         if self.repair_lossless_checks {
-                            let branch_restart = self.parser.branches().iter()
-                                .any(|branch| branch.au_index as u64 == frame.index);
+                            let branch_restart = explicit_branch_restart
+                                || self.parser.branches().iter()
+                                    .any(|branch| branch.byte_offset == frame.offset);
                             let mut restart_accumulators = Vec::new();
                             for (presentation, decoded) in presentations.iter().enumerate() {
                                 if let Some(decoded) = decoded {
@@ -585,6 +597,30 @@ mod tests {
         assert_eq!(report.parse_errors, 0);
         assert_eq!(report.decode_errors, 0);
         assert_eq!(report.lossless_check_mismatch_count, 0);
+    }
+
+    #[test]
+    fn source_branch_marker_skips_restart_checks_without_output_parser_branch_event() {
+        // The incoming AU is a major sync, but when presented to a fresh output
+        // parser there is no preceding AU from which it could infer the splice.
+        const OUTGOING_LEN: usize = 6404;
+        let captured = include_bytes!("../tests/fixtures/truehd-branch-pair.thd");
+        let incoming = &captured[OUTGOING_LEN..];
+        let mut processor = TrueHdStreamProcessor::new_with_lossless_repair();
+        let mut patched = Vec::new();
+        processor.mark_next_access_unit_as_branch_restart();
+        processor.push_bytes(incoming, |au| {
+            patched.extend_from_slice(au.bytes);
+            Ok(())
+        }).unwrap();
+
+        let summary = processor.summary();
+        assert_eq!(summary.access_units, 1);
+        assert_eq!(summary.parse_errors, 0);
+        assert_eq!(summary.decode_errors, 0);
+        assert_eq!(summary.lossless_checks_examined, 0);
+        assert!(summary.lossless_checks_skipped_after_branch >= 3);
+        assert!(!patched.is_empty());
     }
 
     #[test]
