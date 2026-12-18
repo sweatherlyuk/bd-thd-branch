@@ -289,8 +289,14 @@ impl LosslessAuditState {
             ensure!((8..=160).contains(&block_samples), "parsed TrueHD block size is outside 8..=160");
             let end = sample_offset.checked_add(block_samples)
                 .context("TrueHD block sample offset overflow")?;
-            ensure!(end <= decoded.sample_length && end <= decoded.pcm_data.len(),
-                "TrueHD parsed block samples exceed decoded PCM length");
+            // The decoder's lossless_check accumulator covers every sample in
+            // the decoded blocks, including trailing samples later excluded by
+            // the terminator's zero_samples field. sample_length is the valid
+            // output-PCM range; pcm_data.len() is the full decoded AU range.
+            ensure!(decoded.sample_length <= decoded.pcm_data.len(),
+                "TrueHD valid sample length exceeds decoded PCM buffer");
+            ensure!(end <= decoded.pcm_data.len(),
+                "TrueHD parsed block samples exceed decoded PCM buffer");
             if let Some(max_matrix) = self.max_matrix_channel {
                 crate::truehd_repair::accumulate_decoded_pcm(
                     &mut self.accumulator,
@@ -301,9 +307,9 @@ impl LosslessAuditState {
             }
             sample_offset = end;
         }
-        ensure!(sample_offset == decoded.sample_length,
-            "TrueHD parsed block sample count ({sample_offset}) does not match decoded PCM sample count ({})",
-            decoded.sample_length);
+        ensure!(sample_offset == decoded.pcm_data.len(),
+            "TrueHD parsed block sample count ({sample_offset}) does not match decoded PCM buffer length ({})",
+            decoded.pcm_data.len());
         Ok((reports, restart_accumulators))
     }
 }
@@ -2172,6 +2178,64 @@ mod lossless_audit_tests {
             "a branch restart header must not be rewritten from the outgoing stream's PCM");
         assert_eq!(state.accumulator, 8,
             "the new stream's samples must still seed the following lossless check");
+    }
+
+    #[test]
+    fn lossless_audit_includes_terminator_zero_samples_in_decoded_block_accumulator() {
+        // The terminator makes only the first 12 samples valid output, but the
+        // decoder accumulated all 16 decoded block samples before reading it.
+        let mut first_au = AccessUnit::default();
+        let mut first_block = Block::default();
+        first_block.restart_header = Some(restart(0));
+        let second_block = Block::default();
+        first_au.substream_segment[0] = SubstreamSegment {
+            block: vec![first_block, second_block],
+            ..Default::default()
+        };
+
+        let mut pcm = [[0; 16]; 16];
+        for (index, sample) in pcm.iter_mut().enumerate() {
+            sample[0] = (index + 1) as i32;
+        }
+        let first_decoded = DecodedAccessUnit {
+            sampling_frequency: 48000,
+            sample_length: 12,
+            channel_count: 1,
+            pcm_data: pcm.to_vec(),
+            channel_labels: Vec::new(),
+            oamd: Vec::new(),
+            is_duplicate: false,
+            substream_info_changed: false,
+        };
+
+        let mut state = LosslessAuditState::default();
+        state.consume_access_unit(&first_au, &first_decoded, 0, 10, false).unwrap();
+
+        // The next AU's restart header checks the accumulator from all 16
+        // samples, including samples 12..16 excluded from valid output PCM.
+        let mut next_au = AccessUnit::default();
+        let mut next_block = Block::default();
+        next_block.restart_header = Some(restart(0));
+        next_au.substream_segment[0].block.push(next_block);
+        let next_decoded = DecodedAccessUnit {
+            sampling_frequency: 48000,
+            sample_length: 8,
+            channel_count: 1,
+            pcm_data: vec![[0; 16]; 8],
+            channel_labels: Vec::new(),
+            oamd: Vec::new(),
+            is_duplicate: false,
+            substream_info_changed: false,
+        };
+
+        let checks = state.consume_access_unit(&next_au, &next_decoded, 0, 11, false).unwrap();
+        let expected_accumulator = (1u32..=16).fold(0, |acc, value| acc ^ value);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(
+            checks[0].calculated,
+            crate::truehd_repair::fold_lossless_accumulator(expected_accumulator)
+        );
+        assert_eq!(checks[0].calculated, 0);
     }
 
     #[test]
