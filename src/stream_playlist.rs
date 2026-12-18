@@ -99,14 +99,14 @@ pub struct TrueHdOutputRepairReport {
 pub struct TrueHdRepairingFrameSink<W: PlaylistFrameSink> {
     inner: W,
     processor: Option<crate::TrueHdStreamProcessor>,
-    validator: Option<crate::TrueHdStreamValidator>,
+    validator: Option<Box<crate::TrueHdStreamValidator>>,
     report: std::rc::Rc<std::cell::RefCell<TrueHdOutputRepairReport>>,
 }
 
 impl<W: PlaylistFrameSink> TrueHdRepairingFrameSink<W> {
     pub fn into_inner(mut self) -> W {
         if let Some(validator) = self.validator.take() {
-            self.report.borrow_mut().validation_summary = Some(validator.finish());
+            self.report.borrow_mut().validation_summary = Some((*validator).finish());
         }
         self.inner
     }
@@ -120,7 +120,11 @@ impl<W: PlaylistFrameSink> TrueHdRepairingFrameSink<W> {
             ..TrueHdOutputRepairReport::default()
         }));
         let processor = enabled.then(crate::TrueHdStreamProcessor::new_with_lossless_repair);
-        let validator = enabled.then(crate::TrueHdStreamValidator::new_all_presentations).transpose()?;
+        let validator = if enabled {
+            Some(Box::new(crate::TrueHdStreamValidator::new_all_presentations()?))
+        } else {
+            None
+        };
         Ok((Self { inner, processor, validator, report: std::rc::Rc::clone(&report) }, report))
     }
 }
