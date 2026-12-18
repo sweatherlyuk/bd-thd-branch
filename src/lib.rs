@@ -2251,7 +2251,7 @@ mod lossless_audit_tests {
             ..Default::default()
         };
 
-        let mut pcm = [[0; 16]; 160];
+        let mut pcm = [[0; 16]; 16];
         for (index, sample) in pcm.iter_mut().take(8).enumerate() {
             sample[0] = (index + 1) as i32;
         }
