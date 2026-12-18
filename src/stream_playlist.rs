@@ -488,6 +488,8 @@ pub struct PlaylistStreamWriterReport {
     pub truehd_lossless_mismatch_details_omitted: usize,
     pub truehd_restart_headers_repaired: Option<usize>,
     pub truehd_substreams_reintegrity_updated: Option<usize>,
+    /// Source-confirmed branch restart offsets in the assembled TrueHD output.
+    pub truehd_branch_restart_output_offsets: Vec<u64>,
 }
 
 /// Checked arithmetic shared by the streaming writer and diagnostic duration reports.
