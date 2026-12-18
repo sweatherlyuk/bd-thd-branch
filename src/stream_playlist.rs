@@ -87,6 +87,8 @@ pub struct TrueHdOutputRepairReport {
     pub lossless_mismatch_details_omitted: usize,
     pub restart_headers_patched: usize,
     pub substreams_reintegrity_updated: usize,
+    /// Output byte offsets of selected AUs identified as source-side branch restarts.
+    pub branch_restart_output_offsets: Vec<u64>,
 }
 
 /// A selected-frame sink that repairs TrueHD lossless checks and dependent
@@ -127,6 +129,8 @@ impl<W: PlaylistFrameSink> PlaylistFrameSink for TrueHdRepairingFrameSink<W> {
             // longer contain the outgoing AU that let the output parser infer it.
             if frame.parser_branch_advance_samples.is_some() {
                 processor.mark_next_access_unit_as_branch_restart();
+                self.report.borrow_mut().branch_restart_output_offsets
+                    .push(before.input_bytes as u64);
             }
             processor.push_bytes(&frame.compressed_bytes, |au| {
                 patched.extend_from_slice(au.bytes);
