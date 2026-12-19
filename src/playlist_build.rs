@@ -3771,8 +3771,10 @@ pub fn build_playlist_candidates_with_strategy_and_reverse_drop(
                 "lossless_check_mismatch_count": truehd_lossless_check_mismatches_before_repair.unwrap_or(0),
                 "lossless_mismatch_records_omitted": truehd_lossless_mismatch_details_omitted,
                 "modified_au_records_omitted": stream_report.truehd_writer.truehd_modified_access_units_omitted,
+                "branch_restart_check_comparison_count": stream_report.truehd_writer.truehd_branch_restart_check_comparisons.len(),
             },
             "modified_access_units": stream_report.truehd_writer.truehd_modified_access_units,
+            "branch_restart_check_comparisons": stream_report.truehd_writer.truehd_branch_restart_check_comparisons,
             "lossless_mismatches": truehd_lossless_mismatch_details,
         })).context("serializing TrueHD modification audit")?;
         fs::write(&path, json)
