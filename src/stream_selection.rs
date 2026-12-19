@@ -890,7 +890,7 @@ struct DropDecision {
 /// The sole TrueHD removal policy for both matching strategies. Duplicate
 /// detection is strategy-specific: OutputTiming uses the decoder duplicate-time
 /// flag; PCM uses decoded-sample equality. Once a duplicate is confirmed, the
-/// incoming AU's sync state alone determines which side is removed.
+/// outgoing/incoming sync-state pair determines which side is removed.
 fn truehd_drop_decision(
     strategy: FrameMatchingStrategy,
     outgoing: Option<&StreamFrame>,
@@ -939,10 +939,13 @@ fn truehd_drop_decision(
         };
     }
 
-    let default_target = match incoming.major_sync {
-        Some(true) => DropTarget::Outgoing,
-        Some(false) => DropTarget::Incoming,
-        None => DropTarget::None,
+    // Preserve the established four-way sync matrix:
+    // minor/minor -> outgoing; minor/major -> outgoing;
+    // major/minor -> incoming; major/major -> outgoing.
+    let default_target = match (outgoing.and_then(|frame| frame.major_sync), incoming.major_sync) {
+        (Some(true), Some(false)) => DropTarget::Incoming,
+        (Some(false | true), Some(false | true)) => DropTarget::Outgoing,
+        _ => DropTarget::None,
     };
     let target = if reverse_drop {
         match default_target {
@@ -953,24 +956,23 @@ fn truehd_drop_decision(
     } else {
         default_target
     };
-    let reason = match (target, incoming.major_sync, strategy, reverse_drop) {
-        (DropTarget::Outgoing, Some(true), FrameMatchingStrategy::OutputTiming, false) =>
-            "dropped_outgoing_duplicate_before_incoming_major_sync",
-        (DropTarget::Incoming, Some(false), FrameMatchingStrategy::OutputTiming, false) =>
-            "dropped_incoming_minor_sync_duplicate",
-        (DropTarget::Outgoing, Some(false), FrameMatchingStrategy::OutputTiming, true) =>
+    let reason = match (target, strategy, reverse_drop) {
+        (DropTarget::Outgoing, FrameMatchingStrategy::OutputTiming, false) =>
+            "dropped_outgoing_duplicate_by_sync_matrix",
+        (DropTarget::Incoming, FrameMatchingStrategy::OutputTiming, false) =>
+            "dropped_incoming_duplicate_by_sync_matrix",
+        (DropTarget::Outgoing, FrameMatchingStrategy::Pcm, false) =>
+            "dropped_outgoing_pcm_duplicate_by_sync_matrix",
+        (DropTarget::Incoming, FrameMatchingStrategy::Pcm, false) =>
+            "dropped_incoming_pcm_duplicate_by_sync_matrix",
+        (DropTarget::Outgoing, FrameMatchingStrategy::OutputTiming, true) =>
             "dropped_outgoing_duplicate_reversed_policy",
-        (DropTarget::Incoming, Some(true), FrameMatchingStrategy::OutputTiming, true) =>
+        (DropTarget::Incoming, FrameMatchingStrategy::OutputTiming, true) =>
             "dropped_incoming_duplicate_reversed_policy",
-        (DropTarget::Outgoing, Some(true), FrameMatchingStrategy::Pcm, false) =>
-            "dropped_outgoing_pcm_duplicate_before_incoming_major_sync",
-        (DropTarget::Incoming, Some(false), FrameMatchingStrategy::Pcm, false) =>
-            "dropped_incoming_minor_sync_pcm_duplicate",
-        (DropTarget::Outgoing, Some(false), FrameMatchingStrategy::Pcm, true) =>
+        (DropTarget::Outgoing, FrameMatchingStrategy::Pcm, true) =>
             "dropped_outgoing_pcm_duplicate_reversed_policy",
-        (DropTarget::Incoming, Some(true), FrameMatchingStrategy::Pcm, true) =>
+        (DropTarget::Incoming, FrameMatchingStrategy::Pcm, true) =>
             "dropped_incoming_pcm_duplicate_reversed_policy",
-        (DropTarget::None, None, _, _) => "duplicate_sync_state_unknown_retained",
         _ => "duplicate_sync_state_unknown_retained",
     };
     DropDecision { target, reason }
@@ -1225,48 +1227,56 @@ mod tests {
     }
 
     #[test]
-    fn truehd_pcm_duplicate_resolution_uses_only_incoming_sync_state() {
+    fn truehd_pcm_duplicate_resolution_uses_the_outgoing_incoming_sync_matrix() {
         for outgoing_major in [false, true] {
             for incoming_major in [false, true] {
-                for next_major in [false, true] {
-                    let outgoing = frame(StreamCodec::TrueHd, 0, 0, 0, Some(outgoing_major), &[1.0, 2.0]);
-                    let incoming = frame(StreamCodec::TrueHd, 1, 4, 1, Some(incoming_major), &[1.0, 2.0]);
-                    let next = frame(StreamCodec::TrueHd, 1, 8, 2, Some(next_major), &[3.0, 4.0]);
-                    let result = truehd_drop_decision(
-                        FrameMatchingStrategy::Pcm, Some(&outgoing), &incoming,
-                        Some(&next), true, false,
-                    );
-                    let expected = if incoming_major {
-                        DropTarget::Outgoing
-                    } else {
-                        DropTarget::Incoming
-                    };
-                    assert_eq!(
-                        result.target, expected,
-                        "outgoing_major={outgoing_major}, incoming_major={incoming_major}, next_major={next_major}",
-                    );
-                }
+                let outgoing = frame(
+                    StreamCodec::TrueHd, 0, 0, 0, Some(outgoing_major), &[1.0, 2.0],
+                );
+                let incoming = frame(
+                    StreamCodec::TrueHd, 1, 4, 1, Some(incoming_major), &[1.0, 2.0],
+                );
+                let result = truehd_drop_decision(
+                    FrameMatchingStrategy::Pcm, Some(&outgoing), &incoming, None, true, false,
+                );
+                let expected = if outgoing_major && !incoming_major {
+                    DropTarget::Incoming
+                } else {
+                    DropTarget::Outgoing
+                };
+                assert_eq!(result.target, expected,
+                    "outgoing_major={outgoing_major}, incoming_major={incoming_major}");
             }
         }
     }
 
     #[test]
-    fn reversed_truehd_duplicate_policy_drops_the_opposite_side_for_both_sync_states() {
-        for incoming_major in [false, true] {
-            let outgoing = frame(StreamCodec::TrueHd, 0, 0, 0, Some(true), &[1.0, 2.0]);
-            let incoming = frame(
-                StreamCodec::TrueHd, 1, 4, 1, Some(incoming_major), &[1.0, 2.0],
-            );
-            let result = truehd_drop_decision(
-                FrameMatchingStrategy::Pcm, Some(&outgoing), &incoming, None, true, true,
-            );
-            let expected = if incoming_major {
-                DropTarget::Incoming
-            } else {
-                DropTarget::Outgoing
-            };
-            assert_eq!(result.target, expected, "incoming_major={incoming_major}");
-            assert!(result.reason.contains("reversed_policy"));
+    fn reversed_truehd_duplicate_policy_inverts_all_four_sync_combinations() {
+        for outgoing_major in [false, true] {
+            for incoming_major in [false, true] {
+                let outgoing = frame(
+                    StreamCodec::TrueHd, 0, 0, 0, Some(outgoing_major), &[1.0, 2.0],
+                );
+                let incoming = frame(
+                    StreamCodec::TrueHd, 1, 4, 1, Some(incoming_major), &[1.0, 2.0],
+                );
+                let result = truehd_drop_decision(
+                    FrameMatchingStrategy::Pcm, Some(&outgoing), &incoming, None, true, true,
+                );
+                let default_target = if outgoing_major && !incoming_major {
+                    DropTarget::Incoming
+                } else {
+                    DropTarget::Outgoing
+                };
+                let expected = if default_target == DropTarget::Outgoing {
+                    DropTarget::Incoming
+                } else {
+                    DropTarget::Outgoing
+                };
+                assert_eq!(result.target, expected,
+                    "outgoing_major={outgoing_major}, incoming_major={incoming_major}");
+                assert!(result.reason.contains("reversed_policy"));
+            }
         }
     }
 
