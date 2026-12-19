@@ -213,7 +213,6 @@ impl PlaylistStreamPlan {
         let items = self.stream_items();
         let repair_enabled = self.repair_truehd_lossless_checks;
         let reverse_drop = self.reverse_truehd_duplicate_drop;
-        let reverse_drop = self.reverse_truehd_duplicate_drop;
         let mut reader = SegmentedReader::with_sources(self.sources());
         let (truehd_sink, ac3_sink, merge_handle) = InterleavedFrameSink::pair(output);
         let (truehd_sink, repair_report) = TrueHdRepairingFrameSink::new(truehd_sink, repair_enabled)?;
