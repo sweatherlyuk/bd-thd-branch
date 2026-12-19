@@ -79,6 +79,22 @@ pub trait PlaylistFrameSink {
 
 /// Summary of the in-stream TrueHD integrity pass performed immediately before
 /// selected access units are written to their destination.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TrueHdBranchRestartCheckComparison {
+    pub output_access_unit_index: usize,
+    pub play_item_index: usize,
+    pub clip_id: String,
+    pub source_offset: u64,
+    pub presentation_index: usize,
+    pub block_index: usize,
+    pub output_timing_16: u16,
+    pub outgoing_stored_check: Option<u8>,
+    pub incoming_original_check: u8,
+    pub calculated_check: u8,
+    pub patched_check: u8,
+    pub lossless_accumulator: Option<u32>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrueHdOutputRepairReport {
     pub enabled: bool,
@@ -96,6 +112,8 @@ pub struct TrueHdOutputRepairReport {
     /// Output byte offsets of selected AUs identified as source-side branch restarts
     /// that could not be safely normalised into the continuous timing model.
     pub branch_restart_output_offsets: Vec<u64>,
+    /// Side-by-side source and repaired values for incoming branch restart headers.
+    pub branch_restart_check_comparisons: Vec<TrueHdBranchRestartCheckComparison>,
     /// Independent audit of the patched bytes supplied to the output sink.
     pub validation_summary: Option<crate::TrueHdValidationSummary>,
 }
@@ -192,11 +210,48 @@ impl<W: PlaylistFrameSink> PlaylistFrameSink for TrueHdRepairingFrameSink<W> {
                     modification.playlist_pts_90khz_subticks = frame.pts_90khz_subticks;
                     for restart in &mut modification.restart_headers {
                         restart.playlist_pts_90khz_subticks = frame.pts_90khz_subticks;
+                        restart.outgoing_lossless_check = frame.truehd_boundary_outgoing_lossless_checks
+                            .iter()
+                            .find(|source| source.presentation_index == restart.presentation_index
+                                && source.block_index == restart.block_index)
+                            .map(|source| source.stored_check);
                     }
                     modification.pes_anchors = frame.provenance.pes_anchors.clone();
                     modification.physical_sources = frame.provenance.physical_sources.clone();
                     modification
-                });
+                })
+                .collect::<Vec<_>>();
+            if frame.parser_branch_advance_samples.is_some() {
+                for incoming in &frame.truehd_restart_lossless_checks {
+                    let matching_modification = new_modifications.iter()
+                        .flat_map(|au| au.restart_headers.iter())
+                        .find(|restart| restart.presentation_index == incoming.presentation_index
+                            && restart.block_index == incoming.block_index);
+                    let calculated_check = matching_modification
+                        .map(|restart| restart.patched_lossless_check)
+                        .unwrap_or(incoming.stored_check);
+                    report.branch_restart_check_comparisons.push(
+                        TrueHdBranchRestartCheckComparison {
+                            output_access_unit_index: progress.access_units.saturating_sub(1),
+                            play_item_index: frame.play_item_index,
+                            clip_id: frame.clip_id.clone(),
+                            source_offset: frame.source_offset,
+                            presentation_index: incoming.presentation_index,
+                            block_index: incoming.block_index,
+                            output_timing_16: incoming.output_timing_16,
+                            outgoing_stored_check: frame.truehd_boundary_outgoing_lossless_checks
+                                .iter()
+                                .find(|source| source.presentation_index == incoming.presentation_index
+                                    && source.block_index == incoming.block_index)
+                                .map(|source| source.stored_check),
+                            incoming_original_check: incoming.stored_check,
+                            calculated_check,
+                            patched_check: calculated_check,
+                            lossless_accumulator: matching_modification.map(|restart| restart.lossless_accumulator),
+                        }
+                    );
+                }
+            }
             report.modified_access_units.extend(new_modifications);
             report.modified_access_units_omitted = progress.modified_access_units_omitted;
             report.restart_headers_patched = progress.restart_headers_patched;
@@ -536,6 +591,7 @@ pub struct PlaylistStreamWriterReport {
     /// Source-confirmed branch restart offsets in the assembled TrueHD output
     /// that remain after conservative normalisation.
     pub truehd_branch_restart_output_offsets: Vec<u64>,
+    pub truehd_branch_restart_check_comparisons: Vec<TrueHdBranchRestartCheckComparison>,
     /// Independent validator summary from the same in-memory bytes sent to the sink.
     pub truehd_output_validation: Option<crate::TrueHdValidationSummary>,
 }
