@@ -8,7 +8,7 @@ use std::{
 };
 use bd_thd_branch::truehd_stream::{TrueHdRestartCheckRecord, TrueHdStreamProcessor};
 use bd_thd_branch::{
-    build_playlist_candidates_with_strategy,
+    build_playlist_candidates_with_strategy_and_reverse_drop,
     build_playlist_timing_diagnostics_with_strategy_and_boundary_captures,
     extract_truehd_fragment,
     FrameMatchingStrategy,
@@ -39,6 +39,10 @@ enum Command {
             help="PCM matching at PlayItem joins, native TrueHD decoder duplicate-time flags, or no duplicate matching"
         )]
         frame_matching: String,
+        /// Reverse the default TrueHD duplicate policy: drop incoming for minor/minor,
+        /// minor/major and major/major; drop outgoing for major/minor.
+        #[arg(long)]
+        reverse_duplicate_drop: bool,
         /// Skip final TrueHD parser/decoder validation and lossless-check repair.
         /// By default validation runs and safely repairable lossless checks are fixed.
         #[arg(long)]
@@ -353,15 +357,17 @@ fn main(){ if let Err(error)=run(){ eprintln!("error: {error:#}"); std::process:
 
 fn run()->Result<()> {
     match Cli::parse().command {
-        Command::Process{disc_root,playlist,output_dir,audio_layout,frame_matching,skip_output_file_validation}=>{
+        Command::Process{disc_root,playlist,output_dir,audio_layout,frame_matching,reverse_duplicate_drop,skip_output_file_validation}=>{
             let playlist=resolve_playlist_argument(&disc_root,&playlist);
             let strategy=parse_frame_matching_strategy(&frame_matching);
             println!("Frame matching strategy:  {}",frame_matching_label(strategy));
             if strategy == FrameMatchingStrategy::OutputTiming {
                 println!("WARNING: output-timing matching uses native decoder duplicate-time flags across the trimmed TrueHD stream and produces a TrueHD-only elementary stream. The first trimmed AU is retained; --audio-layout is ignored and no AC-3 or interleaved output will be generated.");
             }
-            let report=build_playlist_candidates_with_strategy(
-                &disc_root,&playlist,&output_dir,&audio_layout,skip_output_file_validation,strategy,
+            println!("TrueHD duplicate-drop policy:  {}", if reverse_duplicate_drop { "reversed" } else { "default" });
+            let report=build_playlist_candidates_with_strategy_and_reverse_drop(
+                &disc_root,&playlist,&output_dir,&audio_layout,skip_output_file_validation,
+                strategy,reverse_duplicate_drop,
             ).with_context(||format!("processing playlist {}",playlist.display()))?;
             println!("Playlist:  {}",playlist.display());
             println!("PlayItems:  {}",report.disc_scan.play_item_count);
