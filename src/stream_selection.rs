@@ -1054,6 +1054,8 @@ mod tests {
             truehd_initial_timestamp_prefix: false,
             truehd_input_timing_16: None,
             truehd_restart_output_timings: Vec::new(),
+            truehd_restart_lossless_checks: Vec::new(),
+            truehd_boundary_outgoing_lossless_checks: Vec::new(),
             truehd_effective_output_timing_16: None,
             parser_branch_advance_samples: None,
             parser_branch_valid: None,
