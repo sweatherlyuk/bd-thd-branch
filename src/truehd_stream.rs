@@ -57,9 +57,11 @@ pub struct TrueHdStreamProgress {
     pub lossless_checks_examined: usize,
     pub lossless_check_mismatches: usize,
     pub lossless_mismatch_details_omitted: usize,
+    pub lossless_mismatch_detail_count: usize,
     pub modified_access_unit_count: usize,
     pub modified_byte_count: usize,
     pub modified_access_units_omitted: usize,
+    pub modified_access_unit_detail_count: usize,
     pub restart_headers_patched: usize,
     pub substreams_reintegrity_updated: usize,
 }
@@ -383,23 +385,24 @@ impl TrueHdStreamProcessor {
             lossless_checks_examined: summary.lossless_checks_examined,
             lossless_check_mismatches: summary.lossless_check_mismatches,
             lossless_mismatch_details_omitted: summary.lossless_mismatch_details_omitted,
+            lossless_mismatch_detail_count: summary.lossless_mismatch_details.len(),
             modified_access_unit_count: summary.modified_access_unit_count,
             modified_byte_count: summary.modified_byte_count,
             modified_access_units_omitted: summary.modified_access_units_omitted,
+            modified_access_unit_detail_count: summary.modified_access_units.len(),
             restart_headers_patched: summary.restart_headers_patched,
             substreams_reintegrity_updated: summary.substreams_reintegrity_updated,
         }
     }
 
-    /// Move newly accumulated repair diagnostics out of the processor so the
-    /// output sink can attach playlist provenance without repeatedly cloning
-    /// the complete bounded history.
-    pub fn take_lossless_mismatch_details(&mut self) -> Vec<TrueHdLosslessMismatch> {
-        std::mem::take(&mut self.summary.lossless_mismatch_details)
+    /// Borrow only mismatch records added since a previous progress snapshot.
+    pub fn lossless_mismatch_details_since(&self, start: usize) -> &[TrueHdLosslessMismatch] {
+        self.summary.lossless_mismatch_details.get(start..).unwrap_or(&[])
     }
 
-    pub fn take_modified_access_units(&mut self) -> Vec<TrueHdModifiedAccessUnit> {
-        std::mem::take(&mut self.summary.modified_access_units)
+    /// Borrow only modification records added since a previous progress snapshot.
+    pub fn modified_access_units_since(&self, start: usize) -> &[TrueHdModifiedAccessUnit] {
+        self.summary.modified_access_units.get(start..).unwrap_or(&[])
     }
 
     pub fn summary(&self) -> TrueHdStreamSummary {
