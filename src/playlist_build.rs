@@ -2,7 +2,8 @@
 //! Strategy estimates are accumulated from the same live selector decisions.
 //!
 //! PCM matching compares decoded audio at PlayItem joins; the TrueHD output-timing
-//! strategy uses the native decoder's duplicate-time flag for every trimmed AU.
+//! strategy uses the native decoder's duplicate-time flag only at eligible joins,
+//! while preserving incoming major-sync AUs that carry decoder configuration.
 //! Retained compressed access units are copied unchanged; lossless-check repair
 //! and output validation run before the candidate elementary stream is published.
 
@@ -1306,47 +1307,45 @@ impl PlaylistDiagnosticCapture {
     fn observe_decoder_duplicate_decision(&mut self, decision: &FrameSelectionDecision) {
         let summary = &mut self.output_timing_truehd_summary;
         summary.aus_examined = summary.aus_examined.saturating_add(1);
+        if decision.truehd_decoder_duplicate == Some(true) {
+            summary.decoder_flag_true = summary.decoder_flag_true.saturating_add(1);
+        }
+
+        let diagnostic = || DecoderDuplicateAuDiagnostic {
+            play_item_index: decision.play_item_index,
+            clip_id: decision.clip_id.clone(),
+            source_offset: decision.source_offset,
+            elementary_start: decision.elementary_start,
+            elementary_end: decision.elementary_end,
+            physical_sources: decision.physical_sources.clone(),
+            duration_90khz_subticks: decision.duration_90khz_subticks,
+            decoder_duplicate: decision.truehd_decoder_duplicate,
+            major_sync: decision.major_sync,
+            input_timing_16: decision.truehd_input_timing_16,
+            restart_output_timings: decision.truehd_restart_output_timings.clone(),
+            effective_output_timing_16: decision.truehd_effective_output_timing_16,
+            disposition: if decision.disposition == FrameDisposition::Dropped {
+                "dropped".to_owned()
+            } else {
+                "kept".to_owned()
+            },
+            reason: decision.reason.to_owned(),
+        };
+
+        if decision.disposition == FrameDisposition::Dropped {
+            // The selector may drop the outgoing AU to preserve an incoming
+            // duplicate-time major-sync AU. Therefore the dropped AU itself
+            // need not carry decoder_duplicate=true.
+            summary.excluded_after_safety_checks = summary.excluded_after_safety_checks.saturating_add(1);
+            self.output_timing_truehd_exclusions.observe(decision);
+            self.output_timing_truehd_dropped_aus.push(diagnostic());
+            return;
+        }
+
         match decision.truehd_decoder_duplicate {
             Some(true) => {
-                summary.decoder_flag_true = summary.decoder_flag_true.saturating_add(1);
-                if decision.disposition == FrameDisposition::Dropped {
-                    summary.excluded_after_safety_checks = summary.excluded_after_safety_checks.saturating_add(1);
-                    self.output_timing_truehd_exclusions.observe(decision);
-                    self.output_timing_truehd_dropped_aus.push(DecoderDuplicateAuDiagnostic {
-                        play_item_index: decision.play_item_index,
-                        clip_id: decision.clip_id.clone(),
-                        source_offset: decision.source_offset,
-                        elementary_start: decision.elementary_start,
-                        elementary_end: decision.elementary_end,
-                        physical_sources: decision.physical_sources.clone(),
-                        duration_90khz_subticks: decision.duration_90khz_subticks,
-                        decoder_duplicate: decision.truehd_decoder_duplicate,
-                        major_sync: decision.major_sync,
-                        input_timing_16: decision.truehd_input_timing_16,
-                        restart_output_timings: decision.truehd_restart_output_timings.clone(),
-                        effective_output_timing_16: decision.truehd_effective_output_timing_16,
-                        disposition: "dropped".to_owned(),
-                        reason: decision.reason.to_owned(),
-                    });
-                } else {
-                    summary.retained_for_safety_checks = summary.retained_for_safety_checks.saturating_add(1);
-                    self.output_timing_truehd_retained_for_safety_aus.push(DecoderDuplicateAuDiagnostic {
-                        play_item_index: decision.play_item_index,
-                        clip_id: decision.clip_id.clone(),
-                        source_offset: decision.source_offset,
-                        elementary_start: decision.elementary_start,
-                        elementary_end: decision.elementary_end,
-                        physical_sources: decision.physical_sources.clone(),
-                        duration_90khz_subticks: decision.duration_90khz_subticks,
-                        decoder_duplicate: decision.truehd_decoder_duplicate,
-                        major_sync: decision.major_sync,
-                        input_timing_16: decision.truehd_input_timing_16,
-                        restart_output_timings: decision.truehd_restart_output_timings.clone(),
-                        effective_output_timing_16: decision.truehd_effective_output_timing_16,
-                        disposition: "kept".to_owned(),
-                        reason: decision.reason.to_owned(),
-                    });
-                }
+                summary.retained_for_safety_checks = summary.retained_for_safety_checks.saturating_add(1);
+                self.output_timing_truehd_retained_for_safety_aus.push(diagnostic());
             }
             Some(false) => summary.retained_flag_false = summary.retained_flag_false.saturating_add(1),
             None => summary.retained_flag_unavailable = summary.retained_flag_unavailable.saturating_add(1),
@@ -1790,6 +1789,8 @@ mod playlist_diagnostic_capture_tests {
             truehd_initial_timestamp_prefix: false,
             truehd_input_timing_16: Some(u16::from(byte) * 40),
             truehd_restart_output_timings: Vec::new(),
+            truehd_restart_lossless_checks: Vec::new(),
+            truehd_boundary_outgoing_lossless_checks: Vec::new(),
             truehd_effective_output_timing_16: None,
             parser_branch_advance_samples: None,
             parser_branch_valid: None,
@@ -1826,7 +1827,7 @@ mod playlist_diagnostic_capture_tests {
         let pcm_result = evaluate_matcher_boundary(&outgoing, &incoming, None).unwrap();
         assert_eq!(pcm_result[0].disposition, "kept");
         assert_eq!(pcm_result[1].disposition, "dropped");
-        assert_eq!(pcm_result[1].reason, "dropped_incoming_pcm_duplicate");
+        assert_eq!(pcm_result[1].reason, "dropped_incoming_minor_sync_pcm_duplicate");
         assert_eq!(pcm_result[0].truehd_decoder_duplicate, Some(false));
         assert_eq!(pcm_result[1].truehd_decoder_duplicate, Some(true));
         assert_eq!(pcm_result[0].effective_output_timing_16, Some(100));
@@ -2780,8 +2781,19 @@ pub struct PlaylistBuildReport {
     pub truehd_parse_errors: Option<usize>,
     pub truehd_decode_errors: Option<usize>,
     pub truehd_lossless_check_count: Option<usize>,
+    pub truehd_lossless_checks_skipped_after_branch: Option<usize>,
     pub truehd_lossless_check_mismatch_count: Option<usize>,
     pub truehd_lossless_check_mismatches_before_repair: Option<usize>,
+    pub truehd_lossless_mismatch_details: Vec<crate::TrueHdLosslessMismatch>,
+    pub truehd_lossless_mismatch_details_omitted: usize,
+    pub truehd_modified_access_unit_count: Option<usize>,
+    pub truehd_modified_byte_count: Option<usize>,
+    pub truehd_modified_access_units_omitted: usize,
+    pub truehd_modifications_report: Option<String>,
+    pub truehd_restart_header_integrity_errors: Option<usize>,
+    pub truehd_substream_parity_errors: Option<usize>,
+    pub truehd_substream_crc_errors: Option<usize>,
+    pub truehd_substream_layout_errors: Option<usize>,
     pub truehd_restart_headers_repaired: Option<usize>,
     pub truehd_substreams_reintegrity_updated: Option<usize>,
     pub ac3_crc_valid: Option<bool>,
@@ -3538,6 +3550,21 @@ pub fn build_playlist_candidates_with_strategy(
     skip_output_file_validation: bool,
     frame_matching_strategy: FrameMatchingStrategy,
 ) -> Result<PlaylistBuildReport> {
+    build_playlist_candidates_with_strategy_and_reverse_drop(
+        disc_root, playlist, output_dir, audio_layout, skip_output_file_validation,
+        frame_matching_strategy, false,
+    )
+}
+
+pub fn build_playlist_candidates_with_strategy_and_reverse_drop(
+    disc_root: &Path,
+    playlist: &Path,
+    output_dir: &Path,
+    audio_layout: &str,
+    skip_output_file_validation: bool,
+    frame_matching_strategy: FrameMatchingStrategy,
+    reverse_truehd_duplicate_drop: bool,
+) -> Result<PlaylistBuildReport> {
     ensure!(matches!(audio_layout, "separate" | "interleaved" | "both"),
         "invalid audio layout {audio_layout:?}; expected separate, interleaved, or both");
     let scan = scan_disc_folder(disc_root, playlist)?;
@@ -3570,7 +3597,9 @@ pub fn build_playlist_candidates_with_strategy(
         })
     }).collect::<Result<Vec<_>>>()?;
     let stream_plan = PlaylistStreamPlan::new_with_strategy(stream_items, frame_matching_strategy)
-        .context("constructing playlist-wide streaming plan")?;
+        .context("constructing playlist-wide streaming plan")?
+        .with_reverse_truehd_duplicate_drop(reverse_truehd_duplicate_drop)
+        .with_truehd_lossless_repair(!skip_output_file_validation);
 
     // Observe the selected primary-video PID in the same transport traversal as
     // audio. The bounded worker performs native codec/PES analysis without a
@@ -3720,56 +3749,47 @@ pub fn build_playlist_candidates_with_strategy(
             "interleaved output was requested but the streaming merge did not complete");
     }
 
-    // Validate the selected TrueHD stream before publishing any requested file.
-    let mut truehd_validation = if skip_output_file_validation {
-        None
-    } else {
-        let mut validator = TrueHdStreamValidator::new_all_presentations()?;
-        let mut file = fs::File::open(truehd_temp.path())
-            .context("opening streamed TrueHD candidate for validation")?;
-        let mut buffer = [0u8; 64 * 1024];
-        loop {
-            let count = file.read(&mut buffer)
-                .context("reading streamed TrueHD candidate for validation")?;
-            if count == 0 { break; }
-            validator.push_bytes(&buffer[..count])?;
-        }
-        Some(validator.finish())
-    };
+    // The independent validator consumes each patched AU in memory immediately before
+    // the sink writes it. Its summary describes the exact output byte sequence.
     let truehd_lossless_check_mismatches_before_repair =
-        truehd_validation.as_ref().map(|report| report.lossless_check_mismatch_count);
-    let mut truehd_repair_summary = None;
-    if let Some(report) = &truehd_validation {
-        ensure!(report.parse_errors == 0 && report.decode_errors == 0,
-            "streamed TrueHD candidate did not pass parser/decoder audit ({} parse errors, {} decode/audit errors)",
-            report.parse_errors, report.decode_errors);
-    }
-    if truehd_validation.as_ref().is_some_and(|report| report.lossless_check_mismatch_count > 0) {
-        truehd_repair_summary = Some(
-            repair_truehd_file(truehd_temp.path())
-                .context("repairing TrueHD restart-header lossless checks")?
-        );
-        let mut final_validator = TrueHdStreamValidator::new_all_presentations()?;
-        let mut repaired_file = fs::File::open(truehd_temp.path())
-            .context("opening repaired TrueHD candidate for final validation")?;
-        let mut validation_buffer = [0u8; 64 * 1024];
-        loop {
-            let count = repaired_file.read(&mut validation_buffer)
-                .context("reading repaired TrueHD candidate for final validation")?;
-            if count == 0 { break; }
-            final_validator.push_bytes(&validation_buffer[..count])?;
-        }
-        let final_report = final_validator.finish();
-        ensure!(final_report.parse_errors == 0 && final_report.decode_errors == 0,
-            "repaired TrueHD output did not pass parser/decoder validation ({} parse errors, {} decode/audit errors)",
-            final_report.parse_errors, final_report.decode_errors);
-        ensure!(final_report.lossless_check_mismatch_count == 0,
-            "repaired TrueHD output still has {} lossless-check mismatches",
-            final_report.lossless_check_mismatch_count);
-        truehd_validation = Some(final_report);
-    }
+        stream_report.truehd_writer.truehd_lossless_check_mismatch_count;
+    let truehd_lossless_mismatch_details =
+        stream_report.truehd_writer.truehd_lossless_mismatch_details.clone();
+    let truehd_lossless_mismatch_details_omitted =
+        stream_report.truehd_writer.truehd_lossless_mismatch_details_omitted;
+    let truehd_modifications_report = if stream_report.truehd_writer.truehd_modified_access_unit_count.is_some() {
+        let path = output_dir.join("truehd-modifications.json");
+        let json = serde_json::to_vec_pretty(&serde_json::json!({
+            "schema_version": 1,
+            "summary": {
+                "access_units_processed": stream_report.truehd.access_units,
+                "modified_access_unit_count": stream_report.truehd_writer.truehd_modified_access_unit_count.unwrap_or(0),
+                "modified_byte_count": stream_report.truehd_writer.truehd_modified_byte_count.unwrap_or(0),
+                "restart_headers_patched": stream_report.truehd_writer.truehd_restart_headers_repaired,
+                "substreams_reintegrity_updated": stream_report.truehd_writer.truehd_substreams_reintegrity_updated,
+                "lossless_checks_examined": stream_report.truehd_writer.truehd_lossless_check_count.unwrap_or(0),
+                "lossless_check_mismatch_count": truehd_lossless_check_mismatches_before_repair.unwrap_or(0),
+                "lossless_mismatch_records_omitted": truehd_lossless_mismatch_details_omitted,
+                "modified_au_records_omitted": stream_report.truehd_writer.truehd_modified_access_units_omitted,
+                "branch_restart_check_comparison_count": stream_report.truehd_writer.truehd_branch_restart_check_comparisons.len(),
+            },
+            "modified_access_units": stream_report.truehd_writer.truehd_modified_access_units,
+            "branch_restart_check_comparisons": stream_report.truehd_writer.truehd_branch_restart_check_comparisons,
+            "lossless_mismatches": truehd_lossless_mismatch_details,
+        })).context("serializing TrueHD modification audit")?;
+        fs::write(&path, json)
+            .with_context(|| format!("writing {}", path.display()))?;
+        remove_optional_report_if_present(&output_dir.join("truehd-lossless-mismatches.json"))?;
+        Some(path.display().to_string())
+    } else {
+        remove_optional_report_if_present(&output_dir.join("truehd-lossless-mismatches.json"))?;
+        remove_optional_report_if_present(&output_dir.join("truehd-modifications.json"))?;
+        None
+    };
+    let truehd_output_validation =
+        stream_report.truehd_writer.truehd_output_validation.clone();
 
-    // Publish only after streaming, all codec checks, and TrueHD repair complete.
+    // Publish only after streaming and the independent in-memory output audit finish.
     if write_separate {
         truehd_temp.persist(&truehd_output_path)
             .map_err(|error| error.error)
@@ -3825,15 +3845,26 @@ pub fn build_playlist_candidates_with_strategy(
         },
         truehd_assembly: truehd_assembly_report,
         ac3_assembly: ac3_assembly_report,
-        truehd_inspection_performed: truehd_validation.is_some(),
+        truehd_inspection_performed: stream_report.truehd_writer.truehd_lossless_check_count.is_some(),
         output_file_validation_skipped: skip_output_file_validation,
-        truehd_parse_errors: truehd_validation.as_ref().map(|report| report.parse_errors),
-        truehd_decode_errors: truehd_validation.as_ref().map(|report| report.decode_errors),
-        truehd_lossless_check_count: truehd_validation.as_ref().map(|report| report.lossless_check_count),
-        truehd_lossless_check_mismatch_count: truehd_validation.as_ref().map(|report| report.lossless_check_mismatch_count),
+        truehd_parse_errors: truehd_output_validation.as_ref().map(|summary| summary.parse_errors),
+        truehd_decode_errors: truehd_output_validation.as_ref().map(|summary| summary.decode_errors),
+        truehd_lossless_check_count: truehd_output_validation.as_ref().map(|summary| summary.lossless_check_count),
+        truehd_lossless_checks_skipped_after_branch: truehd_output_validation.as_ref().map(|summary| summary.lossless_checks_skipped_after_branch),
+        truehd_lossless_check_mismatch_count: truehd_output_validation.as_ref().map(|summary| summary.lossless_check_mismatch_count),
         truehd_lossless_check_mismatches_before_repair,
-        truehd_restart_headers_repaired: truehd_repair_summary.as_ref().map(|report| report.restart_headers_patched),
-        truehd_substreams_reintegrity_updated: truehd_repair_summary.as_ref().map(|report| report.substreams_reintegrity_updated),
+        truehd_lossless_mismatch_details,
+        truehd_lossless_mismatch_details_omitted,
+        truehd_modified_access_unit_count: stream_report.truehd_writer.truehd_modified_access_unit_count,
+        truehd_modified_byte_count: stream_report.truehd_writer.truehd_modified_byte_count,
+        truehd_modified_access_units_omitted: stream_report.truehd_writer.truehd_modified_access_units_omitted,
+        truehd_modifications_report,
+        truehd_restart_header_integrity_errors: truehd_output_validation.as_ref().map(|summary| summary.restart_header_integrity_errors),
+        truehd_substream_parity_errors: truehd_output_validation.as_ref().map(|summary| summary.substream_parity_errors),
+        truehd_substream_crc_errors: truehd_output_validation.as_ref().map(|summary| summary.substream_crc_errors),
+        truehd_substream_layout_errors: truehd_output_validation.as_ref().map(|summary| summary.substream_layout_errors),
+        truehd_restart_headers_repaired: stream_report.truehd_writer.truehd_restart_headers_repaired,
+        truehd_substreams_reintegrity_updated: stream_report.truehd_writer.truehd_substreams_reintegrity_updated,
         ac3_crc_valid,
         ac3_decode_check,
         truehd_timeline_continuity,
@@ -3847,7 +3878,7 @@ pub fn build_playlist_candidates_with_strategy(
         warning: if output_timing_only {
             "WARNING: --frame-matching output-timing produces a TrueHD-only elementary stream. The requested --audio-layout is ignored and no AC-3 output is generated. AUs marked as duplicate-time by the native TrueHD decoder are excluded, except the first trimmed AU which has no preceding trimmed AU; false or unavailable decoder flags are retained.".to_string()
         } else {
-            "PCM matching is applied independently to TrueHD and AC-3 boundary pairs. Retained compressed frame/AU bytes and embedded timing fields are not retimed. AC-3 boundary PCM is decoded with a fresh decoder per frame; reference-disc and player interoperability have not yet been validated.".to_string()
+            "PCM matching is applied independently to TrueHD and AC-3 boundary pairs. Source-confirmed TrueHD branch markers and timing declarations are preserved. At each branch restart, the lossless-check value is regenerated from the preceding selected output PCM so continuous-accumulator decoders can validate the boundary; branch-aware decoders may skip that comparison and reset their accumulator for the incoming section. AC-3 boundary PCM is decoded with a fresh decoder per frame; reference-disc and player interoperability have not yet been validated.".to_string()
         },
     })
 }
@@ -4999,6 +5030,8 @@ mod streamed_audio_timing_tests {
             truehd_decoder_duplicate: None,
             truehd_input_timing_16: None,
             truehd_restart_output_timings: Vec::new(),
+            truehd_restart_lossless_checks: Vec::new(),
+            boundary_outgoing_restart_lossless_checks: Vec::new(),
             truehd_effective_output_timing_16: None,
             duration_90khz_subticks: Some(100),
             boundary_outgoing: false,
@@ -5178,6 +5211,8 @@ mod frame_matcher_output_estimate_tests {
             truehd_decoder_duplicate: Some(true),
             truehd_input_timing_16: Some(42),
             truehd_restart_output_timings: Vec::new(),
+            truehd_restart_lossless_checks: Vec::new(),
+            boundary_outgoing_restart_lossless_checks: Vec::new(),
             truehd_effective_output_timing_16: Some(84),
             duration_90khz_subticks: Some(75),
             boundary_outgoing: false,

@@ -18,7 +18,7 @@ use crate::{
     MixedAudioStreamProcessor, MixedAudioStreamSummary, PesEvent, PlayItemTiming,
     PlaylistFrameObserver, PlaylistStreamWriter, PlaylistStreamWriterReport, SegmentedReader,
     SegmentedSource, FrameMatchingStrategy, StreamCodec, StreamPlaylistItem, TrueHdStreamSummary,
-    stream_playlist::TeePlaylistFrameSink,
+    stream_playlist::{TeePlaylistFrameSink, TrueHdRepairingFrameSink},
 };
 
 /// One selected MPLS PlayItem and its corresponding physical M2TS source.
@@ -41,6 +41,31 @@ pub struct PlaylistStreamPlan {
     items: Vec<PlaylistStreamSourceItem>,
     audio_pid: u16,
     frame_matching_strategy: FrameMatchingStrategy,
+    reverse_truehd_duplicate_drop: bool,
+    repair_truehd_lossless_checks: bool,
+}
+
+
+fn attach_truehd_repair_report(
+    report: &mut PlaylistStreamWriterReport,
+    repair: &std::rc::Rc<std::cell::RefCell<crate::stream_playlist::TrueHdOutputRepairReport>>,
+) {
+    let repair = repair.borrow();
+    if repair.enabled {
+        report.truehd_lossless_check_count = Some(repair.lossless_checks_examined);
+        report.truehd_lossless_check_mismatch_count = Some(repair.lossless_check_mismatches);
+        report.truehd_lossless_mismatch_details = repair.lossless_mismatch_details.clone();
+        report.truehd_lossless_mismatch_details_omitted = repair.lossless_mismatch_details_omitted;
+        report.truehd_modified_access_unit_count = Some(repair.modified_access_unit_count);
+        report.truehd_modified_byte_count = Some(repair.modified_byte_count);
+        report.truehd_modified_access_units = repair.modified_access_units.clone();
+        report.truehd_modified_access_units_omitted = repair.modified_access_units_omitted;
+        report.truehd_restart_headers_repaired = Some(repair.restart_headers_patched);
+        report.truehd_substreams_reintegrity_updated = Some(repair.substreams_reintegrity_updated);
+        report.truehd_branch_restart_output_offsets = repair.branch_restart_output_offsets.clone();
+        report.truehd_branch_restart_check_comparisons = repair.branch_restart_check_comparisons.clone();
+    }
+    report.truehd_output_validation = repair.validation_summary.clone();
 }
 
 impl PlaylistStreamPlan {
@@ -71,7 +96,25 @@ impl PlaylistStreamPlan {
             ensure!(!item.clip_id.is_empty(), "PlayItem {} has an empty clip identity",
                 item.timing.play_item_index);
         }
-        Ok(Self { items, audio_pid, frame_matching_strategy })
+        Ok(Self {
+            items, audio_pid, frame_matching_strategy,
+            reverse_truehd_duplicate_drop: false,
+            repair_truehd_lossless_checks: false,
+        })
+    }
+
+    /// Reverse which side of a confirmed TrueHD duplicate is dropped.
+    /// The default preserves the established sync-dependent selection policy.
+    pub fn with_reverse_truehd_duplicate_drop(mut self, enabled: bool) -> Self {
+        self.reverse_truehd_duplicate_drop = enabled;
+        self
+    }
+
+    /// Enable lossless-check and dependent integrity regeneration as each selected
+    /// TrueHD AU is written. Disabled mode preserves every original embedded value.
+    pub fn with_truehd_lossless_repair(mut self, enabled: bool) -> Self {
+        self.repair_truehd_lossless_checks = enabled;
+        self
     }
 
     pub fn audio_pid(&self) -> u16 {
@@ -168,10 +211,15 @@ impl PlaylistStreamPlan {
     {
         let pid_schedule = self.pid_schedule()?;
         let items = self.stream_items();
+        let repair_enabled = self.repair_truehd_lossless_checks;
+        let reverse_drop = self.reverse_truehd_duplicate_drop;
         let mut reader = SegmentedReader::with_sources(self.sources());
         let (truehd_sink, ac3_sink, merge_handle) = InterleavedFrameSink::pair(output);
+        let (truehd_sink, repair_report) = TrueHdRepairingFrameSink::new(truehd_sink, repair_enabled)?;
         let mut truehd_writer =
-            PlaylistStreamWriter::new(StreamCodec::TrueHd, items.clone(), truehd_sink)?;
+            PlaylistStreamWriter::new_with_reverse_truehd_duplicate_drop(
+                StreamCodec::TrueHd, items.clone(), truehd_sink, reverse_drop,
+            )?;
         let mut ac3_writer =
             PlaylistStreamWriter::new(StreamCodec::Ac3, items, ac3_sink)?;
 
@@ -192,9 +240,10 @@ impl PlaylistStreamPlan {
                 },
             ).context("processing playlist-wide interleaved audio stream")?;
 
-        let truehd_writer_report = truehd_writer.finish()?;
+        let mut truehd_writer_report = truehd_writer.finish()?;
         let ac3_writer_report = ac3_writer.finish()?;
-        drop(truehd_writer.into_inner()?);
+        drop(truehd_writer.into_inner()?.into_inner());
+        attach_truehd_repair_report(&mut truehd_writer_report, &repair_report);
         drop(ac3_writer.into_inner()?);
         let (interleaved_merge, output) = merge_handle.finish()?;
 
@@ -228,13 +277,18 @@ impl PlaylistStreamPlan {
     {
         let pid_schedule = self.pid_schedule()?;
         let items = self.stream_items();
+        let repair_enabled = self.repair_truehd_lossless_checks;
+        let reverse_drop = self.reverse_truehd_duplicate_drop;
         let mut reader = SegmentedReader::with_sources(self.sources());
         let (truehd_merge_sink, ac3_merge_sink, merge_handle) =
             InterleavedFrameSink::pair(interleaved_output);
         let truehd_sink = TeePlaylistFrameSink::new(truehd_output, truehd_merge_sink);
+        let (truehd_sink, repair_report) = TrueHdRepairingFrameSink::new(truehd_sink, repair_enabled)?;
         let ac3_sink = TeePlaylistFrameSink::new(ac3_output, ac3_merge_sink);
         let mut truehd_writer =
-            PlaylistStreamWriter::new(StreamCodec::TrueHd, items.clone(), truehd_sink)?;
+            PlaylistStreamWriter::new_with_reverse_truehd_duplicate_drop(
+                StreamCodec::TrueHd, items.clone(), truehd_sink, reverse_drop,
+            )?;
         let mut ac3_writer =
             PlaylistStreamWriter::new(StreamCodec::Ac3, items, ac3_sink)?;
 
@@ -255,9 +309,10 @@ impl PlaylistStreamPlan {
                 },
             ).context("processing playlist-wide separate and interleaved audio outputs")?;
 
-        let truehd_writer_report = truehd_writer.finish()?;
+        let mut truehd_writer_report = truehd_writer.finish()?;
         let ac3_writer_report = ac3_writer.finish()?;
-        let truehd_sinks = truehd_writer.into_inner()?;
+        let truehd_sinks = truehd_writer.into_inner()?.into_inner();
+        attach_truehd_repair_report(&mut truehd_writer_report, &repair_report);
         let ac3_sinks = ac3_writer.into_inner()?;
         let (truehd_output, truehd_merge_sink) = truehd_sinks.into_parts();
         let (ac3_output, ac3_merge_sink) = ac3_sinks.into_parts();
@@ -375,8 +430,13 @@ impl PlaylistStreamPlan {
     {
         let pid_schedule = self.pid_schedule()?;
         let items = self.stream_items();
+        let repair_enabled = self.repair_truehd_lossless_checks;
+        let reverse_drop = self.reverse_truehd_duplicate_drop;
         let mut reader = SegmentedReader::with_sources(self.sources());
-        let mut truehd_writer = PlaylistStreamWriter::new(StreamCodec::TrueHd, items.clone(), truehd_output)?;
+        let (truehd_sink, repair_report) = TrueHdRepairingFrameSink::new(truehd_output, repair_enabled)?;
+        let mut truehd_writer = PlaylistStreamWriter::new_with_reverse_truehd_duplicate_drop(
+            StreamCodec::TrueHd, items.clone(), truehd_sink, reverse_drop,
+        )?;
         let mut ac3_writer = PlaylistStreamWriter::new(StreamCodec::Ac3, items, ac3_output)?;
         let (demux, mixed_audio, truehd) =
             crate::demux_segmented_pid_schedule_to_mixed_processors_with_transport_observer(
@@ -386,8 +446,9 @@ impl PlaylistStreamPlan {
                 |candidate, bytes, provenance| { ac3_writer.push_ac3_frame(&candidate, bytes, provenance)?; Ok(()) },
                 &mut on_transport_packet,
             ).context("processing playlist-wide segmented audio/video stream")?;
-        let truehd_writer_report = truehd_writer.finish()?;
-        let truehd_output = truehd_writer.into_inner()?;
+        let mut truehd_writer_report = truehd_writer.finish()?;
+        let truehd_output = truehd_writer.into_inner()?.into_inner();
+        attach_truehd_repair_report(&mut truehd_writer_report, &repair_report);
         let ac3_writer_report = ac3_writer.finish()?;
         let ac3_output = ac3_writer.into_inner()?;
         Ok(PlaylistStreamRunOutput {
@@ -409,11 +470,16 @@ impl PlaylistStreamPlan {
     {
         let pid_schedule = self.pid_schedule()?;
         let items = self.stream_items();
+        let repair_enabled = self.repair_truehd_lossless_checks;
+        let reverse_drop = self.reverse_truehd_duplicate_drop;
         let mut reader = SegmentedReader::with_sources(self.sources());
         let (truehd_merge_sink, ac3_merge_sink, merge_handle) = InterleavedFrameSink::pair(interleaved_output);
         let truehd_sink = TeePlaylistFrameSink::new(truehd_output, truehd_merge_sink);
+        let (truehd_sink, repair_report) = TrueHdRepairingFrameSink::new(truehd_sink, repair_enabled)?;
         let ac3_sink = TeePlaylistFrameSink::new(ac3_output, ac3_merge_sink);
-        let mut truehd_writer = PlaylistStreamWriter::new(StreamCodec::TrueHd, items.clone(), truehd_sink)?;
+        let mut truehd_writer = PlaylistStreamWriter::new_with_reverse_truehd_duplicate_drop(
+            StreamCodec::TrueHd, items.clone(), truehd_sink, reverse_drop,
+        )?;
         let mut ac3_writer = PlaylistStreamWriter::new(StreamCodec::Ac3, items, ac3_sink)?;
         let (demux, mixed_audio, truehd) =
             crate::demux_segmented_pid_schedule_to_mixed_processors_with_transport_observer(
@@ -423,9 +489,10 @@ impl PlaylistStreamPlan {
                 |candidate, bytes, provenance| { ac3_writer.push_ac3_frame(&candidate, bytes, provenance)?; Ok(()) },
                 &mut on_transport_packet,
             ).context("processing playlist-wide separate/interleaved audio and video outputs")?;
-        let truehd_writer_report = truehd_writer.finish()?;
+        let mut truehd_writer_report = truehd_writer.finish()?;
         let ac3_writer_report = ac3_writer.finish()?;
-        let truehd_sinks = truehd_writer.into_inner()?;
+        let truehd_sinks = truehd_writer.into_inner()?.into_inner();
+        attach_truehd_repair_report(&mut truehd_writer_report, &repair_report);
         let ac3_sinks = ac3_writer.into_inner()?;
         let (truehd_output, truehd_merge_sink) = truehd_sinks.into_parts();
         let (ac3_output, ac3_merge_sink) = ac3_sinks.into_parts();

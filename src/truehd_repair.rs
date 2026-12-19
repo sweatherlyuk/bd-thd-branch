@@ -40,7 +40,7 @@ pub fn fold_lossless_accumulator(mut value: u32) -> u8 {
 pub fn accumulate_lossless_samples(accumulator: &mut u32, samples: &[LosslessSample]) {
     for sample in samples {
         let value = (sample.value as u32) & 0x00ff_ffff;
-        *accumulator ^= value.wrapping_shl((sample.matrix_channel & 7) as u32);
+        *accumulator ^= value.wrapping_shl(sample.matrix_channel as u32);
     }
 }
 
@@ -101,6 +101,33 @@ pub fn crc8_bits(data: &[u8], range: BitRange, initial: u8, polynomial: u8) -> R
     Ok(crc)
 }
 
+/// Calculate FFmpeg's MLP/TrueHD substream checksum (mlp.c).
+/// FFmpeg runs CRC-8/0x63 with initial value 0x3c over every protected byte
+/// except the last, then XORs that final byte directly into the result.
+/// This is intentionally not the same as crc8_bits() over the whole range.
+pub fn substream_crc8(data: &[u8], range: BitRange) -> Result<u8> {
+    ensure!(range.start % 8 == 0 && range.len % 8 == 0,
+        "substream CRC range must be byte aligned");
+    let end = range.end()?;
+    ensure!(end <= data.len() * 8, "substream CRC range outside buffer");
+    ensure!(range.len >= 8, "substream CRC range must contain at least one byte");
+    let first = range.start / 8;
+    let last = end / 8;
+    let bytes = &data[first..last];
+    let mut crc = 0x3c;
+    for &byte in &bytes[..bytes.len() - 1] {
+        crc ^= byte;
+        for _ in 0..8 {
+            let top = crc & 0x80;
+            crc <<= 1;
+            if top != 0 {
+                crc ^= 0x63;
+            }
+        }
+    }
+    Ok(crc ^ bytes[bytes.len() - 1])
+}
+
 pub fn substream_parity(data: &[u8], range: BitRange) -> Result<u8> {
     ensure!(range.start % 8 == 0 && range.len % 8 == 0, "substream parity range must be byte aligned");
     ensure!(range.end()? <= data.len() * 8, "parity range outside buffer");
@@ -151,7 +178,7 @@ fn patch_restart_integrity_inner(
 
     let parity = substream_parity(data, layout.substream_data)?;
     write_bits(data, layout.substream_parity_bit, 8, u64::from(parity))?;
-    let substream_crc = crc8_bits(data, layout.substream_data, 0xa2, 0x63)?;
+    let substream_crc = substream_crc8(data, layout.substream_data)?;
     write_bits(data, layout.substream_crc_bit, 8, u64::from(substream_crc))?;
     Ok(())
 }
@@ -159,6 +186,69 @@ fn patch_restart_integrity_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ffmpeg_crc8_update(mut crc: u8, byte: u8, polynomial: u8) -> u8 {
+        crc ^= byte;
+        for _ in 0..8 {
+            let top = crc & 0x80;
+            crc <<= 1;
+            if top != 0 {
+                crc ^= polynomial;
+            }
+        }
+        crc
+    }
+
+    // Literal bit/byte coverage from FFmpeg 5.1.9 ff_mlp_restart_checksum().
+    fn ffmpeg_restart_checksum(buf: &[u8], bit_size: usize) -> u8 {
+        let num_bytes = (bit_size + 2) / 8;
+        let mut crc = ffmpeg_crc8_update(0, buf[0] & 0x3f, 0x1d);
+        for byte in &buf[1..num_bytes - 1] {
+            crc = ffmpeg_crc8_update(crc, *byte, 0x1d);
+        }
+        crc ^= buf[num_bytes - 1];
+        let mut crc = u16::from(crc);
+        for index in 0..((bit_size + 2) & 7) {
+            crc <<= 1;
+            if crc & 0x100 != 0 {
+                crc ^= 0x11d;
+            }
+            crc ^= u16::from((buf[num_bytes] >> (7 - index)) & 1);
+        }
+        crc as u8
+    }
+
+    // Literal byte coverage from FFmpeg 5.1.9 ff_mlp_checksum8().
+    fn ffmpeg_substream_checksum(buf: &[u8]) -> u8 {
+        let mut crc = 0x3c;
+        for byte in &buf[..buf.len() - 1] {
+            crc = ffmpeg_crc8_update(crc, *byte, 0x63);
+        }
+        crc ^ buf[buf.len() - 1]
+    }
+
+    #[test]
+    fn restart_crc_matches_ffmpeg_5_1_9_non_aligned_coverage() {
+        let data: Vec<u8> = (0..24)
+            .map(|index| (index as u8).wrapping_mul(37).wrapping_add(0x5b))
+            .collect();
+        let bit_size = 137;
+        assert_eq!(
+            crc8_bits(&data, BitRange { start: 2, len: bit_size }, 0, 0x1d).unwrap(),
+            ffmpeg_restart_checksum(&data, bit_size),
+        );
+    }
+
+    #[test]
+    fn substream_crc_matches_ffmpeg_5_1_9_checksum8() {
+        let data: Vec<u8> = (0..29)
+            .map(|index| (index as u8).wrapping_mul(53).wrapping_add(0xa7))
+            .collect();
+        assert_eq!(
+            substream_crc8(&data, BitRange { start: 0, len: data.len() * 8 }).unwrap(),
+            ffmpeg_substream_checksum(&data),
+        );
+    }
 
     #[test]
     fn folds_lossless_accumulator_to_eight_bits() {
@@ -177,6 +267,69 @@ mod tests {
     }
 
     #[test]
+    fn accumulates_matrix_channels_above_seven_using_full_shift() {
+        let mut accumulator = 0;
+        accumulate_lossless_samples(&mut accumulator, &[
+            LosslessSample { value: 0x123456, matrix_channel: 13 },
+        ]);
+        assert_eq!(accumulator, 0x123456u32.wrapping_shl(13));
+    }
+
+    #[test]
+    fn decoded_pcm_accumulator_matches_ffmpeg_pack_output_mapping() {
+        // The restart-header list maps matrix channel -> output channel. FFmpeg
+        // stores its inverse and then walks output channels while XORing by the
+        // original matrix-channel index. This deliberately uses a non-self-
+        // inverse permutation and matrix channels above seven.
+        let mut matrix_to_output = [0u8; 16];
+        for (index, channel) in matrix_to_output.iter_mut().enumerate() {
+            *channel = index as u8;
+        }
+        matrix_to_output[0] = 2;
+        matrix_to_output[1] = 0;
+        matrix_to_output[2] = 1;
+
+        let matrix_pcm = [
+            [0x123456, 0x234567, 0x345678, 0, 0, 0, 0, 0,
+             0x456789, 0, 0, 0, 0, 0x56789a, 0, 0],
+            [0x654321, 0x543210, 0x432109, 0, 0, 0, 0, 0,
+             0x321098, 0, 0, 0, 0, 0x210987, 0, 0],
+        ];
+        let mut output_pcm = [[0i32; 16]; 2];
+        for (sample_index, matrix_row) in matrix_pcm.iter().enumerate() {
+            for matrix_channel in 0..=13 {
+                output_pcm[sample_index][matrix_to_output[matrix_channel] as usize] =
+                    matrix_row[matrix_channel];
+            }
+        }
+
+        // Literal reference for FFmpeg 5.1.9 ff_mlp_pack_output(): ch_assign
+        // is output-channel -> matrix-channel, and the shift uses mat_ch.
+        let mut ffmpeg_ch_assign = [0u8; 16];
+        for matrix_channel in 0..=13 {
+            ffmpeg_ch_assign[matrix_to_output[matrix_channel] as usize] =
+                matrix_channel as u8;
+        }
+        let mut ffmpeg_accumulator = 0u32;
+        for sample in &output_pcm {
+            for output_channel in 0..=13 {
+                let matrix_channel = ffmpeg_ch_assign[output_channel] as u32;
+                let value = (sample[output_channel] as u32) & 0x00ff_ffff;
+                ffmpeg_accumulator ^= value.wrapping_shl(matrix_channel);
+            }
+        }
+
+        let mut repair_accumulator = 0u32;
+        accumulate_decoded_pcm(
+            &mut repair_accumulator,
+            &output_pcm,
+            &matrix_to_output,
+            13,
+        ).unwrap();
+        assert_eq!(repair_accumulator, ffmpeg_accumulator);
+    }
+
+    #[test]
     fn bit_writer_preserves_adjacent_fields() {
         let mut bytes = [0b1010_0101, 0b0101_1010];
         write_bits(&mut bytes, 3, 5, 0b11100).unwrap();
@@ -189,6 +342,7 @@ mod tests {
     fn crc8_known_empty_ranges_return_initial_value() {
         assert_eq!(crc8_bits(&[0], BitRange { start: 0, len: 0 }, 0xa2, 0x63).unwrap(), 0xa2);
     }
+
 
     #[test]
     fn patches_lossless_check_and_all_enclosing_integrity_fields() {
@@ -208,7 +362,7 @@ mod tests {
         assert_eq!(read_bits(&data, 32, 8).unwrap(),
             u64::from(substream_parity(&data, layout.substream_data).unwrap()));
         assert_eq!(read_bits(&data, 40, 8).unwrap(),
-            u64::from(crc8_bits(&data, layout.substream_data, 0xa2, 0x63).unwrap()));
+            u64::from(substream_crc8(&data, layout.substream_data).unwrap()));
     }
 
     #[test]
@@ -351,6 +505,7 @@ mod tests {
         assert!(patch_restart_integrity(&mut data, layout, 0).is_err());
         assert_eq!(data, before);
     }
+
 }
 
 /// Values observed in a restart/substream integrity envelope.
@@ -571,7 +726,7 @@ pub fn accumulate_decoded_pcm(
         for matrix_channel in 0..=max_matrix_channel as usize {
             let output_channel = channel_assignment[matrix_channel] as usize;
             let value = (sample[output_channel] as u32) & 0x00ff_ffff;
-            *accumulator ^= value.wrapping_shl((matrix_channel & 7) as u32);
+            *accumulator ^= value.wrapping_shl(matrix_channel as u32);
         }
     }
     Ok(())

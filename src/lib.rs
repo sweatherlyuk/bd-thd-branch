@@ -6,7 +6,7 @@
 
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{fs::{self, OpenOptions}, io::{Read, Seek, SeekFrom, Write}, path::Path};
+use std::{collections::HashSet, fs::{self, OpenOptions}, io::{Read, Seek, SeekFrom, Write}, path::Path};
 use truehd::{process::{decode::{Decoder, DecodedAccessUnit}, extract::Extractor, parse::Parser}, structs::access_unit::AccessUnit, utils::errors::ExtractError};
 
 pub mod disc_scan;
@@ -34,7 +34,7 @@ pub mod stream_processor;
 pub mod stream_selection;
 pub mod stream_playlist;
 pub mod stream_playlist_driver;
-pub use stream_playlist::{DiscardPlaylistFrameSink, InterleavedFrameSink, InterleavedStreamMergeReport, PlaylistFrameObserver, PlaylistFrameSink, PlaylistStreamWriter, PlaylistStreamWriterReport, StreamPlaylistItem};
+pub use stream_playlist::{DiscardPlaylistFrameSink, InterleavedFrameSink, InterleavedStreamMergeReport, PlaylistFrameObserver, PlaylistFrameSink, PlaylistStreamWriter, PlaylistStreamWriterReport, StreamPlaylistItem, TrueHdBranchRestartCheckComparison};
 pub use stream_playlist_driver::{PlaylistInterleavedAndSeparateStreamRunOutput, PlaylistInterleavedStreamRunOutput, PlaylistStreamPlan, PlaylistStreamRunOutput, PlaylistStreamRunReport, PlaylistStreamSourceItem};
 pub use stream_selection::{
     BoundaryFrameQueue, FrameDisposition, FrameSelectionDecision, FrameMatchingStrategy, PcmFrame,
@@ -58,10 +58,10 @@ pub use pes_events::{
     demux_pid_with_events, demux_pid_with_events_for_playlist, PesEvent, PesSourcePosition,
 };
 pub mod truehd_stream;
-pub use truehd_stream::{TrueHdAccessUnit, TrueHdStreamProcessor, TrueHdStreamSummary};
+pub use truehd_stream::{TrueHdAccessUnit, TrueHdChangedByteRange, TrueHdLosslessMismatch, TrueHdModifiedAccessUnit, TrueHdRestartHeaderModification, TrueHdRestartLosslessCheck, TrueHdStreamProcessor, TrueHdStreamSummary};
 pub use segmented_reader::{SegmentedReader, SegmentedSource, SegmentBoundary};
 pub use fragment_extract::{extract_truehd_fragment, FragmentExtractionReport};
-pub use playlist_build::{build_playlist_candidates, build_playlist_candidates_with_strategy, build_playlist_timing_diagnostics, build_playlist_timing_diagnostics_with_options, build_playlist_timing_diagnostics_with_report_options, build_playlist_timing_diagnostics_with_decoder_validation, build_playlist_timing_diagnostics_with_boundary_capture, build_playlist_timing_diagnostics_with_boundary_captures, build_playlist_timing_diagnostics_with_strategy_and_boundary_captures, BuiltPlayItemReport, FrameProvenanceSummary, PusiPrefixPlayItemDiagnostic, PlaylistBuildReport, PlaylistTimingReport};
+pub use playlist_build::{build_playlist_candidates, build_playlist_candidates_with_strategy, build_playlist_candidates_with_strategy_and_reverse_drop, build_playlist_timing_diagnostics, build_playlist_timing_diagnostics_with_options, build_playlist_timing_diagnostics_with_report_options, build_playlist_timing_diagnostics_with_decoder_validation, build_playlist_timing_diagnostics_with_boundary_capture, build_playlist_timing_diagnostics_with_boundary_captures, build_playlist_timing_diagnostics_with_strategy_and_boundary_captures, BuiltPlayItemReport, FrameProvenanceSummary, PusiPrefixPlayItemDiagnostic, PlaylistBuildReport, PlaylistTimingReport};
 pub use assemble::{
     assemble_interleaved_track, assemble_interleaved_track_to_writer, assemble_selected_track, assemble_selected_track_to_writer, AssembledInterleavedTrack,
     AssembledTrack, AssembledTrackReport, InterleavedTrackReport,
@@ -75,7 +75,7 @@ pub use clpi::{discover_truehd_pids, parse_clpi, truehd_pids, ClpiInfo, ClpiProg
 pub use clpi_cpi::{parse_cpi, AccessPoint, CpiInfo, EpCoarseEntry, EpFineEntry, EpMap};
 pub use mpls_stn::PlaylistStream;
 pub use disc_scan::{scan_disc_folder, DiscScanReport, DiscPlayItemReport};
-pub use truehd_repair::{accumulate_decoded_pcm, accumulate_lossless_samples, crc8_bits, fold_lossless_accumulator, locate_restart_headers, patch_restart_header_lossless, patch_restart_integrity, verify_restart_integrity, RestartHeaderLocation as TrueHdRestartHeaderLocation, RestartIntegrityReport as TrueHdRestartIntegrityReport, read_bits as read_truehd_bits, substream_parity, write_bits as write_truehd_bits, BitRange as TrueHdBitRange, LosslessSample as TrueHdLosslessSample, RestartIntegrityLayout as TrueHdRestartIntegrityLayout};
+pub use truehd_repair::{accumulate_decoded_pcm, accumulate_lossless_samples, crc8_bits, fold_lossless_accumulator, locate_restart_headers, patch_restart_header_lossless, patch_restart_integrity, verify_restart_integrity, substream_crc8, RestartHeaderLocation as TrueHdRestartHeaderLocation, RestartIntegrityReport as TrueHdRestartIntegrityReport, read_bits as read_truehd_bits, substream_parity, write_bits as write_truehd_bits, BitRange as TrueHdBitRange, LosslessSample as TrueHdLosslessSample, RestartIntegrityLayout as TrueHdRestartIntegrityLayout};
 
 pub const MPLS_TIMEBASE: u64 = 45_000;
 
@@ -253,6 +253,10 @@ impl LosslessAuditState {
         for (block_index, block) in au.substream_segment[presentation].block.iter().enumerate() {
             if let Some(header) = &block.restart_header {
                 let accumulator = self.accumulator;
+                // FFmpeg checks this header against the PCM accumulated before the
+                // branch and then resets its accumulator. Branch-aware validators skip
+                // the comparison but perform the same reset. Rewrite the stored value
+                // from the assembled output's preceding PCM so both models agree.
                 restart_accumulators.push((block_index, accumulator));
                 let calculated = crate::truehd_repair::fold_lossless_accumulator(accumulator);
                 reports.push(LosslessCheckReport {
@@ -284,8 +288,14 @@ impl LosslessAuditState {
             ensure!((8..=160).contains(&block_samples), "parsed TrueHD block size is outside 8..=160");
             let end = sample_offset.checked_add(block_samples)
                 .context("TrueHD block sample offset overflow")?;
-            ensure!(end <= decoded.sample_length && end <= decoded.pcm_data.len(),
-                "TrueHD parsed block samples exceed decoded PCM length");
+            // The decoder's lossless_check accumulator covers every sample in
+            // the decoded blocks, including trailing samples later excluded by
+            // the terminator's zero_samples field. sample_length is the valid
+            // output-PCM range; pcm_data.len() is the full decoded AU range.
+            ensure!(decoded.sample_length <= decoded.pcm_data.len(),
+                "TrueHD valid sample length exceeds decoded PCM buffer");
+            ensure!(end <= decoded.pcm_data.len(),
+                "TrueHD parsed block samples exceed decoded PCM buffer");
             if let Some(max_matrix) = self.max_matrix_channel {
                 crate::truehd_repair::accumulate_decoded_pcm(
                     &mut self.accumulator,
@@ -296,9 +306,9 @@ impl LosslessAuditState {
             }
             sample_offset = end;
         }
-        ensure!(sample_offset == decoded.sample_length,
-            "TrueHD parsed block sample count ({sample_offset}) does not match decoded PCM sample count ({})",
-            decoded.sample_length);
+        ensure!(sample_offset == decoded.pcm_data.len(),
+            "TrueHD parsed block sample count ({sample_offset}) does not match decoded PCM buffer length ({})",
+            decoded.pcm_data.len());
         Ok((reports, restart_accumulators))
     }
 }
@@ -319,6 +329,9 @@ pub struct TrueHdRepairSummary {
     pub restart_headers_examined: usize,
     pub lossless_check_mismatches: usize,
     pub restart_headers_patched: usize,
+    /// Branch restart checks skipped by comparison; their values are repaired when needed for continuous decoders.
+    #[serde(default)]
+    pub restart_headers_skipped_after_branch: usize,
     pub substreams_reintegrity_updated: usize,
 }
 
@@ -427,6 +440,65 @@ fn derive_substream_repair_envelopes(
     Ok(envelopes)
 }
 
+/// Patch every restart header in one already-parsed access unit using accumulators
+/// calculated from the selected output stream's decoded PCM. All restart headers are
+/// rewritten, even when the stored value already matches, so dependent integrity
+/// fields are regenerated as part of the original output write.
+pub(crate) fn patch_truehd_access_unit(
+    au: &AccessUnit,
+    data: &mut [u8],
+    restart_accumulators: &[(usize, usize, u32)],
+) -> Result<usize> {
+    if restart_accumulators.is_empty() {
+        return Ok(0);
+    }
+    let locations = crate::truehd_repair::locate_restart_headers(data)
+        .context("scanning restart headers during streaming output repair")?;
+    let associated = associate_restart_headers(au, data, &locations)?;
+    let envelopes = if au.substream_directory.iter().any(|directory| directory.crc_present) {
+        derive_substream_repair_envelopes(au, data)?
+    } else {
+        Vec::new()
+    };
+    let mut reintegrated = 0usize;
+    for &(presentation, block_index, accumulator) in restart_accumulators {
+        let location = associated.iter()
+            .find(|(p, b, _)| *p == presentation && *b == block_index)
+            .map(|(_, _, location)| *location)
+            .ok_or_else(|| anyhow::anyhow!(
+                "no source offset for presentation {presentation}, block {block_index} during streaming output repair"
+            ))?;
+        if au.substream_directory[presentation].crc_present {
+            let envelope = envelopes.iter().find(|envelope| {
+                if envelope.presentation != presentation { return false; }
+                let protected_end = envelope.parity_bit.unwrap_or(envelope.end_bit);
+                location.header.start >= envelope.protected_data.start
+                    && location.restart_crc_bit + 8 <= protected_end
+            }).ok_or_else(|| anyhow::anyhow!(
+                "restart header is outside its derived substream envelope during streaming output repair"
+            ))?;
+            crate::truehd_repair::patch_restart_integrity(
+                data,
+                crate::truehd_repair::RestartIntegrityLayout {
+                    header: location.header,
+                    lossless_check_bit: location.lossless_check_bit,
+                    restart_crc_bit: location.restart_crc_bit,
+                    substream_data: envelope.protected_data,
+                    substream_parity_bit: envelope.parity_bit
+                        .context("CRC-present substream has no parity field")?,
+                    substream_crc_bit: envelope.crc_bit
+                        .context("CRC-present substream has no CRC field")?,
+                },
+                accumulator,
+            )?;
+            reintegrated = reintegrated.saturating_add(1);
+        } else {
+            crate::truehd_repair::patch_restart_header_lossless(data, location, accumulator)?;
+        }
+    }
+    Ok(reintegrated)
+}
+
 /// Repair restart-header lossless checks in an unpublished candidate elementary stream.
 /// The parser's block tree is cross-checked against the bit scanner, and substream
 /// boundaries are reconstructed from the access-unit end pointers and extra-data offset.
@@ -445,6 +517,7 @@ pub fn repair_truehd_file(path: &Path) -> Result<TrueHdRepairSummary> {
         restart_headers_examined: 0,
         lossless_check_mismatches: 0,
         restart_headers_patched: 0,
+        restart_headers_skipped_after_branch: 0,
         substreams_reintegrity_updated: 0,
     };
     let mut buffer = [0u8; 64 * 1024];
@@ -473,15 +546,20 @@ pub fn repair_truehd_file(path: &Path) -> Result<TrueHdRepairSummary> {
                 .with_context(|| format!("decoding access unit {} for lossless-check repair", frame.index))?;
 
             let mut pending = Vec::new();
+            let branch_restart = parser.branches().iter()
+                .any(|branch| branch.au_index as u64 == frame.index);
             for presentation in 0..4 {
                 if let Some(decoded_presentation) = decoded[presentation].as_ref() {
+                    let restart_header_count = au.substream_segment[presentation].block.iter()
+                        .filter(|block| block.restart_header.is_some()).count();
                     let (_, restart_accumulators) = states[presentation]
                         .consume_access_unit_with_accumulators(
-                            &au, decoded_presentation, presentation, frame.index,
-                            parser.branches().iter().any(|branch|
-                                branch.au_index as u64 == frame.index && !branch.conditions.is_valid()),
+                            &au, decoded_presentation, presentation, frame.index, branch_restart,
                         )
                         .with_context(|| format!("calculating presentation {presentation} lossless state at AU {}", frame.index))?;
+                    if branch_restart {
+                        summary.restart_headers_skipped_after_branch += restart_header_count;
+                    }
                     for (block_index, accumulator) in restart_accumulators {
                         let block = &au.substream_segment[presentation].block[block_index];
                         let header = block.restart_header.as_ref().expect("accumulator only recorded for restart header");
@@ -571,7 +649,7 @@ pub struct StreamReport {
 }
 
 /// Aggregate result from a streaming TrueHD parser/decoder pass.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TrueHdValidationSummary {
     pub access_units: u64,
     pub total_decoded_samples: u64,
@@ -582,6 +660,17 @@ pub struct TrueHdValidationSummary {
     pub invalid_branch_count: usize,
     pub lossless_check_count: usize,
     pub lossless_check_mismatch_count: usize,
+    /// Restart-header checks deliberately not compared at a seamless branch.
+    #[serde(default)]
+    pub lossless_checks_skipped_after_branch: usize,
+    /// Restart-header candidates that failed syntax/CRC association in the output stream.
+    pub restart_header_integrity_errors: usize,
+    /// Substream parity bytes that disagree with the protected substream data.
+    pub substream_parity_errors: usize,
+    /// Substream CRC bytes that disagree with the protected substream data.
+    pub substream_crc_errors: usize,
+    /// Substream envelopes that could not be reconstructed unambiguously.
+    pub substream_layout_errors: usize,
 }
 
 /// Incremental playlist validator. Keep one instance for the complete assembled
@@ -603,6 +692,13 @@ pub struct TrueHdStreamValidator {
     lossless_states: [LosslessAuditState; 4],
     lossless_check_count: usize,
     lossless_check_mismatch_count: usize,
+    lossless_checks_skipped_after_branch: usize,
+    restart_header_integrity_errors: usize,
+    substream_parity_errors: usize,
+    substream_crc_errors: usize,
+    substream_layout_errors: usize,
+    source_branch_restart_offsets: HashSet<u64>,
+    input_bytes: u64,
 }
 
 impl TrueHdStreamValidator {
@@ -630,7 +726,26 @@ impl TrueHdStreamValidator {
             lossless_states: std::array::from_fn(|_| LosslessAuditState::default()),
             lossless_check_count: 0,
             lossless_check_mismatch_count: 0,
+            lossless_checks_skipped_after_branch: 0,
+            restart_header_integrity_errors: 0,
+            substream_parity_errors: 0,
+            substream_crc_errors: 0,
+            substream_layout_errors: 0,
+            source_branch_restart_offsets: HashSet::new(),
+            input_bytes: 0,
         })
+    }
+
+    /// Mark an output AU whose source-side playlist diagnostics confirmed a branch.
+    /// This survives streaming validation, where the outgoing AU is no longer present.
+    pub fn mark_branch_restart_at_offset(&mut self, output_byte_offset: u64) {
+        self.source_branch_restart_offsets.insert(output_byte_offset);
+    }
+
+    /// Mark the next access unit at the current streaming input position as a
+    /// source-confirmed branch restart. This keeps markers aligned without readback.
+    pub fn mark_next_access_unit_as_branch_restart(&mut self) {
+        self.source_branch_restart_offsets.insert(self.input_bytes);
     }
 
     /// Feed another byte range and drain every complete AU currently available.
@@ -638,6 +753,8 @@ impl TrueHdStreamValidator {
         if bytes.is_empty() {
             return Ok(());
         }
+        self.input_bytes = self.input_bytes.checked_add(bytes.len() as u64)
+            .context("TrueHD validator input byte count overflow")?;
         self.extractor.push_bytes(bytes);
         while let Some(extracted) = self.extractor.next() {
             let frame = match extracted {
@@ -651,6 +768,76 @@ impl TrueHdStreamValidator {
             self.access_units += 1;
             match self.parser.parse_recovering(&frame) {
                 Some(au) => {
+                    // Audit the integrity bytes in the AU that was actually read back.
+                    // locate_restart_headers only returns candidates with a valid restart
+                    // CRC; the parsed syntax tree supplies the expected header count and
+                    // associate_restart_headers cross-checks their exact locations.
+                    let expected_restart_headers = au.substream_segment.iter()
+                        .map(|segment| segment.block.iter()
+                            .filter(|block| block.restart_header.is_some()).count())
+                        .sum::<usize>();
+                    match crate::truehd_repair::locate_restart_headers(&frame.data) {
+                        Ok(locations) if locations.len() == expected_restart_headers => {
+                            if associate_restart_headers(&au, &frame.data, &locations).is_err() {
+                                self.restart_header_integrity_errors =
+                                    self.restart_header_integrity_errors.saturating_add(1);
+                            }
+                        }
+                        Ok(locations) => {
+                            self.restart_header_integrity_errors = self.restart_header_integrity_errors
+                                .saturating_add(expected_restart_headers.abs_diff(locations.len()).max(1));
+                        }
+                        Err(_) => {
+                            self.restart_header_integrity_errors =
+                                self.restart_header_integrity_errors.saturating_add(1);
+                        }
+                    }
+                    if au.substream_directory.iter().any(|directory| directory.crc_present) {
+                        match derive_substream_repair_envelopes(&au, &frame.data) {
+                            Ok(envelopes) => {
+                                for envelope in envelopes {
+                                    if let (Some(parity_bit), Some(crc_bit)) =
+                                        (envelope.parity_bit, envelope.crc_bit)
+                                    {
+                                        let stored_parity = crate::truehd_repair::read_bits(
+                                            &frame.data, parity_bit, 8);
+                                        let calculated_parity = crate::truehd_repair::substream_parity(
+                                            &frame.data, envelope.protected_data);
+                                        match (stored_parity, calculated_parity) {
+                                            (Ok(stored), Ok(calculated)) if stored != u64::from(calculated) => {
+                                                self.substream_parity_errors =
+                                                    self.substream_parity_errors.saturating_add(1);
+                                            }
+                                            (Err(_), _) | (_, Err(_)) => {
+                                                self.substream_parity_errors =
+                                                    self.substream_parity_errors.saturating_add(1);
+                                            }
+                                            _ => {}
+                                        }
+                                        let stored_crc = crate::truehd_repair::read_bits(
+                                            &frame.data, crc_bit, 8);
+                                        let calculated_crc = crate::truehd_repair::substream_crc8(
+                                            &frame.data, envelope.protected_data);
+                                        match (stored_crc, calculated_crc) {
+                                            (Ok(stored), Ok(calculated)) if stored != u64::from(calculated) => {
+                                                self.substream_crc_errors =
+                                                    self.substream_crc_errors.saturating_add(1);
+                                            }
+                                            (Err(_), _) | (_, Err(_)) => {
+                                                self.substream_crc_errors =
+                                                    self.substream_crc_errors.saturating_add(1);
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                self.substream_layout_errors =
+                                    self.substream_layout_errors.saturating_add(1);
+                            }
+                        }
+                    }
                     let decoded = if let Some(presentation) = self.presentation {
                         self.decoder.decode_presentation(&au, presentation)
                             .map(|value| vec![(presentation, value)])
@@ -661,8 +848,9 @@ impl TrueHdStreamValidator {
                                 .collect::<Vec<_>>()
                         })
                     };
-                    let branch_restart = self.parser.branches().iter().any(|branch|
-                        branch.au_index as u64 == frame.index && !branch.conditions.is_valid());
+                    let branch_restart = self.source_branch_restart_offsets.contains(&(frame.offset as u64))
+                        || self.parser.branches().iter()
+                            .any(|branch| branch.byte_offset == frame.offset);
                     match decoded {
                         Ok(decoded_units) if !decoded_units.is_empty() => {
                             for (presentation, decoded) in decoded_units {
@@ -673,8 +861,14 @@ impl TrueHdStreamValidator {
                                     &au, &decoded, presentation, self.access_units - 1, branch_restart,
                                 ) {
                                     Ok(checks) => {
-                                        self.lossless_check_count += checks.len();
-                                        self.lossless_check_mismatch_count += checks.iter()
+                                        let skipped = checks.iter()
+                                            .filter(|check| check.status == "not-compared-after-branch")
+                                            .count();
+                                        self.lossless_checks_skipped_after_branch += skipped;
+                                        let compared = checks.iter()
+                                            .filter(|check| check.status != "not-compared-after-branch");
+                                        self.lossless_check_count += compared.clone().count();
+                                        self.lossless_check_mismatch_count += compared
                                             .filter(|check| check.expected != check.calculated).count();
                                     }
                                     Err(_) => {
@@ -712,6 +906,11 @@ impl TrueHdStreamValidator {
             invalid_branch_count: branches.iter().filter(|branch| !branch.conditions.is_valid()).count(),
             lossless_check_count: self.lossless_check_count,
             lossless_check_mismatch_count: self.lossless_check_mismatch_count,
+            lossless_checks_skipped_after_branch: self.lossless_checks_skipped_after_branch,
+            restart_header_integrity_errors: self.restart_header_integrity_errors,
+            substream_parity_errors: self.substream_parity_errors,
+            substream_crc_errors: self.substream_crc_errors,
+            substream_layout_errors: self.substream_layout_errors,
         }
     }
 }
@@ -772,8 +971,8 @@ pub fn inspect_truehd(bytes: &[u8], input_name: &str, presentation: usize) -> Re
                 report.decoded_samples = Some(decoded.sample_length);
                 report.sample_rate = Some(decoded.sampling_frequency);
                 report.channels = Some(decoded.channel_count);
-                let branch_restart = parser.branches().iter().any(|branch|
-                    branch.au_index as u64 == frame.index && !branch.conditions.is_valid());
+                let branch_restart = parser.branches().iter()
+                    .any(|branch| branch.au_index as u64 == frame.index);
                 match lossless_state.consume_access_unit(&au, &decoded, presentation, frame.index, branch_restart) {
                     Ok(mut checks) => lossless_checks.append(&mut checks),
                     Err(e) => {
@@ -1861,6 +2060,65 @@ mod lossless_audit_tests {
         assert_eq!(report.parse_errors, 0);
         assert_eq!(report.decode_errors, 0);
         assert_eq!(report.lossless_check_mismatch_count, 0);
+        assert_eq!(report.restart_header_integrity_errors, 0);
+        assert_eq!(report.substream_parity_errors, 0);
+        assert_eq!(report.substream_crc_errors, 0);
+        assert_eq!(report.substream_layout_errors, 0);
+    }
+
+    #[test]
+    fn readback_validator_honours_source_branch_restart_marker() {
+        const OUTGOING_LEN: usize = 6404;
+        let captured = include_bytes!("../tests/fixtures/truehd-branch-pair.thd");
+        let incoming = &captured[OUTGOING_LEN..];
+        let mut validator = TrueHdStreamValidator::new_all_presentations().unwrap();
+        validator.mark_branch_restart_at_offset(0);
+        validator.push_bytes(incoming).unwrap();
+        let report = validator.finish();
+        assert_eq!(report.parse_errors, 0);
+        assert_eq!(report.decode_errors, 0);
+        assert_eq!(report.lossless_check_mismatch_count, 0);
+        assert!(report.lossless_checks_skipped_after_branch >= 3);
+    }
+
+    #[test]
+    fn output_validator_detects_corrupt_truehd_integrity_fields() {
+        let clean = truehd::process::EXAMPLE_DATA.to_vec();
+        let mut extractor = Extractor::default();
+        extractor.push_bytes(&clean);
+        let frame = extractor.next().expect("fixture contains an access unit").unwrap();
+        let mut parser = Parser::default();
+        let au = parser.parse_recovering(&frame).expect("fixture access unit parses");
+        let locations = crate::truehd_repair::locate_restart_headers(&frame.data).unwrap();
+        let location = *locations.first().expect("fixture contains a restart header");
+        let envelopes = derive_substream_repair_envelopes(&au, &frame.data).unwrap();
+        let envelope = envelopes.iter()
+            .find(|item| item.parity_bit.is_some() && item.crc_bit.is_some())
+            .expect("fixture contains a CRC-protected substream");
+        let base = frame.offset as usize;
+        let parity_offset = base + envelope.parity_bit.unwrap() / 8;
+        let crc_offset = base + envelope.crc_bit.unwrap() / 8;
+        let restart_crc_offset = base + location.restart_crc_bit / 8;
+
+        for (offset, expected) in [
+            (parity_offset, "parity"),
+            (crc_offset, "crc"),
+            (restart_crc_offset, "restart"),
+        ] {
+            let mut damaged = clean.clone();
+            damaged[offset] ^= 1;
+            let mut validator = TrueHdStreamValidator::new_all_presentations().unwrap();
+            validator.push_bytes(&damaged).unwrap();
+            let report = validator.finish();
+            match expected {
+                "parity" => assert!(report.substream_parity_errors > 0 || report.parse_errors > 0),
+                "crc" => assert!(report.substream_crc_errors > 0 || report.parse_errors > 0),
+                "restart" => assert!(
+                    report.restart_header_integrity_errors > 0 || report.parse_errors > 0
+                ),
+                _ => unreachable!(),
+            }
+        }
     }
 
     #[test]
@@ -1869,7 +2127,7 @@ mod lossless_audit_tests {
         let protected = crate::truehd_repair::BitRange { start: 0, len: 32 };
         let parity = crate::truehd_repair::substream_parity(&data, protected).unwrap();
         crate::truehd_repair::write_bits(&mut data, 32, 8, u64::from(parity)).unwrap();
-        let crc = crate::truehd_repair::crc8_bits(&data, protected, 0xa2, 0x63).unwrap();
+        let crc = crate::truehd_repair::substream_crc8(&data, protected).unwrap();
         crate::truehd_repair::write_bits(&mut data, 40, 8, u64::from(crc)).unwrap();
 
         let mut au = AccessUnit::default();
@@ -1887,6 +2145,100 @@ mod lossless_audit_tests {
     }
 
     #[test]
+    fn supplies_pre_branch_accumulator_for_branch_restart_repair() {
+        let mut au = AccessUnit::default();
+        let mut block = Block::default();
+        block.restart_header = Some(restart(0x7f));
+        au.substream_segment[0].block.push(block);
+
+        let mut pcm = [[0; 16]; 8];
+        for (index, sample) in pcm.iter_mut().enumerate() {
+            sample[0] = (index + 1) as i32;
+        }
+        let decoded = DecodedAccessUnit {
+            sampling_frequency: 48000,
+            sample_length: 8,
+            channel_count: 1,
+            pcm_data: pcm.to_vec(),
+            channel_labels: Vec::new(),
+            oamd: Vec::new(),
+            is_duplicate: false,
+            substream_info_changed: false,
+        };
+
+        let mut state = LosslessAuditState::default();
+        state.accumulator = 0x1234_5678;
+        let (checks, restart_accumulators) = state
+            .consume_access_unit_with_accumulators(&au, &decoded, 0, 9, true)
+            .unwrap();
+
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].status, "not-compared-after-branch");
+        assert_eq!(restart_accumulators, vec![(0, 0x1234_5678)],
+            "the branch restart check must be rewritten for FFmpeg's pre-branch accumulator");
+        assert_eq!(state.accumulator, 8,
+            "the new stream's samples must still seed the following lossless check");
+    }
+
+    #[test]
+    fn lossless_audit_includes_terminator_zero_samples_in_decoded_block_accumulator() {
+        // The terminator makes only the first 12 samples valid output, but the
+        // decoder accumulated all 16 decoded block samples before reading it.
+        let mut first_au = AccessUnit::default();
+        let mut first_block = Block::default();
+        first_block.restart_header = Some(restart(0));
+        let second_block = Block::default();
+        first_au.substream_segment[0] = SubstreamSegment {
+            block: vec![first_block, second_block],
+            ..Default::default()
+        };
+
+        let mut pcm = [[0; 16]; 16];
+        for (index, sample) in pcm.iter_mut().enumerate() {
+            sample[0] = (index + 1) as i32;
+        }
+        let first_decoded = DecodedAccessUnit {
+            sampling_frequency: 48000,
+            sample_length: 12,
+            channel_count: 1,
+            pcm_data: pcm.to_vec(),
+            channel_labels: Vec::new(),
+            oamd: Vec::new(),
+            is_duplicate: false,
+            substream_info_changed: false,
+        };
+
+        let mut state = LosslessAuditState::default();
+        state.consume_access_unit(&first_au, &first_decoded, 0, 10, false).unwrap();
+
+        // The next AU's restart header checks the accumulator from all 16
+        // samples, including samples 12..16 excluded from valid output PCM.
+        let mut next_au = AccessUnit::default();
+        let mut next_block = Block::default();
+        next_block.restart_header = Some(restart(0));
+        next_au.substream_segment[0].block.push(next_block);
+        let next_decoded = DecodedAccessUnit {
+            sampling_frequency: 48000,
+            sample_length: 8,
+            channel_count: 1,
+            pcm_data: vec![[0; 16]; 8],
+            channel_labels: Vec::new(),
+            oamd: Vec::new(),
+            is_duplicate: false,
+            substream_info_changed: false,
+        };
+
+        let checks = state.consume_access_unit(&next_au, &next_decoded, 0, 11, false).unwrap();
+        let expected_accumulator = (1u32..=16).fold(0, |acc, value| acc ^ value);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(
+            checks[0].calculated,
+            crate::truehd_repair::fold_lossless_accumulator(expected_accumulator)
+        );
+        assert_eq!(checks[0].calculated, 16);
+    }
+
+    #[test]
     fn audits_pcm_accumulator_across_blocks_and_resets_at_restart() {
         let mut au = AccessUnit::default();
         let mut first = Block::default();
@@ -1899,7 +2251,7 @@ mod lossless_audit_tests {
             ..Default::default()
         };
 
-        let mut pcm = [[0; 16]; 160];
+        let mut pcm = [[0; 16]; 16];
         for (index, sample) in pcm.iter_mut().take(8).enumerate() {
             sample[0] = (index + 1) as i32;
         }

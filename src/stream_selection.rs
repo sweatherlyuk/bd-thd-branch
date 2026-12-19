@@ -1,5 +1,5 @@
 //! Bounded, playlist-order boundary selection for live compressed frames.
-//! Decoder duplicate-time decisions are applied to every trimmed TrueHD AU.
+//! TrueHD duplicate-time decisions are evaluated at eligible PlayItem joins.
 //! This selector preserves original AU payloads unchanged.
 //! Selection remains streaming and bounded.
 //! Diagnostics reuse this selector rather than reimplementing its decisions.
@@ -91,6 +91,9 @@ pub struct StreamFrame {
     pub truehd_initial_timestamp_prefix: bool,
     pub truehd_input_timing_16: Option<u16>,
     pub truehd_restart_output_timings: Vec<crate::audio_split::TrueHdRestartTiming>,
+    pub truehd_restart_lossless_checks: Vec<crate::truehd_stream::TrueHdRestartLosslessCheck>,
+    /// Outgoing AU's stored check bytes, attached to the incoming branch AU for diagnostics.
+    pub truehd_boundary_outgoing_lossless_checks: Vec<crate::truehd_stream::TrueHdRestartLosslessCheck>,
     /// Effective 16-bit output clock; minor-sync values are inferred from the
     /// preceding major-sync restart clock and decoded sample count.
     pub truehd_effective_output_timing_16: Option<u16>,
@@ -206,6 +209,8 @@ impl StreamFrame {
             truehd_initial_timestamp_prefix: au.initial_timestamp_prefix,
             truehd_input_timing_16: au.input_timing_16,
             truehd_restart_output_timings: au.restart_output_timings,
+            truehd_restart_lossless_checks: au.restart_lossless_checks,
+            truehd_boundary_outgoing_lossless_checks: Vec::new(),
             truehd_effective_output_timing_16: None,
             parser_branch_advance_samples: au.parser_branch_advance_samples,
             parser_branch_valid: au.parser_branch_valid,
@@ -253,6 +258,8 @@ impl StreamFrame {
             truehd_initial_timestamp_prefix: false,
             truehd_input_timing_16: None,
             truehd_restart_output_timings: Vec::new(),
+            truehd_restart_lossless_checks: Vec::new(),
+            truehd_boundary_outgoing_lossless_checks: Vec::new(),
             truehd_effective_output_timing_16: None,
             parser_branch_advance_samples: None,
             parser_branch_valid: None,
@@ -451,6 +458,8 @@ pub struct FrameSelectionDecision {
     /// Raw timing evidence copied from the AU; it does not drive this decision.
     pub truehd_input_timing_16: Option<u16>,
     pub truehd_restart_output_timings: Vec<crate::audio_split::TrueHdRestartTiming>,
+    pub truehd_restart_lossless_checks: Vec<crate::truehd_stream::TrueHdRestartLosslessCheck>,
+    pub boundary_outgoing_restart_lossless_checks: Vec<crate::truehd_stream::TrueHdRestartLosslessCheck>,
     pub truehd_effective_output_timing_16: Option<u16>,
     pub duration_90khz_subticks: Option<i64>,
     /// True on the outgoing-side record, allowing one count per boundary.
@@ -495,16 +504,15 @@ fn pcm_duplicate_match(a: &PcmFrame, b: &PcmFrame) -> bool {
         && relative_rms < 0.001 && correlation > 0.999
 }
 
-/// Bounded playlist-order selector. TrueHD PCM matching retains the outgoing
+/// Bounded playlist-order selector. TrueHD matching retains the outgoing
 /// boundary AU and first incoming AU until the second incoming AU is available.
 pub struct BoundaryFrameQueue {
     codec: StreamCodec,
     strategy: FrameMatchingStrategy,
+    reverse_truehd_duplicate_drop: bool,
     current_play_item: Option<usize>,
     pending: Option<StreamFrame>,
-    pending_truehd_pcm_boundary: Option<(Option<StreamFrame>, StreamFrame)>,
-    /// Whether a TrueHD AU has a preceding AU in the trimmed stream.
-    has_predecessor: bool,
+    pending_truehd_boundary: Option<(Option<StreamFrame>, StreamFrame)>,
     max_pending_frames: usize,
     max_pending_payload_bytes: usize,
 }
@@ -515,21 +523,29 @@ impl BoundaryFrameQueue {
     }
 
     pub fn new_with_strategy(codec: StreamCodec, strategy: FrameMatchingStrategy) -> Self {
+        Self::new_with_strategy_and_reverse_drop(codec, strategy, false)
+    }
+
+    pub fn new_with_strategy_and_reverse_drop(
+        codec: StreamCodec,
+        strategy: FrameMatchingStrategy,
+        reverse_truehd_duplicate_drop: bool,
+    ) -> Self {
         Self {
-            codec, strategy, current_play_item: None, pending: None,
-            pending_truehd_pcm_boundary: None, has_predecessor: false,
+            codec, strategy, reverse_truehd_duplicate_drop, current_play_item: None, pending: None,
+            pending_truehd_boundary: None,
             max_pending_frames: 0, max_pending_payload_bytes: 0,
         }
     }
 
     pub fn pending_frame_count(&self) -> usize {
         self.pending.as_ref().map_or(0, |_| 1)
-            + self.pending_truehd_pcm_boundary.as_ref().map_or(0, |_| 2)
+            + self.pending_truehd_boundary.as_ref().map_or(0, |_| 2)
     }
 
     pub fn pending_payload_bytes(&self) -> usize {
         self.pending.as_ref().map_or(0, |f| f.compressed_bytes.len())
-            + self.pending_truehd_pcm_boundary.as_ref().map_or(0, |(outgoing, incoming)| {
+            + self.pending_truehd_boundary.as_ref().map_or(0, |(outgoing, incoming)| {
                 outgoing.as_ref().map_or(0, |f| f.compressed_bytes.len())
                     + incoming.compressed_bytes.len()
             })
@@ -551,7 +567,7 @@ impl BoundaryFrameQueue {
         Ok(())
     }
 
-    fn resolve_truehd_pcm_boundary<F>(
+    fn resolve_truehd_boundary<F>(
         &mut self,
         incoming_next: Option<&StreamFrame>,
         emit: &mut F,
@@ -560,7 +576,7 @@ impl BoundaryFrameQueue {
     where
         F: FnMut(StreamFrame) -> Result<()>,
     {
-        let Some((outgoing, incoming)) = self.pending_truehd_pcm_boundary.take() else {
+        let Some((outgoing, mut incoming)) = self.pending_truehd_boundary.take() else {
             return Ok(());
         };
         let eligible = outgoing.as_ref().is_some_and(|outgoing| {
@@ -568,9 +584,13 @@ impl BoundaryFrameQueue {
                 && incoming.connection_condition == Some(5)
         });
         let result = truehd_drop_decision(
-            FrameMatchingStrategy::Pcm, outgoing.as_ref(), &incoming,
-            incoming_next, self.has_predecessor, eligible,
+            self.strategy, outgoing.as_ref(), &incoming, incoming_next, eligible,
+            self.reverse_truehd_duplicate_drop,
         );
+        if let Some(outgoing_frame) = outgoing.as_ref() {
+            incoming.truehd_boundary_outgoing_lossless_checks =
+                outgoing_frame.truehd_restart_lossless_checks.clone();
+        }
 
         if let Some(outgoing) = outgoing {
             let mut selection = decision(
@@ -604,9 +624,9 @@ impl BoundaryFrameQueue {
         Ok(())
     }
 
-    /// Feed one completed AU in PlayItem order. TrueHD PCM boundary decisions
-    /// wait for the second AU of the incoming PlayItem; all other decisions are
-    /// made as soon as their evidence is available.
+    /// Feed one completed AU in PlayItem order. TrueHD boundary decisions wait
+    /// for one AU of lookahead in the incoming PlayItem; AC-3 decisions are made
+    /// as soon as their evidence is available.
     pub fn push<F>(
         &mut self,
         frame: StreamFrame,
@@ -629,37 +649,13 @@ impl BoundaryFrameQueue {
             return Ok(vec![selection]);
         }
 
-        // truehdd's duplicate flag belongs to the AU currently being decoded,
-        // not the preceding AU. Therefore OutputTiming can decide immediately.
-        if self.strategy == FrameMatchingStrategy::OutputTiming && self.codec == StreamCodec::TrueHd {
-            if let Some(current) = self.current_play_item {
-                ensure!(frame.play_item_index >= current,
-                    "streamed PlayItem order moved backwards from {current} to {}",
-                    frame.play_item_index);
-            }
-            self.current_play_item = Some(frame.play_item_index);
-            let result = truehd_drop_decision(
-                self.strategy, None, &frame, None, self.has_predecessor, true,
-            );
-            let selection = decision(
-                &frame,
-                if result.target == DropTarget::Incoming { FrameDisposition::Dropped } else { FrameDisposition::Kept },
-                result.reason,
-            );
-            if selection.disposition == FrameDisposition::Kept {
-                emit(frame)?;
-            }
-            self.has_predecessor = true;
-            return Ok(vec![selection]);
-        }
-
         let mut decisions = Vec::new();
 
         // Resolve the previous join when the next AU arrives. If it is the
         // second AU of the incoming PlayItem, its major-sync flag is the n+1
         // evidence required by the PCM policy. If a new PlayItem starts first,
         // the missing n+1 evidence is treated as "not major-sync".
-        if let Some((_, incoming)) = self.pending_truehd_pcm_boundary.as_ref() {
+        if let Some((_, incoming)) = self.pending_truehd_boundary.as_ref() {
             if frame.play_item_index == incoming.play_item_index {
                 self.max_pending_frames = self.max_pending_frames.max(self.pending_frame_count() + 1);
                 self.max_pending_payload_bytes = self.max_pending_payload_bytes.max(
@@ -667,7 +663,7 @@ impl BoundaryFrameQueue {
                 );
                 ensure!(self.pending_frame_count() + 1 <= 3,
                     "TrueHD PCM selector exceeded its three-AU boundary lookahead");
-                self.resolve_truehd_pcm_boundary(Some(&frame), &mut emit, &mut decisions)?;
+                self.resolve_truehd_boundary(Some(&frame), &mut emit, &mut decisions)?;
                 self.pending = Some(frame);
                 self.record_pending_bound()?;
                 return Ok(decisions);
@@ -675,7 +671,7 @@ impl BoundaryFrameQueue {
             ensure!(frame.play_item_index > incoming.play_item_index,
                 "streamed PlayItem order moved backwards from {} to {}",
                 incoming.play_item_index, frame.play_item_index);
-            self.resolve_truehd_pcm_boundary(None, &mut emit, &mut decisions)?;
+            self.resolve_truehd_boundary(None, &mut emit, &mut decisions)?;
         }
 
         match self.current_play_item {
@@ -699,11 +695,10 @@ impl BoundaryFrameQueue {
                 let outgoing = self.pending.take();
 
                 if self.codec == StreamCodec::TrueHd
-                    && self.strategy == FrameMatchingStrategy::Pcm
                     && eligible
                     && outgoing.is_some()
                 {
-                    self.pending_truehd_pcm_boundary = Some((outgoing, frame));
+                    self.pending_truehd_boundary = Some((outgoing, frame));
                     self.current_play_item = Some(incoming_item);
                     self.record_pending_bound()?;
                     return Ok(decisions);
@@ -711,8 +706,8 @@ impl BoundaryFrameQueue {
 
                 let result = match self.codec {
                     StreamCodec::TrueHd => truehd_drop_decision(
-                        self.strategy, outgoing.as_ref(), &frame, None,
-                        self.has_predecessor, eligible,
+                        self.strategy, outgoing.as_ref(), &frame, None, eligible,
+                        self.reverse_truehd_duplicate_drop,
                     ),
                     StreamCodec::Ac3 => ac3_drop_decision(
                         self.strategy, outgoing.as_ref(), &frame, eligible,
@@ -755,9 +750,9 @@ impl BoundaryFrameQueue {
         F: FnMut(StreamFrame) -> Result<()>,
     {
         let mut decisions = Vec::new();
-        let boundary_was_resolved = self.pending_truehd_pcm_boundary.is_some();
+        let boundary_was_resolved = self.pending_truehd_boundary.is_some();
         if boundary_was_resolved {
-            self.resolve_truehd_pcm_boundary(None, &mut emit, &mut decisions)?;
+            self.resolve_truehd_boundary(None, &mut emit, &mut decisions)?;
         }
         if let Some(frame) = self.pending.take() {
             if !boundary_was_resolved {
@@ -803,8 +798,19 @@ impl<W: Write> StreamSelectionWriter<W> {
     }
 
     pub fn new_with_strategy(codec: StreamCodec, writer: W, strategy: FrameMatchingStrategy) -> Self {
+        Self::new_with_strategy_and_reverse_drop(codec, writer, strategy, false)
+    }
+
+    pub fn new_with_strategy_and_reverse_drop(
+        codec: StreamCodec,
+        writer: W,
+        strategy: FrameMatchingStrategy,
+        reverse_truehd_duplicate_drop: bool,
+    ) -> Self {
         Self {
-            queue: BoundaryFrameQueue::new_with_strategy(codec, strategy),
+            queue: BoundaryFrameQueue::new_with_strategy_and_reverse_drop(
+                codec, strategy, reverse_truehd_duplicate_drop,
+            ),
             writer,
             report: StreamSelectionReport::default(),
             finished: false,
@@ -881,59 +887,92 @@ struct DropDecision {
     reason: &'static str,
 }
 
-/// The sole TrueHD removal policy for both matching strategies. OutputTiming
-/// follows truehdd's duplicate flag on the incoming/current AU. PCM matching
-/// applies the sync/lookahead table only at an eligible PlayItem join.
+/// The sole TrueHD removal policy for both matching strategies. Duplicate
+/// detection is strategy-specific: OutputTiming uses the decoder duplicate-time
+/// flag; PCM uses decoded-sample equality. Once a duplicate is confirmed, the
+/// outgoing/incoming sync-state pair determines which side is removed.
 fn truehd_drop_decision(
     strategy: FrameMatchingStrategy,
     outgoing: Option<&StreamFrame>,
     incoming: &StreamFrame,
-    incoming_next: Option<&StreamFrame>,
-    has_predecessor: bool,
+    _incoming_next: Option<&StreamFrame>,
     eligible_boundary: bool,
+    reverse_drop: bool,
 ) -> DropDecision {
-    match strategy {
-        FrameMatchingStrategy::OutputTiming => {
-            if !has_predecessor {
-                DropDecision { target: DropTarget::None, reason: "first_truehd_au_retained_without_predecessor" }
-            } else {
-                match incoming.truehd_decoder_duplicate {
-                    Some(true) => DropDecision { target: DropTarget::Incoming, reason: "decoder_identified_duplicate_time_au" },
-                    Some(false) => DropDecision { target: DropTarget::None, reason: "decoder_flag_false" },
-                    None => DropDecision { target: DropTarget::None, reason: "decoder_flag_unavailable_retained" },
-                }
-            }
-        }
-        FrameMatchingStrategy::Pcm => {
-            let Some(outgoing) = outgoing else {
-                return DropDecision { target: DropTarget::None, reason: "no_outgoing_boundary_frame" };
-            };
-            if !eligible_boundary {
-                return DropDecision { target: DropTarget::None, reason: "unsupported_or_non_adjacent_boundary" };
-            }
-            let duplicate = outgoing.pcm.as_ref().zip(incoming.pcm.as_ref())
-                .is_some_and(|(a, b)| pcm_duplicate_match(a, b));
-            if !duplicate {
-                return DropDecision { target: DropTarget::None, reason: "pcm_duplicate_not_confirmed" };
-            }
-            match (outgoing.major_sync, incoming.major_sync) {
-                (Some(_), Some(false)) => DropDecision {
-                    target: DropTarget::Incoming, reason: "dropped_incoming_pcm_duplicate",
-                },
-                (Some(_), Some(true)) => {
-                    if incoming_next.is_some_and(|next| next.major_sync == Some(true)) {
-                        DropDecision { target: DropTarget::Incoming, reason: "dropped_incoming_pcm_duplicate_next_major_sync" }
-                    } else {
-                        DropDecision { target: DropTarget::Outgoing, reason: "dropped_outgoing_pcm_duplicate_next_not_major_sync" }
-                    }
-                }
-                _ => DropDecision { target: DropTarget::None, reason: "retain_both_unknown_major_sync" },
-            }
-        }
-        FrameMatchingStrategy::None => DropDecision {
-            target: DropTarget::None, reason: "duplicate_matching_disabled",
-        },
+    if !eligible_boundary {
+        return DropDecision {
+            target: DropTarget::None,
+            reason: match strategy {
+                FrameMatchingStrategy::OutputTiming => "output_timing_not_eligible_boundary",
+                FrameMatchingStrategy::Pcm => "unsupported_or_non_adjacent_boundary",
+                FrameMatchingStrategy::None => "duplicate_matching_disabled",
+            },
+        };
     }
+    if outgoing.is_none() {
+        return DropDecision { target: DropTarget::None, reason: "no_outgoing_boundary_frame" };
+    }
+
+    let duplicate = match strategy {
+        FrameMatchingStrategy::OutputTiming => match incoming.truehd_decoder_duplicate {
+            Some(value) => value,
+            None => return DropDecision {
+                target: DropTarget::None,
+                reason: "decoder_flag_unavailable_retained",
+            },
+        },
+        FrameMatchingStrategy::Pcm => outgoing
+            .and_then(|outgoing| outgoing.pcm.as_ref())
+            .zip(incoming.pcm.as_ref())
+            .is_some_and(|(a, b)| pcm_duplicate_match(a, b)),
+        FrameMatchingStrategy::None => false,
+    };
+
+    if !duplicate {
+        return DropDecision {
+            target: DropTarget::None,
+            reason: match strategy {
+                FrameMatchingStrategy::OutputTiming => "decoder_flag_false",
+                FrameMatchingStrategy::Pcm => "pcm_duplicate_not_confirmed",
+                FrameMatchingStrategy::None => "duplicate_matching_disabled",
+            },
+        };
+    }
+
+    // Default: incoming major-sync AU is retained; incoming minor-sync AU is dropped.
+    // Reversed: outgoing major-sync AU is retained; outgoing minor-sync AU is dropped.
+    let default_target = match incoming.major_sync {
+        Some(true) => DropTarget::Outgoing,
+        Some(false) => DropTarget::Incoming,
+        None => DropTarget::None,
+    };
+    let reversed_target = match outgoing.and_then(|frame| frame.major_sync) {
+        Some(true) => DropTarget::Incoming,
+        Some(false) => DropTarget::Outgoing,
+        None => DropTarget::None,
+    };
+    let target = if reverse_drop { reversed_target } else { default_target };
+    let reason = match (target, strategy, reverse_drop) {
+        (DropTarget::Outgoing, FrameMatchingStrategy::OutputTiming, false) =>
+            "dropped_outgoing_duplicate_before_incoming_major_sync",
+        (DropTarget::Incoming, FrameMatchingStrategy::OutputTiming, false) =>
+            "dropped_incoming_minor_sync_duplicate",
+        (DropTarget::Outgoing, FrameMatchingStrategy::Pcm, false) =>
+            "dropped_outgoing_pcm_duplicate_before_incoming_major_sync",
+        (DropTarget::Incoming, FrameMatchingStrategy::Pcm, false) =>
+            "dropped_incoming_minor_sync_pcm_duplicate",
+        (DropTarget::Outgoing, FrameMatchingStrategy::OutputTiming, true) =>
+            "dropped_outgoing_duplicate_by_outgoing_minor_sync",
+        (DropTarget::Incoming, FrameMatchingStrategy::OutputTiming, true) =>
+            "dropped_incoming_duplicate_by_outgoing_major_sync",
+        (DropTarget::Outgoing, FrameMatchingStrategy::Pcm, true) =>
+            "dropped_outgoing_pcm_duplicate_by_outgoing_minor_sync",
+        (DropTarget::Incoming, FrameMatchingStrategy::Pcm, true) =>
+            "dropped_incoming_pcm_duplicate_by_outgoing_major_sync",
+        (DropTarget::None, _, _) => "duplicate_sync_state_unknown_retained",
+        _ => "duplicate_sync_state_unknown_retained",
+    };
+    DropDecision { target, reason }
 }
 
 /// The sole AC-3 removal policy. A confirmed PCM duplicate always removes the
@@ -977,6 +1016,8 @@ fn decision(
         truehd_decoder_duplicate: frame.truehd_decoder_duplicate,
         truehd_input_timing_16: frame.truehd_input_timing_16,
         truehd_restart_output_timings: frame.truehd_restart_output_timings.clone(),
+        truehd_restart_lossless_checks: frame.truehd_restart_lossless_checks.clone(),
+        boundary_outgoing_restart_lossless_checks: frame.truehd_boundary_outgoing_lossless_checks.clone(),
         truehd_effective_output_timing_16: frame.truehd_effective_output_timing_16,
         duration_90khz_subticks: frame.duration_90khz_subticks,
         boundary_outgoing: false,
@@ -1012,6 +1053,8 @@ mod tests {
             truehd_initial_timestamp_prefix: false,
             truehd_input_timing_16: None,
             truehd_restart_output_timings: Vec::new(),
+            truehd_restart_lossless_checks: Vec::new(),
+            truehd_boundary_outgoing_lossless_checks: Vec::new(),
             truehd_effective_output_timing_16: None,
             parser_branch_advance_samples: None,
             parser_branch_valid: None,
@@ -1181,33 +1224,75 @@ mod tests {
     }
 
     #[test]
-    fn truehd_pcm_sync_table_covers_all_outgoing_incoming_and_lookahead_combinations() {
+    fn truehd_pcm_duplicate_resolution_defaults_to_incoming_sync_state() {
         for outgoing_major in [false, true] {
             for incoming_major in [false, true] {
-                for next_major in [false, true] {
-                    let outgoing = frame(StreamCodec::TrueHd, 0, 0, 0, Some(outgoing_major), &[1.0, 2.0]);
-                    let incoming = frame(StreamCodec::TrueHd, 1, 4, 1, Some(incoming_major), &[1.0, 2.0]);
-                    let next = frame(StreamCodec::TrueHd, 1, 8, 2, Some(next_major), &[3.0, 4.0]);
-                    let result = truehd_drop_decision(
-                        FrameMatchingStrategy::Pcm, Some(&outgoing), &incoming,
-                        Some(&next), true, true,
-                    );
-                    let expected = if !incoming_major || next_major {
-                        DropTarget::Incoming
-                    } else {
-                        DropTarget::Outgoing
-                    };
-                    assert_eq!(
-                        result.target, expected,
-                        "outgoing_major={outgoing_major}, incoming_major={incoming_major}, next_major={next_major}",
-                    );
-                }
+                let outgoing = frame(
+                    StreamCodec::TrueHd, 0, 0, 0, Some(outgoing_major), &[1.0, 2.0],
+                );
+                let incoming = frame(
+                    StreamCodec::TrueHd, 1, 4, 1, Some(incoming_major), &[1.0, 2.0],
+                );
+                let result = truehd_drop_decision(
+                    FrameMatchingStrategy::Pcm, Some(&outgoing), &incoming, None, true, false,
+                );
+                let expected = if incoming_major {
+                    DropTarget::Outgoing
+                } else {
+                    DropTarget::Incoming
+                };
+                assert_eq!(result.target, expected,
+                    "outgoing_major={outgoing_major}, incoming_major={incoming_major}");
             }
         }
     }
 
     #[test]
-    fn truehd_pcm_major_incoming_uses_second_incoming_major_sync_to_drop_incoming() {
+    fn reversed_truehd_duplicate_policy_uses_outgoing_sync_state() {
+        for outgoing_major in [false, true] {
+            for incoming_major in [false, true] {
+                let outgoing = frame(
+                    StreamCodec::TrueHd, 0, 0, 0, Some(outgoing_major), &[1.0, 2.0],
+                );
+                let incoming = frame(
+                    StreamCodec::TrueHd, 1, 4, 1, Some(incoming_major), &[1.0, 2.0],
+                );
+                let result = truehd_drop_decision(
+                    FrameMatchingStrategy::Pcm, Some(&outgoing), &incoming, None, true, true,
+                );
+                let expected = if outgoing_major {
+                    DropTarget::Incoming
+                } else {
+                    DropTarget::Outgoing
+                };
+                assert_eq!(result.target, expected,
+                    "outgoing_major={outgoing_major}, incoming_major={incoming_major}");
+                assert!(result.reason.contains("by_outgoing_"));
+            }
+        }
+    }
+
+    #[test]
+    fn reversed_queue_policy_uses_outgoing_sync_state() {
+        let mut queue = BoundaryFrameQueue::new_with_strategy_and_reverse_drop(
+            StreamCodec::TrueHd, FrameMatchingStrategy::Pcm, true,
+        );
+        let mut emitted = Vec::new();
+        queue.push(frame(StreamCodec::TrueHd, 0, 0, 10, Some(true), &[1.0, 2.0]), |_| Ok(())).unwrap();
+        let incoming = frame(StreamCodec::TrueHd, 1, 4, 20, Some(false), &[1.0, 2.0]);
+        assert!(queue.push(incoming, |f| { emitted.push(f.source_offset); Ok(()) }).unwrap().is_empty());
+        let next = frame(StreamCodec::TrueHd, 1, 8, 21, Some(false), &[3.0, 4.0]);
+        let decisions = queue.push(next, |f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
+        assert_eq!(decisions[0].disposition, FrameDisposition::Kept);
+        assert_eq!(decisions[1].disposition, FrameDisposition::Dropped);
+        assert_eq!(decisions[1].reason, "dropped_incoming_pcm_duplicate_by_outgoing_major_sync");
+        assert_eq!(emitted, vec![0]);
+        queue.finish(|f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
+        assert_eq!(emitted, vec![0, 8]);
+    }
+
+    #[test]
+    fn truehd_pcm_major_incoming_drops_outgoing_even_when_second_incoming_is_major() {
         let mut queue = BoundaryFrameQueue::new(StreamCodec::TrueHd);
         let mut emitted = Vec::new();
         queue.push(frame(StreamCodec::TrueHd, 0, 0, 10, Some(false), &[1.0, 2.0]), |_| Ok(())).unwrap();
@@ -1219,14 +1304,73 @@ mod tests {
         let incoming_second = frame(StreamCodec::TrueHd, 1, 8, 21, Some(true), &[3.0, 4.0]);
         let decisions = queue.push(incoming_second, |f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
         assert_eq!(decisions.len(), 2);
-        assert_eq!(decisions[0].disposition, FrameDisposition::Kept);
+        assert_eq!(decisions[0].disposition, FrameDisposition::Dropped);
         assert!(decisions[0].boundary_outgoing);
-        assert_eq!(decisions[1].disposition, FrameDisposition::Dropped);
-        assert_eq!(decisions[1].reason, "dropped_incoming_pcm_duplicate_next_major_sync");
+        assert_eq!(decisions[0].reason, "dropped_outgoing_pcm_duplicate_before_incoming_major_sync");
+        assert_eq!(decisions[1].disposition, FrameDisposition::Kept);
+        assert_eq!(decisions[1].source_offset, 4);
         assert_eq!(queue.max_pending_frames_observed(), 3);
-        assert_eq!(emitted, vec![0]);
+        assert_eq!(emitted, vec![4]);
         queue.finish(|f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
-        assert_eq!(emitted, vec![0, 8]);
+        assert_eq!(emitted, vec![4, 8]);
+    }
+
+    #[test]
+    fn truehd_pcm_preserves_valid_branch_restart_when_followed_by_major_sync() {
+        let mut queue = BoundaryFrameQueue::new(StreamCodec::TrueHd);
+        let mut emitted = Vec::new();
+        let mut outgoing = frame(StreamCodec::TrueHd, 72, 1_650_969_954, 10, Some(false), &[1.0, 2.0]);
+        outgoing.truehd_restart_lossless_checks = vec![
+            crate::truehd_stream::TrueHdRestartLosslessCheck {
+                presentation_index: 0, block_index: 0, output_timing_16: 34_888,
+                stored_check: 0x5a,
+            },
+        ];
+        queue.push(outgoing, |_| Ok(())).unwrap();
+
+        let mut incoming_branch = frame(
+            StreamCodec::TrueHd, 73, 1_650_973_046, 20, Some(true), &[1.0, 2.0],
+        );
+        incoming_branch.parser_branch_advance_samples = Some(1688);
+        incoming_branch.parser_branch_valid = Some(true);
+        incoming_branch.truehd_restart_lossless_checks = vec![
+            crate::truehd_stream::TrueHdRestartLosslessCheck {
+                presentation_index: 0, block_index: 0, output_timing_16: 34_888,
+                stored_check: 0x00,
+            },
+        ];
+        assert!(queue.push(incoming_branch, |f| {
+            emitted.push(f.source_offset);
+            Ok(())
+        }).unwrap().is_empty());
+
+        // This is the captured next AU: also major-sync, but not a branch AU.
+        let incoming_next = frame(
+            StreamCodec::TrueHd, 73, 1_650_974_002, 21, Some(true), &[3.0, 4.0],
+        );
+        let decisions = queue.push(incoming_next, |f| {
+            emitted.push(f.source_offset);
+            Ok(())
+        }).unwrap();
+
+        assert_eq!(decisions.len(), 2);
+        assert_eq!(decisions[0].disposition, FrameDisposition::Dropped);
+        assert!(decisions[0].boundary_outgoing);
+        assert_eq!(
+            decisions[0].reason,
+            "dropped_outgoing_pcm_duplicate_before_incoming_major_sync",
+        );
+        assert_eq!(decisions[1].disposition, FrameDisposition::Kept);
+        assert_eq!(decisions[1].source_offset, 1_650_973_046);
+        assert_eq!(decisions[1].truehd_restart_lossless_checks[0].stored_check, 0x00);
+        assert_eq!(decisions[1].boundary_outgoing_restart_lossless_checks[0].stored_check, 0x5a);
+        assert_eq!(emitted, vec![1_650_973_046]);
+
+        queue.finish(|f| {
+            emitted.push(f.source_offset);
+            Ok(())
+        }).unwrap();
+        assert_eq!(emitted, vec![1_650_973_046, 1_650_974_002]);
     }
 
     #[test]
@@ -1241,7 +1385,7 @@ mod tests {
         assert_eq!(decisions[0].disposition, FrameDisposition::Dropped);
         assert!(decisions[0].boundary_outgoing);
         assert_eq!(decisions[1].disposition, FrameDisposition::Kept);
-        assert_eq!(decisions[1].reason, "dropped_outgoing_pcm_duplicate_next_not_major_sync");
+        assert_eq!(decisions[1].reason, "dropped_outgoing_pcm_duplicate_before_incoming_major_sync");
         assert_eq!(emitted, vec![4]);
         queue.finish(|f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
         assert_eq!(emitted, vec![4, 8]);
@@ -1264,7 +1408,7 @@ mod tests {
     }
 
     #[test]
-    fn truehd_incoming_minor_sync_is_dropped_for_either_outgoing_sync_state() {
+    fn truehd_incoming_minor_drops_incoming_for_either_outgoing_sync_state() {
         for outgoing_sync in [Some(false), Some(true)] {
             let mut queue = BoundaryFrameQueue::new(StreamCodec::TrueHd);
             let mut emitted = Vec::new();
@@ -1275,45 +1419,99 @@ mod tests {
             let decisions = queue.push(incoming_second, |f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
             assert_eq!(decisions[0].disposition, FrameDisposition::Kept);
             assert_eq!(decisions[1].disposition, FrameDisposition::Dropped);
-            assert_eq!(decisions[1].reason, "dropped_incoming_pcm_duplicate");
             assert_eq!(emitted, vec![0]);
+            queue.finish(|f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
+            assert_eq!(emitted, vec![0, 8]);
         }
     }
 
     #[test]
-    fn decoder_duplicate_strategy_drops_the_incoming_au_marked_by_truehdd() {
-        let mut queue = BoundaryFrameQueue::new_with_strategy(
-            StreamCodec::TrueHd, FrameMatchingStrategy::OutputTiming,
-        );
+    fn output_timing_preserves_incoming_major_sync_and_drops_outgoing_duplicate() {
+        let mut queue = BoundaryFrameQueue::new_with_strategy(StreamCodec::TrueHd, FrameMatchingStrategy::OutputTiming);
         let mut emitted = Vec::new();
+        let first = frame(StreamCodec::TrueHd, 0, 0, 0, Some(false), &[1.0]);
+        let outgoing = frame(StreamCodec::TrueHd, 0, 4, 1, Some(false), &[2.0]);
+        queue.push(first, |f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
+        let prior = queue.push(outgoing, |f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
+        assert_eq!(prior[0].disposition, FrameDisposition::Kept);
+        let mut incoming_major = frame(StreamCodec::TrueHd, 1, 8, 2, Some(true), &[2.0]);
+        incoming_major.truehd_decoder_duplicate = Some(true);
+        assert!(queue.push(incoming_major, |f| { emitted.push(f.source_offset); Ok(()) }).unwrap().is_empty());
+        let incoming_next = frame(StreamCodec::TrueHd, 1, 12, 3, Some(false), &[3.0]);
+        let decisions = queue.push(incoming_next, |f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
+        assert_eq!(decisions.len(), 2);
+        assert_eq!(decisions[0].disposition, FrameDisposition::Dropped);
+        assert!(decisions[0].boundary_outgoing);
+        assert_eq!(decisions[1].disposition, FrameDisposition::Kept);
+        assert_eq!(decisions[1].reason, "dropped_outgoing_duplicate_before_incoming_major_sync");
+        assert_eq!(emitted, vec![0, 8]);
+        queue.finish(|f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
+        assert_eq!(emitted, vec![0, 8, 12]);
+    }
 
+    #[test]
+    fn output_timing_drops_duplicate_incoming_minor_sync_without_lookahead_proof() {
+        let mut queue = BoundaryFrameQueue::new_with_strategy(StreamCodec::TrueHd, FrameMatchingStrategy::OutputTiming);
+        let mut emitted = Vec::new();
+        let first = frame(StreamCodec::TrueHd, 0, 0, 0, Some(false), &[1.0]);
+        let outgoing = frame(StreamCodec::TrueHd, 0, 4, 1, Some(false), &[2.0]);
+        queue.push(first, |f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
+        queue.push(outgoing, |f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
+
+        let mut incoming_minor = frame(StreamCodec::TrueHd, 1, 8, 2, Some(false), &[2.0]);
+        incoming_minor.truehd_decoder_duplicate = Some(true);
+        assert!(queue.push(incoming_minor, |f| { emitted.push(f.source_offset); Ok(()) }).unwrap().is_empty());
+
+        // OutputTiming waits for the next incoming AU before finalising the
+        // PlayItem join. The duplicate decision itself does not depend on its
+        // sync classification.
+        let next = frame(StreamCodec::TrueHd, 1, 12, 3, Some(false), &[3.0]);
+        let decisions = queue.push(next, |f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
+        assert_eq!(decisions.len(), 2);
+        assert_eq!(decisions[0].disposition, FrameDisposition::Kept);
+        assert!(decisions[0].boundary_outgoing);
+        assert_eq!(decisions[1].disposition, FrameDisposition::Dropped);
+        assert_eq!(decisions[1].reason, "dropped_incoming_minor_sync_duplicate");
+        assert_eq!(emitted, vec![0, 4]);
+        queue.finish(|f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
+        assert_eq!(emitted, vec![0, 4, 12]);
+    }
+
+    #[test]
+    fn output_timing_does_not_drop_internal_duplicate_flag_aus() {
+        let mut queue = BoundaryFrameQueue::new_with_strategy(StreamCodec::TrueHd, FrameMatchingStrategy::OutputTiming);
+        let mut emitted = Vec::new();
         let mut first = frame(StreamCodec::TrueHd, 0, 0, 0, Some(false), &[1.0]);
         first.truehd_decoder_duplicate = Some(true);
-        let mut duplicate_major = frame(StreamCodec::TrueHd, 0, 4, 1, Some(true), &[2.0]);
-        duplicate_major.truehd_decoder_duplicate = Some(true);
-        let mut ordinary_major = frame(StreamCodec::TrueHd, 0, 8, 2, Some(true), &[3.0]);
-        ordinary_major.truehd_decoder_duplicate = Some(false);
-        let mut duplicate_at_join = frame(StreamCodec::TrueHd, 1, 12, 3, Some(true), &[4.0]);
-        duplicate_at_join.connection_condition = Some(6);
-        duplicate_at_join.truehd_decoder_duplicate = Some(true);
-        let unavailable = frame(StreamCodec::TrueHd, 1, 16, 4, Some(false), &[5.0]);
+        let mut second = frame(StreamCodec::TrueHd, 0, 4, 1, Some(false), &[2.0]);
+        second.truehd_decoder_duplicate = Some(true);
+        let third = frame(StreamCodec::TrueHd, 0, 8, 2, Some(false), &[3.0]);
+        assert!(queue.push(first, |f| { emitted.push(f.source_offset); Ok(()) }).unwrap().is_empty());
+        let d2 = queue.push(second, |f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
+        assert_eq!(d2[0].disposition, FrameDisposition::Kept);
+        assert_eq!(d2[0].reason, "not_the_outgoing_boundary_frame");
+        let d3 = queue.push(third, |f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
+        assert_eq!(d3[0].disposition, FrameDisposition::Kept);
+        queue.finish(|f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
+        assert_eq!(emitted, vec![0, 4, 8]);
+    }
 
-        let first_decision = queue.push(first, |f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
-        assert_eq!(first_decision[0].disposition, FrameDisposition::Kept);
-        assert_eq!(first_decision[0].reason, "first_truehd_au_retained_without_predecessor");
-        let duplicate_decision = queue.push(duplicate_major, |f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
-        assert_eq!(duplicate_decision[0].disposition, FrameDisposition::Dropped);
-        assert_eq!(duplicate_decision[0].reason, "decoder_identified_duplicate_time_au");
-        let ordinary_decision = queue.push(ordinary_major, |f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
-        assert_eq!(ordinary_decision[0].disposition, FrameDisposition::Kept);
-        let join_decision = queue.push(duplicate_at_join, |f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
-        assert_eq!(join_decision[0].disposition, FrameDisposition::Dropped);
-        assert_eq!(join_decision[0].reason, "decoder_identified_duplicate_time_au");
-        let final_decision = queue.push(unavailable, |f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
-        assert_eq!(final_decision[0].disposition, FrameDisposition::Kept);
-        assert_eq!(final_decision[0].reason, "decoder_flag_unavailable_retained");
-        assert_eq!(emitted, vec![0, 8, 16]);
-        assert_eq!(queue.pending_frame_count(), 0);
+    #[test]
+    fn output_timing_does_not_drop_across_unsupported_connection_condition() {
+        let mut queue = BoundaryFrameQueue::new_with_strategy(StreamCodec::TrueHd, FrameMatchingStrategy::OutputTiming);
+        let mut emitted = Vec::new();
+        let first = frame(StreamCodec::TrueHd, 0, 0, 0, Some(false), &[1.0]);
+        let outgoing = frame(StreamCodec::TrueHd, 0, 4, 1, Some(false), &[2.0]);
+        queue.push(first, |f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
+        queue.push(outgoing, |f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
+        let mut incoming = frame(StreamCodec::TrueHd, 1, 8, 2, Some(true), &[2.0]);
+        incoming.connection_condition = Some(6);
+        incoming.truehd_decoder_duplicate = Some(true);
+        let decisions = queue.push(incoming, |f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
+        assert_eq!(decisions.len(), 2);
+        assert!(decisions.iter().all(|d| d.disposition == FrameDisposition::Kept));
+        queue.finish(|f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
+        assert_eq!(emitted, vec![0, 4, 8]);
     }
 
     #[test]

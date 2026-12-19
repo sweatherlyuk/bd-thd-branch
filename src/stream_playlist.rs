@@ -10,9 +10,11 @@ use std::{cell::RefCell, collections::HashMap, io::Write, rc::Rc};
 
 use crate::{
     Ac3Candidate, FrameDisposition, FrameProvenance, FrameSelectionDecision,
-    PesFrameAnchor, PhysicalSourceSpan, PlayItemTiming, PlaylistPtsMapper,
-    FrameMatchingStrategy, StreamCodec, StreamFrame, TrueHdAccessUnit,
+    PlayItemTiming, PlaylistPtsMapper, FrameMatchingStrategy, StreamCodec, StreamFrame,
+    TrueHdAccessUnit,
 };
+#[cfg(test)]
+use crate::{PesFrameAnchor, PhysicalSourceSpan};
 
 #[derive(Debug, Clone)]
 pub struct StreamPlaylistItem {
@@ -73,6 +75,197 @@ struct WindowState {
 /// a bounded cross-codec ordering decision.
 pub trait PlaylistFrameSink {
     fn write_frame(&mut self, frame: StreamFrame) -> Result<()>;
+}
+
+/// Summary of the in-stream TrueHD integrity pass performed immediately before
+/// selected access units are written to their destination.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TrueHdBranchRestartCheckComparison {
+    pub output_access_unit_index: usize,
+    pub play_item_index: usize,
+    pub clip_id: String,
+    pub source_offset: u64,
+    pub presentation_index: usize,
+    pub block_index: usize,
+    pub output_timing_16: u16,
+    pub outgoing_stored_check: Option<u8>,
+    pub incoming_original_check: u8,
+    pub calculated_check: u8,
+    pub patched_check: u8,
+    pub lossless_accumulator: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrueHdOutputRepairReport {
+    pub enabled: bool,
+    pub access_units: usize,
+    pub lossless_checks_examined: usize,
+    pub lossless_check_mismatches: usize,
+    pub lossless_mismatch_details: Vec<crate::TrueHdLosslessMismatch>,
+    pub lossless_mismatch_details_omitted: usize,
+    pub modified_access_unit_count: usize,
+    pub modified_byte_count: usize,
+    pub modified_access_units: Vec<crate::TrueHdModifiedAccessUnit>,
+    pub modified_access_units_omitted: usize,
+    pub restart_headers_patched: usize,
+    pub substreams_reintegrity_updated: usize,
+    /// Output byte offsets of selected AUs identified as source-side branch restarts
+    /// that could not be safely normalised into the continuous timing model.
+    pub branch_restart_output_offsets: Vec<u64>,
+    /// Side-by-side source and repaired values for incoming branch restart headers.
+    pub branch_restart_check_comparisons: Vec<TrueHdBranchRestartCheckComparison>,
+    /// Independent audit of the patched bytes supplied to the output sink.
+    pub validation_summary: Option<crate::TrueHdValidationSummary>,
+}
+
+/// integrity fields in memory before forwarding each AU. It keeps one parser,
+/// decoder and four presentation accumulators for the complete output stream.
+pub struct TrueHdRepairingFrameSink<W: PlaylistFrameSink> {
+    inner: W,
+    processor: Option<crate::TrueHdStreamProcessor>,
+    validator: Option<Box<crate::TrueHdStreamValidator>>,
+    report: std::rc::Rc<std::cell::RefCell<TrueHdOutputRepairReport>>,
+}
+
+impl<W: PlaylistFrameSink> TrueHdRepairingFrameSink<W> {
+    pub fn into_inner(mut self) -> W {
+        if let Some(validator) = self.validator.take() {
+            self.report.borrow_mut().validation_summary = Some((*validator).finish());
+        }
+        self.inner
+    }
+
+    pub fn new(
+        inner: W,
+        enabled: bool,
+    ) -> Result<(Self, std::rc::Rc<std::cell::RefCell<TrueHdOutputRepairReport>>)> {
+        let report = std::rc::Rc::new(std::cell::RefCell::new(TrueHdOutputRepairReport {
+            enabled,
+            ..TrueHdOutputRepairReport::default()
+        }));
+        let processor = enabled.then(crate::TrueHdStreamProcessor::new_with_lossless_repair);
+        let validator = if enabled {
+            Some(Box::new(crate::TrueHdStreamValidator::new_all_presentations()?))
+        } else {
+            None
+        };
+        Ok((Self { inner, processor, validator, report: std::rc::Rc::clone(&report) }, report))
+    }
+}
+
+impl<W: PlaylistFrameSink> PlaylistFrameSink for TrueHdRepairingFrameSink<W> {
+    fn write_frame(&mut self, mut frame: StreamFrame) -> Result<()> {
+        if let Some(processor) = self.processor.as_mut() {
+            ensure!(frame.codec == StreamCodec::TrueHd,
+                "TrueHD repair sink received a non-TrueHD frame");
+            let before = processor.progress();
+            let mut patched = Vec::with_capacity(frame.compressed_bytes.len());
+            // Preserve every source-confirmed branch marker. The repair
+            // processor rewrites its lossless check for continuous decoders,
+            // while the independent branch-aware validator skips that comparison.
+            if frame.parser_branch_advance_samples.is_some() {
+                processor.mark_next_access_unit_as_branch_restart();
+                self.report.borrow_mut().branch_restart_output_offsets
+                    .push(before.input_bytes as u64);
+            }
+            processor.push_bytes(&frame.compressed_bytes, |au| {
+                patched.extend_from_slice(au.bytes);
+                Ok(())
+            }).context("calculating and patching selected TrueHD output access unit")?;
+            let progress = processor.progress();
+            ensure!(progress.access_units == before.access_units.saturating_add(1),
+                "selected output frame did not produce exactly one complete TrueHD access unit");
+            ensure!(progress.last_complete_au_end_offset == progress.input_bytes,
+                "selected output frame left unclassified bytes after TrueHD access-unit extraction");
+            ensure!(progress.parse_errors == 0 && progress.decode_errors == 0,
+                "selected TrueHD output failed its in-stream parser/decoder audit");
+            ensure!(patched.len() > 0,
+                "selected TrueHD output access unit produced no patched bytes");
+            frame.compressed_bytes = patched;
+            let mut report = self.report.borrow_mut();
+            report.access_units = progress.access_units;
+            report.lossless_checks_examined = progress.lossless_checks_examined;
+            report.lossless_check_mismatches = progress.lossless_check_mismatches;
+            let new_mismatches = processor.lossless_mismatch_details_since(before.lossless_mismatch_detail_count)
+                .iter().cloned()
+                .map(|mut mismatch| {
+                    mismatch.play_item_index = Some(frame.play_item_index);
+                    mismatch.clip_id = Some(frame.clip_id.clone());
+                    mismatch.source_offset = Some(frame.source_offset);
+                    mismatch.playlist_pts_90khz_subticks = frame.pts_90khz_subticks;
+                    mismatch.pes_anchors = frame.provenance.pes_anchors.clone();
+                    mismatch.physical_sources = frame.provenance.physical_sources.clone();
+                    mismatch
+                });
+            report.lossless_mismatch_details.extend(new_mismatches);
+            report.lossless_mismatch_details_omitted = progress.lossless_mismatch_details_omitted;
+            report.modified_access_unit_count = progress.modified_access_unit_count;
+            report.modified_byte_count = progress.modified_byte_count;
+            let new_modifications = processor.modified_access_units_since(before.modified_access_unit_detail_count)
+                .iter().cloned()
+                .map(|mut modification| {
+                    modification.play_item_index = Some(frame.play_item_index);
+                    modification.clip_id = Some(frame.clip_id.clone());
+                    modification.source_offset = Some(frame.source_offset);
+                    modification.playlist_pts_90khz_subticks = frame.pts_90khz_subticks;
+                    for restart in &mut modification.restart_headers {
+                        restart.playlist_pts_90khz_subticks = frame.pts_90khz_subticks;
+                        restart.outgoing_lossless_check = frame.truehd_boundary_outgoing_lossless_checks
+                            .iter()
+                            .find(|source| source.presentation_index == restart.presentation_index
+                                && source.block_index == restart.block_index)
+                            .map(|source| source.stored_check);
+                    }
+                    modification.pes_anchors = frame.provenance.pes_anchors.clone();
+                    modification.physical_sources = frame.provenance.physical_sources.clone();
+                    modification
+                })
+                .collect::<Vec<_>>();
+            if frame.parser_branch_valid == Some(true) {
+                for incoming in &frame.truehd_restart_lossless_checks {
+                    let matching_modification = new_modifications.iter()
+                        .flat_map(|au| au.restart_headers.iter())
+                        .find(|restart| restart.presentation_index == incoming.presentation_index
+                            && restart.block_index == incoming.block_index);
+                    let calculated_check = matching_modification
+                        .map(|restart| restart.patched_lossless_check)
+                        .unwrap_or(incoming.stored_check);
+                    report.branch_restart_check_comparisons.push(
+                        TrueHdBranchRestartCheckComparison {
+                            output_access_unit_index: progress.access_units.saturating_sub(1),
+                            play_item_index: frame.play_item_index,
+                            clip_id: frame.clip_id.clone(),
+                            source_offset: frame.source_offset,
+                            presentation_index: incoming.presentation_index,
+                            block_index: incoming.block_index,
+                            output_timing_16: incoming.output_timing_16,
+                            outgoing_stored_check: frame.truehd_boundary_outgoing_lossless_checks
+                                .iter()
+                                .find(|source| source.presentation_index == incoming.presentation_index
+                                    && source.block_index == incoming.block_index)
+                                .map(|source| source.stored_check),
+                            incoming_original_check: incoming.stored_check,
+                            calculated_check,
+                            patched_check: calculated_check,
+                            lossless_accumulator: matching_modification.map(|restart| restart.lossless_accumulator),
+                        }
+                    );
+                }
+            }
+            report.modified_access_units.extend(new_modifications);
+            report.modified_access_units_omitted = progress.modified_access_units_omitted;
+            report.restart_headers_patched = progress.restart_headers_patched;
+            report.substreams_reintegrity_updated = progress.substreams_reintegrity_updated;
+        }
+        if let Some(validator) = self.validator.as_mut() {
+            if frame.parser_branch_advance_samples.is_some() {
+                validator.mark_next_access_unit_as_branch_restart();
+            }
+            validator.push_bytes(&frame.compressed_bytes)
+                .context("independently validating patched selected TrueHD output access unit")?;
+        }
+        self.inner.write_frame(frame)
+    }
 }
 
 /// Discards selected compressed frames while preserving the normal streaming
@@ -384,6 +577,23 @@ pub struct PlaylistStreamWriterReport {
     pub timeline_pts_regression_count: usize,
     pub largest_gap_90khz_subticks: i64,
     pub largest_overlap_90khz_subticks: i64,
+    /// Present when in-stream TrueHD lossless auditing/repair was enabled.
+    pub truehd_lossless_check_count: Option<usize>,
+    pub truehd_lossless_check_mismatch_count: Option<usize>,
+    pub truehd_lossless_mismatch_details: Vec<crate::TrueHdLosslessMismatch>,
+    pub truehd_lossless_mismatch_details_omitted: usize,
+    pub truehd_modified_access_unit_count: Option<usize>,
+    pub truehd_modified_byte_count: Option<usize>,
+    pub truehd_modified_access_units: Vec<crate::TrueHdModifiedAccessUnit>,
+    pub truehd_modified_access_units_omitted: usize,
+    pub truehd_restart_headers_repaired: Option<usize>,
+    pub truehd_substreams_reintegrity_updated: Option<usize>,
+    /// Source-confirmed branch restart offsets in the assembled TrueHD output
+    /// that remain after conservative normalisation.
+    pub truehd_branch_restart_output_offsets: Vec<u64>,
+    pub truehd_branch_restart_check_comparisons: Vec<TrueHdBranchRestartCheckComparison>,
+    /// Independent validator summary from the same in-memory bytes sent to the sink.
+    pub truehd_output_validation: Option<crate::TrueHdValidationSummary>,
 }
 
 /// Checked arithmetic shared by the streaming writer and diagnostic duration reports.
@@ -457,6 +667,15 @@ pub struct PlaylistStreamWriter<W: PlaylistFrameSink> {
 
 impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
     pub fn new(codec: StreamCodec, items: Vec<StreamPlaylistItem>, writer: W) -> Result<Self> {
+        Self::new_with_reverse_truehd_duplicate_drop(codec, items, writer, false)
+    }
+
+    pub fn new_with_reverse_truehd_duplicate_drop(
+        codec: StreamCodec,
+        items: Vec<StreamPlaylistItem>,
+        writer: W,
+        reverse_truehd_duplicate_drop: bool,
+    ) -> Result<Self> {
         ensure!(!items.is_empty(), "streaming playlist writer needs at least one PlayItem");
         for (index, item) in items.iter().enumerate() {
             if index > 0 {
@@ -497,7 +716,9 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
             playlist_windows,
             writer,
             window: None,
-            queue: crate::BoundaryFrameQueue::new_with_strategy(codec, strategy),
+            queue: crate::BoundaryFrameQueue::new_with_strategy_and_reverse_drop(
+                codec, strategy, reverse_truehd_duplicate_drop,
+            ),
             report,
             last_continuity_interval: None,
             observer: None,
@@ -857,6 +1078,8 @@ mod tests {
             truehd_initial_timestamp_prefix: false,
             truehd_input_timing_16: None,
             truehd_restart_output_timings: Vec::new(),
+            truehd_restart_lossless_checks: Vec::new(),
+            truehd_boundary_outgoing_lossless_checks: Vec::new(),
             truehd_effective_output_timing_16: None,
             parser_branch_advance_samples: None,
             parser_branch_valid: None,
@@ -876,6 +1099,34 @@ mod tests {
             },
             compressed_bytes: vec![byte],
         }
+    }
+
+    #[test]
+    fn output_sink_independently_validates_the_patched_bytes_in_memory() {
+        let mut extractor = truehd::process::extract::Extractor::default();
+        extractor.push_bytes(truehd::process::EXAMPLE_DATA);
+        let access_unit = extractor.next().expect("fixture contains an access unit").unwrap();
+        let input = access_unit.data.to_vec();
+
+        let mut frame = merge_frame(StreamCodec::TrueHd, 1, 0, 100, b'x');
+        frame.compressed_bytes = input.clone();
+        frame.provenance.elementary_end = frame.compressed_bytes.len() as u64;
+
+        let (mut sink, report) = TrueHdRepairingFrameSink::new(Vec::<u8>::new(), true).unwrap();
+        sink.write_frame(frame).unwrap();
+        let output = sink.into_inner();
+
+        assert_eq!(output.len(), input.len());
+        let report = report.borrow();
+        let validation = report.validation_summary.as_ref()
+            .expect("in-memory output validator was finalised with the sink");
+        assert_eq!(validation.access_units, 1);
+        assert_eq!(validation.parse_errors, 0);
+        assert_eq!(validation.decode_errors, 0);
+        assert_eq!(validation.lossless_check_mismatch_count, 0);
+        assert_eq!(validation.restart_header_integrity_errors, 0);
+        assert_eq!(validation.substream_parity_errors, 0);
+        assert_eq!(validation.substream_crc_errors, 0);
     }
 
     #[test]
@@ -1018,6 +1269,8 @@ mod tests {
             truehd_initial_timestamp_prefix: false,
             truehd_input_timing_16: None,
             truehd_restart_output_timings: Vec::new(),
+            truehd_restart_lossless_checks: Vec::new(),
+            truehd_boundary_outgoing_lossless_checks: Vec::new(),
             truehd_effective_output_timing_16: None,
             parser_branch_advance_samples: None,
             parser_branch_valid: None,
@@ -1256,7 +1509,7 @@ mod tests {
         assert_eq!(decisions.len(), 22, "each of the 22 in-window frames receives one selector decision");
         assert!(decisions.iter().any(|(_, disposition, reason)|
             *disposition == FrameDisposition::Dropped
-                && reason == "dropped_incoming_pcm_duplicate_next_major_sync"
+                && reason == "dropped_outgoing_pcm_duplicate_before_incoming_major_sync"
         ));
         assert_eq!(report.selected_frame_count, 21);
         assert_eq!(report.dropped_frame_count, 1);
