@@ -78,7 +78,7 @@ enum Command {
         /// Destination for restart-check CSV and summary reports.
         #[arg(short, long)]
         output_dir: PathBuf,
-        /// Optionally write a second CSV containing only this stored check byte (hex, e.g. 0xe2).
+        /// Optionally write a second CSV containing only this stored check byte (hex, e.g. 7b).
         #[arg(long, value_parser = parse_hex_byte)]
         filter_stored_check: Option<u8>,
     },
@@ -679,7 +679,7 @@ mod tests {
     }
     #[test]
     fn restart_check_filter_parses_hex_bytes_without_special_cases() {
-        assert_eq!(parse_hex_byte("e2").unwrap(), 0xe2);
+        assert_eq!(parse_hex_byte("7b").unwrap(), 0x7b);
         assert_eq!(parse_hex_byte("0x00").unwrap(), 0x00);
         assert_eq!(parse_hex_byte("FF").unwrap(), 0xff);
         assert!(parse_hex_byte("100").is_err());
