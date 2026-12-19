@@ -1,6 +1,12 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+    io::{BufWriter, Read, Write},
+    path::{Path, PathBuf},
+};
+use bd_thd_branch::truehd_stream::{TrueHdRestartCheckRecord, TrueHdStreamProcessor};
 use bd_thd_branch::{
     build_playlist_candidates_with_strategy,
     build_playlist_timing_diagnostics_with_strategy_and_boundary_captures,
@@ -63,6 +69,14 @@ enum Command {
         /// Export complete TrueHD/AC-3 frame data for one or more joins (comma-separated outgoing PlayItem numbers).
         #[arg(long, value_delimiter = ',')]
         boundary_capture: Vec<usize>,
+    },
+    /// Inventory every restart-header lossless-check byte in a standalone TrueHD stream.
+    DiagnoseTrueHd {
+        /// Input TrueHD elementary stream (.thd).
+        input: PathBuf,
+        /// Destination for restart-check CSV and summary reports.
+        #[arg(short, long)]
+        output_dir: PathBuf,
     },
     /// Extract small raw fragments and PES timing metadata for one selected TrueHD PlayItem.
     ExtractFragment {
@@ -165,6 +179,158 @@ fn format_optional_count(value: Option<usize>) -> String {
     value.map(format_count).unwrap_or_else(|| "N/A".to_owned())
 }
 
+fn format_codec_time(seconds: f64) -> String {
+    let millis = (seconds.max(0.0) * 1_000.0).round() as u64;
+    let hours = millis / 3_600_000;
+    let minutes = (millis / 60_000) % 60;
+    let secs = (millis / 1_000) % 60;
+    let remainder = millis % 1_000;
+    format!("{hours:02}:{minutes:02}:{secs:02}.{remainder:03}")
+}
+
+fn write_restart_check_records<W: Write, E: Write>(
+    records: Vec<TrueHdRestartCheckRecord>,
+    all_csv: &mut W,
+    e2_csv: &mut E,
+    au_times: &BTreeMap<u64, f64>,
+    value_counts: &mut BTreeMap<u8, u64>,
+    total: &mut u64,
+    e2_count: &mut u64,
+    calculated_mismatches: &mut u64,
+) -> Result<()> {
+    for record in records {
+        *total = total.saturating_add(1);
+        *value_counts.entry(record.stored_check).or_default() += 1;
+        if record.stored_check == 0xe2 { *e2_count = e2_count.saturating_add(1); }
+        if record.calculated_check.is_some_and(|value| value != record.stored_check) {
+            *calculated_mismatches = calculated_mismatches.saturating_add(1);
+        }
+        let codec_time = au_times.get(&record.output_access_unit_index).copied();
+        let time_text = codec_time.map(format_codec_time).unwrap_or_default();
+        let time_seconds = codec_time.map(|value| format!("{value:.6}")).unwrap_or_default();
+        let calculated = record.calculated_check.map(|value| format!("{value:02x}")).unwrap_or_default();
+        let accumulator = record.lossless_accumulator.map(|value| format!("{value:08x}")).unwrap_or_default();
+        let row = format!(
+            "{},{},{},{},{},{},{:04x},{},{:02x},{},{},{},{}\\n",
+            record.output_access_unit_index,
+            record.output_access_unit_byte_offset,
+            record.access_unit_length,
+            record.presentation_index,
+            record.block_index,
+            time_text,
+            record.restart_sync_word,
+            record.output_timing_16,
+            record.stored_check,
+            calculated,
+            accumulator,
+            record.branch_restart,
+            time_seconds,
+        );
+        all_csv.write_all(row.as_bytes())?;
+        if record.stored_check == 0xe2 { e2_csv.write_all(row.as_bytes())?; }
+    }
+    Ok(())
+}
+
+fn diagnose_truehd_stream(input: &Path, output_dir: &Path) -> Result<()> {
+    fs::create_dir_all(output_dir)
+        .with_context(|| format!("creating diagnostic directory {}", output_dir.display()))?;
+    let all_path = output_dir.join("truehd-restart-checks.csv");
+    let e2_path = output_dir.join("truehd-restart-checks-e2.csv");
+    let summary_path = output_dir.join("truehd-restart-checks-summary.json");
+    let mut all_csv = BufWriter::new(File::create(&all_path)
+        .with_context(|| format!("creating {}", all_path.display()))?);
+    let mut e2_csv = BufWriter::new(File::create(&e2_path)
+        .with_context(|| format!("creating {}", e2_path.display()))?);
+    let header = "output_au_index,output_au_byte_offset,access_unit_length,presentation_index,block_index,codec_time, restart_sync_word,output_timing_16,stored_check,calculated_check,lossless_accumulator,branch_restart,codec_time_seconds\\n";
+    all_csv.write_all(header.as_bytes())?;
+    e2_csv.write_all(header.as_bytes())?;
+
+    let mut input_file = File::open(input)
+        .with_context(|| format!("opening TrueHD input {}", input.display()))?;
+    let mut processor = TrueHdStreamProcessor::new_diagnostic();
+    let mut buffer = vec![0u8; 1024 * 1024];
+    let mut au_index = 0u64;
+    let mut codec_seconds = 0.0f64;
+    let mut au_times = BTreeMap::<u64, f64>::new();
+    let mut value_counts = BTreeMap::<u8, u64>::new();
+    let mut total = 0u64;
+    let mut e2_count = 0u64;
+    let mut calculated_mismatches = 0u64;
+
+    loop {
+        let count = input_file.read(&mut buffer)
+            .with_context(|| format!("reading TrueHD input {}", input.display()))?;
+        if count == 0 { break; }
+        processor.push_bytes(&buffer[..count], |au| {
+            if !au.restart_output_timings.is_empty() {
+                au_times.insert(au_index, codec_seconds);
+            }
+            if let (Some(samples), Some(rate)) = (au.decoded_samples, au.sample_rate_hz) {
+                if rate > 0 { codec_seconds += samples as f64 / rate as f64; }
+            }
+            au_index = au_index.saturating_add(1);
+            Ok(())
+        })?;
+        let records = processor.take_restart_check_records();
+        write_restart_check_records(
+            records, &mut all_csv, &mut e2_csv, &au_times,
+            &mut value_counts, &mut total, &mut e2_count, &mut calculated_mismatches,
+        )?;
+        au_times.clear();
+    }
+    let stream_summary = processor.finish_diagnostic(|au| {
+        if !au.restart_output_timings.is_empty() {
+            au_times.insert(au_index, codec_seconds);
+        }
+        if let (Some(samples), Some(rate)) = (au.decoded_samples, au.sample_rate_hz) {
+            if rate > 0 { codec_seconds += samples as f64 / rate as f64; }
+        }
+        au_index = au_index.saturating_add(1);
+        Ok(())
+    })?;
+    write_restart_check_records(
+        processor.take_restart_check_records(), &mut all_csv, &mut e2_csv, &au_times,
+        &mut value_counts, &mut total, &mut e2_count, &mut calculated_mismatches,
+    )?;
+    all_csv.flush()?;
+    e2_csv.flush()?;
+
+    let distribution = value_counts.iter().map(|(value, count)| {
+        (format!("{value:02x}"), *count)
+    }).collect::<BTreeMap<_, _>>();
+    let summary_json = serde_json::json!({
+        "input": input,
+        "input_bytes": stream_summary.input_bytes,
+        "access_units": stream_summary.access_units,
+        "extractor_errors": stream_summary.extractor_errors,
+        "parse_errors": stream_summary.parse_errors,
+        "decode_errors": stream_summary.decode_errors,
+        "restart_headers": total,
+        "stored_check_value_counts": distribution,
+        "stored_e2_count": e2_count,
+        "calculated_mismatches_including_branch_restarts": calculated_mismatches,
+        "calculated_mismatches_excluding_branch_restarts": stream_summary.lossless_check_mismatches,
+        "branch_restart_checks": stream_summary.lossless_checks_skipped_after_branch,
+        "codec_duration_seconds": codec_seconds,
+        "playlist_pts_available": false,
+        "playlist_pts_note": "A standalone TrueHD elementary stream does not contain the original playlist transport PTS mapping."
+    });
+    fs::write(&summary_path, serde_json::to_vec_pretty(&summary_json)?)
+        .with_context(|| format!("writing {}", summary_path.display()))?;
+
+    println!("TrueHD input:  {}", input.display());
+    println!("Access units:  {}", format_count(stream_summary.access_units));
+    println!("Restart headers:  {}", format_count(total));
+    println!("Stored e2 checks:  {}", format_count(e2_count));
+    println!("Calculated mismatches (including branch restarts):  {}", format_count(calculated_mismatches));
+    println!("Parser / decoder errors:  {} / {}", format_count(stream_summary.parse_errors), format_count(stream_summary.decode_errors));
+    println!("All restart checks:  {}", all_path.display());
+    println!("Stored e2 checks:  {}", e2_path.display());
+    println!("Summary:  {}", summary_path.display());
+    Ok(())
+}
+
 fn main(){ if let Err(error)=run(){ eprintln!("error: {error:#}"); std::process::exit(2); } }
 
 fn run()->Result<()> {
@@ -249,6 +415,10 @@ fn run()->Result<()> {
                 None => println!("Final AC-3 stream size: unavailable (length unavailable)"),
             }
             println!("{}",report.warning);
+        }
+        Command::DiagnoseTrueHd{input,output_dir}=>{
+            diagnose_truehd_stream(&input,&output_dir)
+                .with_context(|| format!("diagnosing TrueHD stream {}", input.display()))?;
         }
         Command::ExtractFragment{disc_root,playlist,play_item,output}=>{
             let playlist=resolve_playlist_argument(&disc_root,&playlist);
@@ -479,8 +649,19 @@ mod tests {
     use super::*;
     #[test] fn only_two_commands_are_exposed(){
         let help=Cli::try_parse_from(["bd-thd-branch","--help"]).unwrap_err().to_string();
-        for word in ["process","diagnose","extract-fragment"] {assert!(help.contains(word));}
+        for word in ["process","diagnose","diagnose-truehd","extract-fragment"] {assert!(help.contains(word));}
         for word in ["analyse","split-clip","inspect","demux","validate-plan"] {assert!(!help.contains(word));}
+    }
+    #[test]
+    fn diagnose_truehd_accepts_an_elementary_stream_and_output_directory() {
+        let parsed = Cli::try_parse_from([
+            "bd-thd-branch", "diagnose-truehd", "playlist.thd", "--output-dir", "reports",
+        ]).unwrap();
+        assert!(matches!(parsed.command, Command::DiagnoseTrueHd { .. }));
+    }
+    #[test]
+    fn codec_time_format_is_millisecond_readable() {
+        assert_eq!(format_codec_time(257.5234), "00:04:17.523");
     }
     #[test] fn extract_fragment_requires_play_item_and_output(){
         let parsed=Cli::try_parse_from(["bd-thd-branch","extract-fragment","/disc","00945","--play-item","1","--output","fragment.zip"]).unwrap();
