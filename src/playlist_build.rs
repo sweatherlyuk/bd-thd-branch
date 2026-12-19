@@ -3548,6 +3548,21 @@ pub fn build_playlist_candidates_with_strategy(
     skip_output_file_validation: bool,
     frame_matching_strategy: FrameMatchingStrategy,
 ) -> Result<PlaylistBuildReport> {
+    build_playlist_candidates_with_strategy_and_reverse_drop(
+        disc_root, playlist, output_dir, audio_layout, skip_output_file_validation,
+        frame_matching_strategy, false,
+    )
+}
+
+pub fn build_playlist_candidates_with_strategy_and_reverse_drop(
+    disc_root: &Path,
+    playlist: &Path,
+    output_dir: &Path,
+    audio_layout: &str,
+    skip_output_file_validation: bool,
+    frame_matching_strategy: FrameMatchingStrategy,
+    reverse_truehd_duplicate_drop: bool,
+) -> Result<PlaylistBuildReport> {
     ensure!(matches!(audio_layout, "separate" | "interleaved" | "both"),
         "invalid audio layout {audio_layout:?}; expected separate, interleaved, or both");
     let scan = scan_disc_folder(disc_root, playlist)?;
@@ -3581,6 +3596,7 @@ pub fn build_playlist_candidates_with_strategy(
     }).collect::<Result<Vec<_>>>()?;
     let stream_plan = PlaylistStreamPlan::new_with_strategy(stream_items, frame_matching_strategy)
         .context("constructing playlist-wide streaming plan")?
+        .with_reverse_truehd_duplicate_drop(reverse_truehd_duplicate_drop)
         .with_truehd_lossless_repair(!skip_output_file_validation);
 
     // Observe the selected primary-video PID in the same transport traversal as
