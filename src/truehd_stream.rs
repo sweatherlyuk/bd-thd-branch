@@ -197,7 +197,8 @@ fn changed_byte_ranges(original: &[u8], patched: &[u8]) -> (Vec<TrueHdChangedByt
 /// EOF; physical M2TS, PES and PlayItem boundaries must not call it.
 pub struct TrueHdStreamProcessor {
     extractor: Extractor,
-    parser: Parser,    decoder: Decoder,
+    parser: Parser,
+    decoder: Decoder,
     summary: TrueHdStreamSummary,
     finished: bool,
     prefix_probe: Vec<u8>,
@@ -403,7 +404,8 @@ impl TrueHdStreamProcessor {
                     if self.summary.extractor_error_events.len() < 64 {
                         self.summary.extractor_error_events.push(
                             crate::mixed_split::TrueHdExtractorErrorEvent {
-                                error_debug: "unclassified bytes before the first TrueHD access unit".to_owned(),                                filtered_input_end_offset: frame_start,
+                                error_debug: "unclassified bytes before the first TrueHD access unit".to_owned(),
+                                filtered_input_end_offset: frame_start,
                                 last_complete_au_end_offset: 0,
                                 unconsumed_filtered_bytes: frame_start,
                                 last_complete_source_end_offset: None,
@@ -602,7 +604,8 @@ impl TrueHdStreamProcessor {
                                     }
                                 } else if access_unit.substream_segment[presentation].block.iter()
                                     .any(|block| block.restart_header.is_some())
-                                {                                    anyhow::bail!(
+                                {
+                                    anyhow::bail!(
                                         "presentation {presentation} has restart headers but no decoded PCM at selected output AU {}",
                                         frame.index
                                     );
@@ -801,6 +804,7 @@ mod tests {
         assert_eq!(summary.lossless_check_mismatches, 3,
             "this fixture intentionally contains three ordinary restart-check mismatches");
         assert!(!patched.is_empty());
+
         let mut validator = crate::TrueHdStreamValidator::new_all_presentations().unwrap();
         validator.push_bytes(&patched).unwrap();
         let report = validator.finish();
