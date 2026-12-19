@@ -96,6 +96,15 @@ pub struct TrueHdChangedByteRange {
     pub patched_hex: String,
 }
 
+/// Original stored lossless-check byte from one source AU restart header.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrueHdRestartLosslessCheck {
+    pub presentation_index: usize,
+    pub block_index: usize,
+    pub output_timing_16: u16,
+    pub stored_check: u8,
+}
+
 /// One restart header found while scanning an elementary stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrueHdRestartCheckRecord {
