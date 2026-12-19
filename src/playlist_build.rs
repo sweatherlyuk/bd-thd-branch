@@ -5211,6 +5211,8 @@ mod frame_matcher_output_estimate_tests {
             truehd_decoder_duplicate: Some(true),
             truehd_input_timing_16: Some(42),
             truehd_restart_output_timings: Vec::new(),
+            truehd_restart_lossless_checks: Vec::new(),
+            boundary_outgoing_restart_lossless_checks: Vec::new(),
             truehd_effective_output_timing_16: Some(84),
             duration_90khz_subticks: Some(75),
             boundary_outgoing: false,
