@@ -1251,6 +1251,26 @@ mod tests {
     }
 
     #[test]
+    fn reversed_truehd_duplicate_policy_drops_the_opposite_side_for_both_sync_states() {
+        for incoming_major in [false, true] {
+            let outgoing = frame(StreamCodec::TrueHd, 0, 0, 0, Some(true), &[1.0, 2.0]);
+            let incoming = frame(
+                StreamCodec::TrueHd, 1, 4, 1, Some(incoming_major), &[1.0, 2.0],
+            );
+            let result = truehd_drop_decision(
+                FrameMatchingStrategy::Pcm, Some(&outgoing), &incoming, None, true, true,
+            );
+            let expected = if incoming_major {
+                DropTarget::Incoming
+            } else {
+                DropTarget::Outgoing
+            };
+            assert_eq!(result.target, expected, "incoming_major={incoming_major}");
+            assert!(result.reason.contains("reversed_policy"));
+        }
+    }
+
+    #[test]
     fn truehd_pcm_major_incoming_drops_outgoing_even_when_second_incoming_is_major() {
         let mut queue = BoundaryFrameQueue::new(StreamCodec::TrueHd);
         let mut emitted = Vec::new();
