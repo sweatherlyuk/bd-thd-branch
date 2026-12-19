@@ -602,6 +602,26 @@ impl TrueHdStreamProcessor {
                                             restart_accumulators.push((presentation, block_index, accumulator));
                                         }
                                     }
+                                } else if self.collect_lossless_checks {
+                                    // Keep the stored byte in the inventory even when this
+                                    // presentation could not be decoded; calculated fields stay blank.
+                                    for (block_index, block) in access_unit.substream_segment[presentation].block.iter().enumerate() {
+                                        if let Some(header) = &block.restart_header {
+                                            self.summary.restart_check_records.push(TrueHdRestartCheckRecord {
+                                                output_access_unit_index: frame.index,
+                                                output_access_unit_byte_offset: frame_start as u64,
+                                                access_unit_length: frame.data.len(),
+                                                presentation_index: presentation,
+                                                block_index,
+                                                restart_sync_word: u16::from(header.restart_sync_word),
+                                                output_timing_16: header.output_timing,
+                                                stored_check: header.lossless_check,
+                                                calculated_check: None,
+                                                lossless_accumulator: None,
+                                                branch_restart,
+                                            });
+                                        }
+                                    }
                                 } else if access_unit.substream_segment[presentation].block.iter()
                                     .any(|block| block.restart_header.is_some())
                                 {
@@ -671,6 +691,30 @@ impl TrueHdStreamProcessor {
                         self.summary.decode_errors = self.summary.decode_errors.saturating_add(1);
                         if self.repair_lossless_checks {
                             anyhow::bail!("cannot repair selected output AU {}: {error}", frame.index);
+                        }
+                        if self.collect_lossless_checks {
+                            let branch_restart = explicit_branch_restart
+                                || self.parser.branches().iter()
+                                    .any(|branch| branch.byte_offset == frame.offset);
+                            for (presentation, segment) in access_unit.substream_segment.iter().enumerate() {
+                                for (block_index, block) in segment.block.iter().enumerate() {
+                                    if let Some(header) = &block.restart_header {
+                                        self.summary.restart_check_records.push(TrueHdRestartCheckRecord {
+                                            output_access_unit_index: frame.index,
+                                            output_access_unit_byte_offset: frame_start as u64,
+                                            access_unit_length: frame.data.len(),
+                                            presentation_index: presentation,
+                                            block_index,
+                                            restart_sync_word: u16::from(header.restart_sync_word),
+                                            output_timing_16: header.output_timing,
+                                            stored_check: header.lossless_check,
+                                            calculated_check: None,
+                                            lossless_accumulator: None,
+                                            branch_restart,
+                                        });
+                                    }
+                                }
+                            }
                         }
                         (timing, None)
                     }
@@ -843,6 +887,17 @@ mod tests {
             "only branch restart checks whose stored byte changes are counted as patched"
         );
         assert!(!patched.is_empty());
+    }
+
+    #[test]
+    fn diagnostic_restart_check_inventory_can_be_drained_incrementally() {
+        let captured = include_bytes!("../tests/fixtures/truehd-branch-pair.thd");
+        let mut processor = TrueHdStreamProcessor::new_diagnostic();
+        processor.push_bytes(captured, |_| Ok(())).unwrap();
+        let records = processor.take_restart_check_records();
+        assert!(!records.is_empty());
+        assert!(records.iter().all(|record| record.calculated_check.is_some()));
+        assert!(processor.summary().restart_check_records.is_empty());
     }
 
     #[test]
