@@ -1446,13 +1446,13 @@ mod tests {
         let next = frame(StreamCodec::TrueHd, 1, 12, 3, Some(false), &[3.0]);
         let decisions = queue.push(next, |f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
         assert_eq!(decisions.len(), 2);
-        assert_eq!(decisions[0].disposition, FrameDisposition::Dropped);
+        assert_eq!(decisions[0].disposition, FrameDisposition::Kept);
         assert!(decisions[0].boundary_outgoing);
-        assert_eq!(decisions[1].disposition, FrameDisposition::Kept);
-        assert_eq!(decisions[1].reason, "dropped_outgoing_minor_minor_duplicate");
-        assert_eq!(emitted, vec![0, 8]);
+        assert_eq!(decisions[1].disposition, FrameDisposition::Dropped);
+        assert_eq!(decisions[1].reason, "dropped_incoming_minor_sync_duplicate");
+        assert_eq!(emitted, vec![0, 4]);
         queue.finish(|f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
-        assert_eq!(emitted, vec![0, 8, 12]);
+        assert_eq!(emitted, vec![0, 4, 12]);
     }
 
     #[test]
