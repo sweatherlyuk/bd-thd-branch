@@ -666,6 +666,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn changed_byte_ranges_report_exact_original_and_patched_runs() {
+        let original = [0x00, 0x01, 0x02, 0x03, 0x04];
+        let patched = [0x00, 0x09, 0x08, 0x03, 0x05];
+        let (ranges, omitted, changed) = changed_byte_ranges(&original, &patched);
+        assert_eq!(changed, 3);
+        assert_eq!(omitted, 0);
+        assert_eq!(ranges, vec![
+            TrueHdChangedByteRange {
+                offset: 1,
+                original_hex: "0102".to_owned(),
+                patched_hex: "0908".to_owned(),
+            },
+            TrueHdChangedByteRange {
+                offset: 4,
+                original_hex: "04".to_owned(),
+                patched_hex: "05".to_owned(),
+            },
+        ]);
+    }
+
+    #[test]
     fn branch_restart_at_previous_output_time_is_reported_as_duplicate() {
         // Captured from the 00978 -> 00980 seamless branch in the regression disc.
         // The outgoing context contains 13 AUs; the incoming fixture is its first AU.

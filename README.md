@@ -138,7 +138,7 @@ The report's timing_definitions metadata repeats these definitions for JSON cons
 
 ## TrueHD integrity validation
 
-By default, `process` parses and decodes the assembled TrueHD stream, checks its lossless-check information, repairs affected restart-header lossless-check values and dependent substream integrity fields when necessary, then validates the repaired output again.
+By default, `process` parses and decodes the assembled TrueHD stream, checks its lossless-check information, repairs affected restart-header lossless-check values and dependent substream integrity fields when necessary, then validates the repaired output again. It writes `truehd-modifications.json`, an audit of every output AU whose compressed bytes actually changed, including exact byte ranges, original/patched bytes, restart-header accumulator/check values, and source PlayItem/clip/offset/PTS provenance. The report also retains pre-repair lossless-check mismatches and bounded-record omission counts.
 
 Use `--skip-output-file-validation` only to skip the final TrueHD parser/decoder audit, lossless-check repair, and post-repair validation. Transport checks, frame parsing, AC-3 CRC checks, timeline construction and branch selection still run.
 
