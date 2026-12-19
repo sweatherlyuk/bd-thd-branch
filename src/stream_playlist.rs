@@ -221,7 +221,7 @@ impl<W: PlaylistFrameSink> PlaylistFrameSink for TrueHdRepairingFrameSink<W> {
                     modification
                 })
                 .collect::<Vec<_>>();
-            if frame.parser_branch_advance_samples.is_some() {
+            if frame.parser_branch_valid == Some(true) {
                 for incoming in &frame.truehd_restart_lossless_checks {
                     let matching_modification = new_modifications.iter()
                         .flat_map(|au| au.restart_headers.iter())
