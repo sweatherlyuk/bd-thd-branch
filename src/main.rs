@@ -39,8 +39,8 @@ enum Command {
             help="PCM matching at PlayItem joins, native TrueHD decoder duplicate-time flags, or no duplicate matching"
         )]
         frame_matching: String,
-        /// Reverse the default TrueHD duplicate policy: drop incoming for minor/minor,
-        /// minor/major and major/major; drop outgoing for major/minor.
+        /// Reverse the default TrueHD duplicate policy to use the outgoing AU's sync state:
+        /// drop outgoing when it is minor-sync, and drop incoming when it is major-sync.
         #[arg(long)]
         reverse_duplicate_drop: bool,
         /// Skip final TrueHD parser/decoder validation and lossless-check repair.
