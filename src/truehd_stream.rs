@@ -11,6 +11,8 @@ use std::collections::HashSet;
 
 const MAX_UNCONSUMED_TRUEHD_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TRUEHD_LOSSLESS_MISMATCH_DETAILS: usize = 256;
+const MAX_TRUEHD_MODIFIED_AU_DETAILS: usize = 512;
+const MAX_TRUEHD_CHANGED_RANGES_PER_AU: usize = 256;
 use truehd::process::{
     decode::Decoder,
     extract::Extractor,
@@ -63,6 +65,47 @@ pub struct TrueHdLosslessMismatch {
     pub physical_sources: Vec<crate::PhysicalSourceSpan>,
 }
 
+/// A contiguous range of bytes changed by output repair. Offsets are relative to the AU.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrueHdChangedByteRange {
+    pub offset: usize,
+    pub original_hex: String,
+    pub patched_hex: String,
+}
+
+/// One restart-header lossless-check rewrite within a modified AU.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrueHdRestartHeaderModification {
+    pub presentation_index: usize,
+    pub block_index: usize,
+    pub restart_sync_word: u16,
+    pub output_timing_16: u16,
+    pub original_lossless_check: u8,
+    pub patched_lossless_check: u8,
+    pub lossless_accumulator: u32,
+}
+
+/// Complete audit record for an AU whose compressed bytes actually changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrueHdModifiedAccessUnit {
+    pub output_access_unit_index: u64,
+    pub output_access_unit_byte_offset: u64,
+    pub access_unit_length: usize,
+    pub major_sync: bool,
+    pub branch_restart: bool,
+    pub changed_byte_count: usize,
+    pub changed_byte_ranges: Vec<TrueHdChangedByteRange>,
+    pub changed_byte_ranges_omitted: usize,
+    pub restart_headers: Vec<TrueHdRestartHeaderModification>,
+    /// Filled by the selected-frame sink, which owns playlist/source provenance.
+    pub play_item_index: Option<usize>,
+    pub clip_id: Option<String>,
+    pub source_offset: Option<u64>,
+    pub playlist_pts_90khz_subticks: Option<i64>,
+    pub pes_anchors: Vec<crate::PesFrameAnchor>,
+    pub physical_sources: Vec<crate::PhysicalSourceSpan>,
+}
+
 /// Counters and byte-frontier information for a completed logical stream.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrueHdStreamSummary {
@@ -82,12 +125,46 @@ pub struct TrueHdStreamSummary {
     pub lossless_mismatch_details: Vec<TrueHdLosslessMismatch>,
     /// Additional mismatches beyond the bounded detail-record limit.
     pub lossless_mismatch_details_omitted: usize,
+    /// Number of AUs whose compressed bytes changed during repair.
+    pub modified_access_unit_count: usize,
+    /// Total number of compressed bytes changed across all repaired AUs.
+    pub modified_byte_count: usize,
+    /// Bounded records describing actual AU byte changes.
+    pub modified_access_units: Vec<TrueHdModifiedAccessUnit>,
+    /// Modified AUs beyond the bounded detail-record limit.
+    pub modified_access_units_omitted: usize,
     /// Restart-header checks deliberately not compared at a seamless branch.
     pub lossless_checks_skipped_after_branch: usize,
     /// Restart headers rewritten during the original output write.
     pub restart_headers_patched: usize,
     /// Enclosing substream parity/CRC pairs regenerated during the write.
     pub substreams_reintegrity_updated: usize,
+}
+
+fn changed_byte_ranges(original: &[u8], patched: &[u8]) -> (Vec<TrueHdChangedByteRange>, usize, usize) {
+    let mut ranges = Vec::new();
+    let mut omitted = 0usize;
+    let mut changed_bytes = 0usize;
+    let mut index = 0usize;
+    while index < original.len().min(patched.len()) {
+        if original[index] == patched[index] {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < original.len().min(patched.len()) && original[index] != patched[index] {
+            index += 1;
+        }
+        changed_bytes = changed_bytes.saturating_add(index - start);
+        if ranges.len() < MAX_TRUEHD_CHANGED_RANGES_PER_AU {
+            let original_hex = original[start..index].iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+            let patched_hex = patched[start..index].iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+            ranges.push(TrueHdChangedByteRange { offset: start, original_hex, patched_hex });
+        } else {
+            omitted = omitted.saturating_add(1);
+        }
+    }
+    (ranges, omitted, changed_bytes)
 }
 
 /// Stateful, forward-only TrueHD processor.
@@ -402,6 +479,7 @@ impl TrueHdStreamProcessor {
                                 || self.parser.branches().iter()
                                     .any(|branch| branch.byte_offset == frame.offset);
                             let mut restart_accumulators = Vec::new();
+                            let mut restart_modifications = Vec::new();
                             for (presentation, decoded) in presentations.iter().enumerate() {
                                 if let Some(decoded) = decoded {
                                     let restart_header_count = access_unit.substream_segment[presentation].block.iter()
@@ -460,6 +538,15 @@ impl TrueHdStreamProcessor {
                                         // Always patch: at a branch this is the preceding
                                         // output interval's check required by FFmpeg; at
                                         // ordinary restarts it is the section-local check.
+                                        restart_modifications.push(TrueHdRestartHeaderModification {
+                                            presentation_index: presentation,
+                                            block_index,
+                                            restart_sync_word: u16::from(header.restart_sync_word),
+                                            output_timing_16: header.output_timing,
+                                            original_lossless_check: header.lossless_check,
+                                            patched_lossless_check: calculated_check,
+                                            lossless_accumulator: accumulator,
+                                        });
                                         restart_accumulators.push((presentation, block_index, accumulator));
                                     }
                                 } else if access_unit.substream_segment[presentation].block.iter()
@@ -482,6 +569,38 @@ impl TrueHdStreamProcessor {
                                 .saturating_add(restart_accumulators.len());
                             self.summary.substreams_reintegrity_updated = self.summary
                                 .substreams_reintegrity_updated.saturating_add(reintegrated);
+                            let patched_bytes = patched_data.as_deref()
+                                .expect("repair mode retains the patched AU bytes");
+                            let (changed_byte_ranges, changed_byte_ranges_omitted, changed_byte_count) =
+                                changed_byte_ranges(frame.data.as_ref(), patched_bytes);
+                            if changed_byte_count > 0 {
+                                self.summary.modified_access_unit_count =
+                                    self.summary.modified_access_unit_count.saturating_add(1);
+                                self.summary.modified_byte_count =
+                                    self.summary.modified_byte_count.saturating_add(changed_byte_count);
+                                if self.summary.modified_access_units.len() < MAX_TRUEHD_MODIFIED_AU_DETAILS {
+                                    self.summary.modified_access_units.push(TrueHdModifiedAccessUnit {
+                                        output_access_unit_index: frame.index,
+                                        output_access_unit_byte_offset: frame_start as u64,
+                                        access_unit_length: frame.data.len(),
+                                        major_sync: frame.is_major_sync(),
+                                        branch_restart,
+                                        changed_byte_count,
+                                        changed_byte_ranges,
+                                        changed_byte_ranges_omitted,
+                                        restart_headers: restart_modifications,
+                                        play_item_index: None,
+                                        clip_id: None,
+                                        source_offset: None,
+                                        playlist_pts_90khz_subticks: None,
+                                        pes_anchors: Vec::new(),
+                                        physical_sources: Vec::new(),
+                                    });
+                                } else {
+                                    self.summary.modified_access_units_omitted =
+                                        self.summary.modified_access_units_omitted.saturating_add(1);
+                                }
+                            }
                         }
                         let decoded = presentations
                             .into_iter()

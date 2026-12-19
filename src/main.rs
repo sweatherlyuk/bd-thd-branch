@@ -207,7 +207,7 @@ fn run()->Result<()> {
                     report.truehd_lossless_check_mismatches_before_repair.unwrap_or(0),
                     report.truehd_lossless_check_mismatch_count.unwrap_or(0));
                 println!("Lossless checks skipped after branch:  {}",report.truehd_lossless_checks_skipped_after_branch.unwrap_or(0));
-                if let Some(path) = &report.truehd_lossless_mismatch_report {
+                if let Some(path) = &report.truehd_modifications_report {
                     println!("Lossless mismatch details:  {} ({} records, {} omitted by safety limit)", path, report.truehd_lossless_mismatch_details.len(), report.truehd_lossless_mismatch_details_omitted);
                 } else {
                     println!("Lossless mismatch details:  unavailable (output validation/repair was disabled)");

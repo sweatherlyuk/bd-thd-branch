@@ -2784,7 +2784,7 @@ pub struct PlaylistBuildReport {
     pub truehd_lossless_check_mismatches_before_repair: Option<usize>,
     pub truehd_lossless_mismatch_details: Vec<crate::TrueHdLosslessMismatch>,
     pub truehd_lossless_mismatch_details_omitted: usize,
-    pub truehd_lossless_mismatch_report: Option<String>,
+    pub truehd_modifications_report: Option<String>,
     pub truehd_restart_header_integrity_errors: Option<usize>,
     pub truehd_substream_parity_errors: Option<usize>,
     pub truehd_substream_crc_errors: Option<usize>,
@@ -3736,19 +3736,31 @@ pub fn build_playlist_candidates_with_strategy(
         stream_report.truehd_writer.truehd_lossless_mismatch_details.clone();
     let truehd_lossless_mismatch_details_omitted =
         stream_report.truehd_writer.truehd_lossless_mismatch_details_omitted;
-    let truehd_lossless_mismatch_report = if truehd_lossless_check_mismatches_before_repair.is_some() {
-        let path = output_dir.join("truehd-lossless-mismatches.json");
+    let truehd_modifications_report = if stream_report.truehd_writer.truehd_modified_access_unit_count.is_some() {
+        let path = output_dir.join("truehd-modifications.json");
         let json = serde_json::to_vec_pretty(&serde_json::json!({
             "schema_version": 1,
-            "mismatch_count": truehd_lossless_check_mismatches_before_repair.unwrap_or(0),
-            "records_omitted": truehd_lossless_mismatch_details_omitted,
-            "records": truehd_lossless_mismatch_details,
-        })).context("serializing TrueHD lossless mismatch audit")?;
+            "summary": {
+                "access_units_processed": stream_report.truehd.access_units,
+                "modified_access_unit_count": stream_report.truehd_writer.truehd_modified_access_unit_count.unwrap_or(0),
+                "modified_byte_count": stream_report.truehd_writer.truehd_modified_byte_count.unwrap_or(0),
+                "restart_headers_patched": stream_report.truehd_writer.truehd_restart_headers_repaired,
+                "substreams_reintegrity_updated": stream_report.truehd_writer.truehd_substreams_reintegrity_updated,
+                "lossless_checks_examined": stream_report.truehd_writer.truehd_lossless_check_count.unwrap_or(0),
+                "lossless_check_mismatch_count": truehd_lossless_check_mismatches_before_repair.unwrap_or(0),
+                "lossless_mismatch_records_omitted": truehd_lossless_mismatch_details_omitted,
+                "modified_au_records_omitted": stream_report.truehd_writer.truehd_modified_access_units_omitted,
+            },
+            "modified_access_units": stream_report.truehd_writer.truehd_modified_access_units,
+            "lossless_mismatches": truehd_lossless_mismatch_details,
+        })).context("serializing TrueHD modification audit")?;
         fs::write(&path, json)
             .with_context(|| format!("writing {}", path.display()))?;
+        remove_optional_report_if_present(&output_dir.join("truehd-lossless-mismatches.json"))?;
         Some(path.display().to_string())
     } else {
         remove_optional_report_if_present(&output_dir.join("truehd-lossless-mismatches.json"))?;
+        remove_optional_report_if_present(&output_dir.join("truehd-modifications.json"))?;
         None
     };
     let truehd_output_validation =
@@ -3820,7 +3832,7 @@ pub fn build_playlist_candidates_with_strategy(
         truehd_lossless_check_mismatches_before_repair,
         truehd_lossless_mismatch_details,
         truehd_lossless_mismatch_details_omitted,
-        truehd_lossless_mismatch_report,
+        truehd_modifications_report,
         truehd_restart_header_integrity_errors: truehd_output_validation.as_ref().map(|summary| summary.restart_header_integrity_errors),
         truehd_substream_parity_errors: truehd_output_validation.as_ref().map(|summary| summary.substream_parity_errors),
         truehd_substream_crc_errors: truehd_output_validation.as_ref().map(|summary| summary.substream_crc_errors),

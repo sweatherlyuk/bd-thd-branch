@@ -87,6 +87,10 @@ pub struct TrueHdOutputRepairReport {
     pub lossless_check_mismatches: usize,
     pub lossless_mismatch_details: Vec<crate::TrueHdLosslessMismatch>,
     pub lossless_mismatch_details_omitted: usize,
+    pub modified_access_unit_count: usize,
+    pub modified_byte_count: usize,
+    pub modified_access_units: Vec<crate::TrueHdModifiedAccessUnit>,
+    pub modified_access_units_omitted: usize,
     pub restart_headers_patched: usize,
     pub substreams_reintegrity_updated: usize,
     /// Output byte offsets of selected AUs identified as source-side branch restarts
@@ -179,6 +183,23 @@ impl<W: PlaylistFrameSink> PlaylistFrameSink for TrueHdRepairingFrameSink<W> {
                 });
             report.lossless_mismatch_details.extend(new_mismatches);
             report.lossless_mismatch_details_omitted = summary.lossless_mismatch_details_omitted;
+            report.modified_access_unit_count = summary.modified_access_unit_count;
+            report.modified_byte_count = summary.modified_byte_count;
+            let new_modifications = summary.modified_access_units
+                .iter()
+                .skip(before.modified_access_units.len())
+                .cloned()
+                .map(|mut modification| {
+                    modification.play_item_index = Some(frame.play_item_index);
+                    modification.clip_id = Some(frame.clip_id.clone());
+                    modification.source_offset = Some(frame.source_offset);
+                    modification.playlist_pts_90khz_subticks = frame.pts_90khz_subticks;
+                    modification.pes_anchors = frame.provenance.pes_anchors.clone();
+                    modification.physical_sources = frame.provenance.physical_sources.clone();
+                    modification
+                });
+            report.modified_access_units.extend(new_modifications);
+            report.modified_access_units_omitted = summary.modified_access_units_omitted;
             report.restart_headers_patched = summary.restart_headers_patched;
             report.substreams_reintegrity_updated = summary.substreams_reintegrity_updated;
         }
@@ -507,6 +528,10 @@ pub struct PlaylistStreamWriterReport {
     pub truehd_lossless_check_mismatch_count: Option<usize>,
     pub truehd_lossless_mismatch_details: Vec<crate::TrueHdLosslessMismatch>,
     pub truehd_lossless_mismatch_details_omitted: usize,
+    pub truehd_modified_access_unit_count: Option<usize>,
+    pub truehd_modified_byte_count: Option<usize>,
+    pub truehd_modified_access_units: Vec<crate::TrueHdModifiedAccessUnit>,
+    pub truehd_modified_access_units_omitted: usize,
     pub truehd_restart_headers_repaired: Option<usize>,
     pub truehd_substreams_reintegrity_updated: Option<usize>,
     /// Source-confirmed branch restart offsets in the assembled TrueHD output

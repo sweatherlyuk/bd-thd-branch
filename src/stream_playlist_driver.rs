@@ -55,6 +55,10 @@ fn attach_truehd_repair_report(
         report.truehd_lossless_check_mismatch_count = Some(repair.lossless_check_mismatches);
         report.truehd_lossless_mismatch_details = repair.lossless_mismatch_details.clone();
         report.truehd_lossless_mismatch_details_omitted = repair.lossless_mismatch_details_omitted;
+        report.truehd_modified_access_unit_count = Some(repair.modified_access_unit_count);
+        report.truehd_modified_byte_count = Some(repair.modified_byte_count);
+        report.truehd_modified_access_units = repair.modified_access_units.clone();
+        report.truehd_modified_access_units_omitted = repair.modified_access_units_omitted;
         report.truehd_restart_headers_repaired = Some(repair.restart_headers_patched);
         report.truehd_substreams_reintegrity_updated = Some(repair.substreams_reintegrity_updated);
         report.truehd_branch_restart_output_offsets = repair.branch_restart_output_offsets.clone();
