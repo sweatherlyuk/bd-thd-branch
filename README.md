@@ -16,7 +16,9 @@ bd-thd-branch process /media/mydisc 00800 --output-dir audio-output --audio-layo
 
 The playlist must be supplied explicitly as a numeric identifier, MPLS filename, or path. A numeric identifier is resolved under `BDMV/PLAYLIST`.
 
-The required `--frame-matching` parameter accepts `pcm` or `output-timing`. The latter uses the decoder-authoritative TrueHD duplicate-time flag only at eligible adjacent PlayItem joins. If the incoming duplicate-time AU is a major-sync AU, it is preserved and the outgoing AU is dropped so the incoming decoder configuration is retained. If the incoming duplicate-time AU is a minor-sync AU, the incoming AU is dropped and the outgoing AU is retained. If the sync state is unknown, both AUs are retained. The required `--audio-layout` accepts:
+The required `--frame-matching` parameter accepts `pcm` or `output-timing`. The latter uses the decoder-authoritative TrueHD duplicate-time flag only at eligible adjacent PlayItem joins. By default, a major-sync incoming duplicate is retained and the outgoing AU is dropped; a minor-sync incoming duplicate is dropped and the outgoing AU is retained. If the incoming sync state is unknown, both AUs are retained.
+
+The optional `--reverse-duplicate-drop` flag switches the decision to use the outgoing AU's sync state instead: a minor-sync outgoing AU is dropped (incoming retained), while a major-sync outgoing AU is retained (incoming dropped). Unknown outgoing sync state retains both. This switch affects TrueHD duplicate removal only; AC-3 selection is unchanged. The `--audio-layout` parameter accepts:
 
 - `separate`: write `playlist.thd` and, when present, `playlist.ac3`.
 - `interleaved`: write `playlist.interleaved.thd`, containing selected TrueHD AUs and AC-3 core frames ordered by reconstructed presentation timestamps.
