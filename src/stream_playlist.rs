@@ -194,6 +194,9 @@ impl<W: PlaylistFrameSink> PlaylistFrameSink for TrueHdRepairingFrameSink<W> {
                     modification.clip_id = Some(frame.clip_id.clone());
                     modification.source_offset = Some(frame.source_offset);
                     modification.playlist_pts_90khz_subticks = frame.pts_90khz_subticks;
+                    for restart in &mut modification.restart_headers {
+                        restart.playlist_pts_90khz_subticks = frame.pts_90khz_subticks;
+                    }
                     modification.pes_anchors = frame.provenance.pes_anchors.clone();
                     modification.physical_sources = frame.provenance.physical_sources.clone();
                     modification
