@@ -1223,7 +1223,7 @@ mod tests {
     }
 
     #[test]
-    fn truehd_pcm_duplicate_resolution_uses_the_outgoing_incoming_sync_matrix() {
+    fn truehd_pcm_duplicate_resolution_defaults_to_incoming_sync_state() {
         for outgoing_major in [false, true] {
             for incoming_major in [false, true] {
                 let outgoing = frame(
@@ -1235,10 +1235,10 @@ mod tests {
                 let result = truehd_drop_decision(
                     FrameMatchingStrategy::Pcm, Some(&outgoing), &incoming, None, true, false,
                 );
-                let expected = if outgoing_major && !incoming_major {
-                    DropTarget::Incoming
-                } else {
+                let expected = if incoming_major {
                     DropTarget::Outgoing
+                } else {
+                    DropTarget::Incoming
                 };
                 assert_eq!(result.target, expected,
                     "outgoing_major={outgoing_major}, incoming_major={incoming_major}");
@@ -1247,7 +1247,7 @@ mod tests {
     }
 
     #[test]
-    fn reversed_truehd_duplicate_policy_inverts_all_four_sync_combinations() {
+    fn reversed_truehd_duplicate_policy_uses_outgoing_sync_state() {
         for outgoing_major in [false, true] {
             for incoming_major in [false, true] {
                 let outgoing = frame(
@@ -1259,12 +1259,7 @@ mod tests {
                 let result = truehd_drop_decision(
                     FrameMatchingStrategy::Pcm, Some(&outgoing), &incoming, None, true, true,
                 );
-                let default_target = if outgoing_major && !incoming_major {
-                    DropTarget::Incoming
-                } else {
-                    DropTarget::Outgoing
-                };
-                let expected = if default_target == DropTarget::Outgoing {
+                let expected = if outgoing_major {
                     DropTarget::Incoming
                 } else {
                     DropTarget::Outgoing
