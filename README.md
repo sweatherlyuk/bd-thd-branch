@@ -51,6 +51,22 @@ Exact PES anchors remain attached to live frame provenance for PTS reconstructio
 
 Video timing remains a separate codec-specific diagnostic. `diagnose` observes selected primary-video PID packets during the same playlist-wide segmented transport read used for audio. A bounded in-memory packet channel feeds the incremental TS/PES and AVC/HEVC/MPEG-2 picture scanner; it does not create per-PlayItem video transport spools or require a second M2TS read for native timing. The scanner distinguishes coded-picture access units from confirmed complete video frames. AVC frame structure is established from `frame_mbs_only_flag`; HEVC uses the SPS VUI `field_seq_flag` (and records `frame_field_info_present_flag`) to distinguish frame pictures from field pictures. The native timing diagnostic maps each picture interval from clip-local PTS into concatenated playlist PTS and tests overlap with the complete playlist window. Incoming pre-IN and outgoing post-OUT pictures are therefore retained as eligible candidates when their intervals overlap the playlist timeline. Unknown-duration pictures are retained conservatively when their start precedes playlist OUT. The top-level `video_frame_count` is populated only when every PlayItem has complete picture-level PTS coverage and confirmed frame structure; it is a sum of per-PlayItem candidates, not a content-deduplicated unique output count. Decode-reference dependencies are not currently analysed, so pictures outside the presentation window are not thereby proven safe to remove from a decodable stream. The optional `--decoder-video-validation` remains a clip-local FFmpeg count using `[IN, OUT)`; it is reported separately and is not compared with the playlist-global candidate count. `process` remains audio-only. TrueHD and its AC-3 core are still separated together by the stateful scanner: only complete AC-3 frames passing both CRC regions are removed, while invalid or incomplete candidates remain in the filtered payload for normal TrueHD AU accounting and fail-closed checks. The same shared selector decisions are used by `process` and reported here. The selected strategy determines whether PCM join comparisons, native TrueHD decoder duplicate-time flags, or no duplicate matching are used for selection. `none` retains every MPLS-eligible frame/AU.
 
+### Inventory TrueHD restart-header lossless checks
+
+Scan an existing TrueHD elementary stream without running playlist assembly or changing the audio:
+
+```sh
+bd-thd-branch diagnose-truehd playlist.thd --output-dir restart-check-diagnostics
+```
+
+The command parses and decodes the stream incrementally, then writes:
+
+- `truehd-restart-checks.csv`: one row for every parsed restart header, including AU index/byte offset/length, presentation and block, restart sync word, output timing, stored check byte, calculated check byte and accumulator when decoding permits, branch-restart classification, and codec-derived stream time.
+- `truehd-restart-checks-e2.csv`: the same rows filtered to restart headers whose stored check byte is `e2`.
+- `truehd-restart-checks-summary.json`: total AUs and restart headers, parser/decoder errors, stored-byte value distribution, mismatch counts, branch-restart count and codec-derived duration.
+
+The scan streams CSV rows to disk in chunks rather than retaining the complete inventory in memory. Codec time is accumulated from decoded AU sample counts and sample rates. A standalone `.thd` file does not contain the original playlist transport-PTS mapping, so playlist PTS is not reported; use the AU index, byte offset and codec time to correlate the result with packet-level diagnostics. If a header is parsed but its presentation cannot be decoded, its stored byte is still included and the calculated fields are blank. The command is read-only and does not repair or rewrite the input.
+
 ### Capture audio at a PlayItem boundary
 
 For a focused investigation, export complete TrueHD access units and AC-3 frames around one or more adjacent PlayItem joins without uploading the full M2TS files:
@@ -180,3 +196,5 @@ GitHub Actions runs formatting, tests and release builds on Linux and Windows fo
 ## License
 
 MIT.
+
+
