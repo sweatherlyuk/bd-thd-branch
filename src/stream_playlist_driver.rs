@@ -41,6 +41,7 @@ pub struct PlaylistStreamPlan {
     items: Vec<PlaylistStreamSourceItem>,
     audio_pid: u16,
     frame_matching_strategy: FrameMatchingStrategy,
+    reverse_truehd_duplicate_drop: bool,
     repair_truehd_lossless_checks: bool,
 }
 
@@ -94,7 +95,18 @@ impl PlaylistStreamPlan {
             ensure!(!item.clip_id.is_empty(), "PlayItem {} has an empty clip identity",
                 item.timing.play_item_index);
         }
-        Ok(Self { items, audio_pid, frame_matching_strategy, repair_truehd_lossless_checks: false })
+        Ok(Self {
+            items, audio_pid, frame_matching_strategy,
+            reverse_truehd_duplicate_drop: false,
+            repair_truehd_lossless_checks: false,
+        })
+    }
+
+    /// Reverse which side of a confirmed TrueHD duplicate is dropped.
+    /// The default preserves the established sync-dependent selection policy.
+    pub fn with_reverse_truehd_duplicate_drop(mut self, enabled: bool) -> Self {
+        self.reverse_truehd_duplicate_drop = enabled;
+        self
     }
 
     /// Enable lossless-check and dependent integrity regeneration as each selected
@@ -199,11 +211,14 @@ impl PlaylistStreamPlan {
         let pid_schedule = self.pid_schedule()?;
         let items = self.stream_items();
         let repair_enabled = self.repair_truehd_lossless_checks;
+        let reverse_drop = self.reverse_truehd_duplicate_drop;
         let mut reader = SegmentedReader::with_sources(self.sources());
         let (truehd_sink, ac3_sink, merge_handle) = InterleavedFrameSink::pair(output);
         let (truehd_sink, repair_report) = TrueHdRepairingFrameSink::new(truehd_sink, repair_enabled)?;
         let mut truehd_writer =
-            PlaylistStreamWriter::new(StreamCodec::TrueHd, items.clone(), truehd_sink)?;
+            PlaylistStreamWriter::new_with_reverse_truehd_duplicate_drop(
+                StreamCodec::TrueHd, items.clone(), truehd_sink, reverse_drop,
+            )?;
         let mut ac3_writer =
             PlaylistStreamWriter::new(StreamCodec::Ac3, items, ac3_sink)?;
 
@@ -269,7 +284,9 @@ impl PlaylistStreamPlan {
         let (truehd_sink, repair_report) = TrueHdRepairingFrameSink::new(truehd_sink, repair_enabled)?;
         let ac3_sink = TeePlaylistFrameSink::new(ac3_output, ac3_merge_sink);
         let mut truehd_writer =
-            PlaylistStreamWriter::new(StreamCodec::TrueHd, items.clone(), truehd_sink)?;
+            PlaylistStreamWriter::new_with_reverse_truehd_duplicate_drop(
+                StreamCodec::TrueHd, items.clone(), truehd_sink, reverse_drop,
+            )?;
         let mut ac3_writer =
             PlaylistStreamWriter::new(StreamCodec::Ac3, items, ac3_sink)?;
 
