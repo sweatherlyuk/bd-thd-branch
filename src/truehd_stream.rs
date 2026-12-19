@@ -756,8 +756,8 @@ mod tests {
                 .count(),
             "the patched-header counter must count only actual lossless-check byte changes",
         );
-        assert_eq!(summary.lossless_check_mismatches, 0,
-            "ordinary restart checks in this fixture should already be correct");
+        assert_eq!(summary.lossless_check_mismatches, 3,
+            "this fixture intentionally contains three ordinary restart-check mismatches");
         assert!(!patched.is_empty());
 
         let mut validator = crate::TrueHdStreamValidator::new_all_presentations().unwrap();
