@@ -45,6 +45,25 @@ pub struct TrueHdAccessUnit<'a> {
     pub pcm_samples: Option<&'a [[i32; 16]]>,
 }
 
+/// Cheap, copyable counters for hot-path progress checks. Unlike
+/// TrueHdStreamSummary, this snapshot never clones diagnostic vectors.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TrueHdStreamProgress {
+    pub input_bytes: usize,
+    pub access_units: usize,
+    pub parse_errors: usize,
+    pub decode_errors: usize,
+    pub last_complete_au_end_offset: usize,
+    pub lossless_checks_examined: usize,
+    pub lossless_check_mismatches: usize,
+    pub lossless_mismatch_details_omitted: usize,
+    pub modified_access_unit_count: usize,
+    pub modified_byte_count: usize,
+    pub modified_access_units_omitted: usize,
+    pub restart_headers_patched: usize,
+    pub substreams_reintegrity_updated: usize,
+}
+
 /// One lossless-check mismatch observed before the selected-output repair patch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrueHdLosslessMismatch {
@@ -349,6 +368,38 @@ impl TrueHdStreamProcessor {
     /// retaining every restart header in memory for the lifetime of the stream.
     pub fn take_restart_check_records(&mut self) -> Vec<TrueHdRestartCheckRecord> {
         std::mem::take(&mut self.summary.restart_check_records)
+    }
+
+    /// Return scalar progress without cloning the accumulated diagnostic records.
+    /// Use this in per-access-unit hot paths; summary() is intended for snapshots.
+    pub fn progress(&self) -> TrueHdStreamProgress {
+        let summary = &self.summary;
+        TrueHdStreamProgress {
+            input_bytes: summary.input_bytes,
+            access_units: summary.access_units,
+            parse_errors: summary.parse_errors,
+            decode_errors: summary.decode_errors,
+            last_complete_au_end_offset: summary.last_complete_au_end_offset,
+            lossless_checks_examined: summary.lossless_checks_examined,
+            lossless_check_mismatches: summary.lossless_check_mismatches,
+            lossless_mismatch_details_omitted: summary.lossless_mismatch_details_omitted,
+            modified_access_unit_count: summary.modified_access_unit_count,
+            modified_byte_count: summary.modified_byte_count,
+            modified_access_units_omitted: summary.modified_access_units_omitted,
+            restart_headers_patched: summary.restart_headers_patched,
+            substreams_reintegrity_updated: summary.substreams_reintegrity_updated,
+        }
+    }
+
+    /// Move newly accumulated repair diagnostics out of the processor so the
+    /// output sink can attach playlist provenance without repeatedly cloning
+    /// the complete bounded history.
+    pub fn take_lossless_mismatch_details(&mut self) -> Vec<TrueHdLosslessMismatch> {
+        std::mem::take(&mut self.summary.lossless_mismatch_details)
+    }
+
+    pub fn take_modified_access_units(&mut self) -> Vec<TrueHdModifiedAccessUnit> {
+        std::mem::take(&mut self.summary.modified_access_units)
     }
 
     pub fn summary(&self) -> TrueHdStreamSummary {
