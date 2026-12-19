@@ -500,6 +500,7 @@ fn pcm_duplicate_match(a: &PcmFrame, b: &PcmFrame) -> bool {
 pub struct BoundaryFrameQueue {
     codec: StreamCodec,
     strategy: FrameMatchingStrategy,
+    reverse_truehd_duplicate_drop: bool,
     current_play_item: Option<usize>,
     pending: Option<StreamFrame>,
     pending_truehd_boundary: Option<(Option<StreamFrame>, StreamFrame)>,
@@ -513,8 +514,16 @@ impl BoundaryFrameQueue {
     }
 
     pub fn new_with_strategy(codec: StreamCodec, strategy: FrameMatchingStrategy) -> Self {
+        Self::new_with_strategy_and_reverse_drop(codec, strategy, false)
+    }
+
+    pub fn new_with_strategy_and_reverse_drop(
+        codec: StreamCodec,
+        strategy: FrameMatchingStrategy,
+        reverse_truehd_duplicate_drop: bool,
+    ) -> Self {
         Self {
-            codec, strategy, current_play_item: None, pending: None,
+            codec, strategy, reverse_truehd_duplicate_drop, current_play_item: None, pending: None,
             pending_truehd_boundary: None,
             max_pending_frames: 0, max_pending_payload_bytes: 0,
         }
@@ -567,6 +576,7 @@ impl BoundaryFrameQueue {
         });
         let result = truehd_drop_decision(
             self.strategy, outgoing.as_ref(), &incoming, incoming_next, eligible,
+            self.reverse_truehd_duplicate_drop,
         );
 
         if let Some(outgoing) = outgoing {
@@ -684,6 +694,7 @@ impl BoundaryFrameQueue {
                 let result = match self.codec {
                     StreamCodec::TrueHd => truehd_drop_decision(
                         self.strategy, outgoing.as_ref(), &frame, None, eligible,
+                        self.reverse_truehd_duplicate_drop,
                     ),
                     StreamCodec::Ac3 => ac3_drop_decision(
                         self.strategy, outgoing.as_ref(), &frame, eligible,
@@ -774,8 +785,19 @@ impl<W: Write> StreamSelectionWriter<W> {
     }
 
     pub fn new_with_strategy(codec: StreamCodec, writer: W, strategy: FrameMatchingStrategy) -> Self {
+        Self::new_with_strategy_and_reverse_drop(codec, writer, strategy, false)
+    }
+
+    pub fn new_with_strategy_and_reverse_drop(
+        codec: StreamCodec,
+        writer: W,
+        strategy: FrameMatchingStrategy,
+        reverse_truehd_duplicate_drop: bool,
+    ) -> Self {
         Self {
-            queue: BoundaryFrameQueue::new_with_strategy(codec, strategy),
+            queue: BoundaryFrameQueue::new_with_strategy_and_reverse_drop(
+                codec, strategy, reverse_truehd_duplicate_drop,
+            ),
             writer,
             report: StreamSelectionReport::default(),
             finished: false,
@@ -862,6 +884,7 @@ fn truehd_drop_decision(
     incoming: &StreamFrame,
     _incoming_next: Option<&StreamFrame>,
     eligible_boundary: bool,
+    reverse_drop: bool,
 ) -> DropDecision {
     if !eligible_boundary {
         return DropDecision {
@@ -903,28 +926,41 @@ fn truehd_drop_decision(
         };
     }
 
-    match incoming.major_sync {
-        Some(true) => DropDecision {
-            target: DropTarget::Outgoing,
-            reason: match strategy {
-                FrameMatchingStrategy::OutputTiming => "dropped_outgoing_duplicate_before_incoming_major_sync",
-                FrameMatchingStrategy::Pcm => "dropped_outgoing_pcm_duplicate_before_incoming_major_sync",
-                FrameMatchingStrategy::None => "duplicate_matching_disabled",
-            },
-        },
-        Some(false) => DropDecision {
-            target: DropTarget::Incoming,
-            reason: match strategy {
-                FrameMatchingStrategy::OutputTiming => "dropped_incoming_minor_sync_duplicate",
-                FrameMatchingStrategy::Pcm => "dropped_incoming_minor_sync_pcm_duplicate",
-                FrameMatchingStrategy::None => "duplicate_matching_disabled",
-            },
-        },
-        None => DropDecision {
-            target: DropTarget::None,
-            reason: "duplicate_sync_state_unknown_retained",
-        },
-    }
+    let default_target = match incoming.major_sync {
+        Some(true) => DropTarget::Outgoing,
+        Some(false) => DropTarget::Incoming,
+        None => DropTarget::None,
+    };
+    let target = if reverse_drop {
+        match default_target {
+            DropTarget::Outgoing => DropTarget::Incoming,
+            DropTarget::Incoming => DropTarget::Outgoing,
+            DropTarget::None => DropTarget::None,
+        }
+    } else {
+        default_target
+    };
+    let reason = match (target, incoming.major_sync, strategy, reverse_drop) {
+        (DropTarget::Outgoing, Some(true), FrameMatchingStrategy::OutputTiming, false) =>
+            "dropped_outgoing_duplicate_before_incoming_major_sync",
+        (DropTarget::Incoming, Some(false), FrameMatchingStrategy::OutputTiming, false) =>
+            "dropped_incoming_minor_sync_duplicate",
+        (DropTarget::Outgoing, Some(false), FrameMatchingStrategy::OutputTiming, true) =>
+            "dropped_outgoing_duplicate_reversed_policy",
+        (DropTarget::Incoming, Some(true), FrameMatchingStrategy::OutputTiming, true) =>
+            "dropped_incoming_duplicate_reversed_policy",
+        (DropTarget::Outgoing, Some(true), FrameMatchingStrategy::Pcm, false) =>
+            "dropped_outgoing_pcm_duplicate_before_incoming_major_sync",
+        (DropTarget::Incoming, Some(false), FrameMatchingStrategy::Pcm, false) =>
+            "dropped_incoming_minor_sync_pcm_duplicate",
+        (DropTarget::Outgoing, Some(false), FrameMatchingStrategy::Pcm, true) =>
+            "dropped_outgoing_pcm_duplicate_reversed_policy",
+        (DropTarget::Incoming, Some(true), FrameMatchingStrategy::Pcm, true) =>
+            "dropped_incoming_pcm_duplicate_reversed_policy",
+        (DropTarget::None, None, _, _) => "duplicate_sync_state_unknown_retained",
+        _ => "duplicate_sync_state_unknown_retained",
+    };
+    DropDecision { target, reason }
 }
 
 /// The sole AC-3 removal policy. A confirmed PCM duplicate always removes the
@@ -1181,7 +1217,7 @@ mod tests {
                     let next = frame(StreamCodec::TrueHd, 1, 8, 2, Some(next_major), &[3.0, 4.0]);
                     let result = truehd_drop_decision(
                         FrameMatchingStrategy::Pcm, Some(&outgoing), &incoming,
-                        Some(&next), true,
+                        Some(&next), true, false,
                     );
                     let expected = if incoming_major {
                         DropTarget::Outgoing
