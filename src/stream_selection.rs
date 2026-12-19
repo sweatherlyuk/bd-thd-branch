@@ -970,6 +970,7 @@ fn truehd_drop_decision(
         (DropTarget::Incoming, FrameMatchingStrategy::Pcm, true) =>
             "dropped_incoming_pcm_duplicate_by_outgoing_major_sync",
         (DropTarget::None, _, _) => "duplicate_sync_state_unknown_retained",
+        _ => "duplicate_sync_state_unknown_retained",
     };
     DropDecision { target, reason }
 }
