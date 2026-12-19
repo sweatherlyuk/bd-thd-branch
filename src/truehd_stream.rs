@@ -135,7 +135,8 @@ pub struct TrueHdStreamSummary {
     pub modified_access_units_omitted: usize,
     /// Restart-header checks deliberately not compared at a seamless branch.
     pub lossless_checks_skipped_after_branch: usize,
-    /// Restart headers rewritten during the original output write.
+    /// Restart headers whose stored lossless-check byte actually changed.
+    /// This excludes headers that were examined and already contained the calculated value.
     pub restart_headers_patched: usize,
     /// Enclosing substream parity/CRC pairs regenerated during the write.
     pub substreams_reintegrity_updated: usize,
@@ -535,19 +536,23 @@ impl TrueHdStreamProcessor {
                                                 }
                                             }
                                         }
-                                        // Always patch: at a branch this is the preceding
-                                        // output interval's check required by FFmpeg; at
-                                        // ordinary restarts it is the section-local check.
-                                        restart_modifications.push(TrueHdRestartHeaderModification {
-                                            presentation_index: presentation,
-                                            block_index,
-                                            restart_sync_word: u16::from(header.restart_sync_word),
-                                            output_timing_16: header.output_timing,
-                                            original_lossless_check: header.lossless_check,
-                                            patched_lossless_check: calculated_check,
-                                            lossless_accumulator: accumulator,
-                                        });
-                                        restart_accumulators.push((presentation, block_index, accumulator));
+                                        // Only submit headers whose stored check byte will
+                                        // actually change. This keeps ordinary, already-valid
+                                        // restart headers byte-for-byte untouched. Branch
+                                        // restarts use the pre-branch accumulator required by
+                                        // FFmpeg; ordinary restarts use their section-local one.
+                                        if calculated_check != header.lossless_check {
+                                            restart_modifications.push(TrueHdRestartHeaderModification {
+                                                presentation_index: presentation,
+                                                block_index,
+                                                restart_sync_word: u16::from(header.restart_sync_word),
+                                                output_timing_16: header.output_timing,
+                                                original_lossless_check: header.lossless_check,
+                                                patched_lossless_check: calculated_check,
+                                                lossless_accumulator: accumulator,
+                                            });
+                                            restart_accumulators.push((presentation, block_index, accumulator));
+                                        }
                                     }
                                 } else if access_unit.substream_segment[presentation].block.iter()
                                     .any(|block| block.restart_header.is_some())
@@ -740,9 +745,14 @@ mod tests {
             "fixture must exercise a detected branch restart");
         assert_eq!(
             summary.restart_headers_patched,
-            summary.lossless_checks_examined + summary.lossless_checks_skipped_after_branch,
-            "every restart header, including branch restarts, must be rewritten",
+            summary.modified_access_units.iter()
+                .flat_map(|au| au.restart_headers.iter())
+                .filter(|header| header.original_lossless_check != header.patched_lossless_check)
+                .count(),
+            "the patched-header counter must count only actual lossless-check byte changes",
         );
+        assert_eq!(summary.lossless_check_mismatches, 0,
+            "ordinary restart checks in this fixture should already be correct");
         assert!(!patched.is_empty());
 
         let mut validator = crate::TrueHdStreamValidator::new_all_presentations().unwrap();
