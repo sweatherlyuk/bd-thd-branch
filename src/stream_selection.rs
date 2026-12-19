@@ -939,51 +939,37 @@ fn truehd_drop_decision(
         };
     }
 
-    // Preserve the established four-way sync matrix:
-    // minor/minor -> outgoing; minor/major -> outgoing;
-    // major/minor -> incoming; major/major -> outgoing.
-    let default_target = match (outgoing.and_then(|frame| frame.major_sync), incoming.major_sync) {
-        (Some(true), Some(false)) => DropTarget::Incoming,
-        (Some(false | true), Some(false | true)) => DropTarget::Outgoing,
-        _ => DropTarget::None,
+    // Default: incoming major-sync AU is retained; incoming minor-sync AU is dropped.
+    // Reversed: outgoing major-sync AU is retained; outgoing minor-sync AU is dropped.
+    let default_target = match incoming.major_sync {
+        Some(true) => DropTarget::Outgoing,
+        Some(false) => DropTarget::Incoming,
+        None => DropTarget::None,
     };
-    let target = if reverse_drop {
-        match default_target {
-            DropTarget::Outgoing => DropTarget::Incoming,
-            DropTarget::Incoming => DropTarget::Outgoing,
-            DropTarget::None => DropTarget::None,
-        }
-    } else {
-        default_target
+    let reversed_target = match outgoing.and_then(|frame| frame.major_sync) {
+        Some(true) => DropTarget::Incoming,
+        Some(false) => DropTarget::Outgoing,
+        None => DropTarget::None,
     };
-    let reason = match (
-        target, outgoing.and_then(|frame| frame.major_sync), incoming.major_sync, strategy, reverse_drop,
-    ) {
-        (DropTarget::Outgoing, _, Some(true), FrameMatchingStrategy::OutputTiming, false) =>
+    let target = if reverse_drop { reversed_target } else { default_target };
+    let reason = match (target, strategy, reverse_drop) {
+        (DropTarget::Outgoing, FrameMatchingStrategy::OutputTiming, false) =>
             "dropped_outgoing_duplicate_before_incoming_major_sync",
-        (DropTarget::Incoming, Some(true), Some(false), FrameMatchingStrategy::OutputTiming, false) =>
+        (DropTarget::Incoming, FrameMatchingStrategy::OutputTiming, false) =>
             "dropped_incoming_minor_sync_duplicate",
-        (DropTarget::Outgoing, Some(false), Some(false), FrameMatchingStrategy::OutputTiming, false) =>
-            "dropped_outgoing_minor_minor_duplicate",
-        (DropTarget::Outgoing, _, Some(true), FrameMatchingStrategy::Pcm, false) =>
+        (DropTarget::Outgoing, FrameMatchingStrategy::Pcm, false) =>
             "dropped_outgoing_pcm_duplicate_before_incoming_major_sync",
-        (DropTarget::Incoming, Some(true), Some(false), FrameMatchingStrategy::Pcm, false) =>
+        (DropTarget::Incoming, FrameMatchingStrategy::Pcm, false) =>
             "dropped_incoming_minor_sync_pcm_duplicate",
-        (DropTarget::Outgoing, Some(false), Some(false), FrameMatchingStrategy::Pcm, false) =>
-            "dropped_outgoing_minor_minor_pcm_duplicate",
-        (DropTarget::Outgoing, Some(false), Some(true), FrameMatchingStrategy::OutputTiming, true) =>
-            "dropped_outgoing_duplicate_reversed_policy",
-        (DropTarget::Incoming, _, Some(true), FrameMatchingStrategy::OutputTiming, true) =>
-            "dropped_incoming_duplicate_reversed_policy",
-        (DropTarget::Outgoing, Some(false), Some(false), FrameMatchingStrategy::Pcm, true) =>
-            "dropped_outgoing_pcm_duplicate_reversed_policy",
-        (DropTarget::Incoming, _, Some(true), FrameMatchingStrategy::Pcm, true) =>
-            "dropped_incoming_pcm_duplicate_reversed_policy",
-        (DropTarget::Outgoing, Some(true), Some(false), FrameMatchingStrategy::OutputTiming, true) =>
-            "dropped_outgoing_duplicate_reversed_policy",
-        (DropTarget::Outgoing, Some(true), Some(false), FrameMatchingStrategy::Pcm, true) =>
-            "dropped_outgoing_pcm_duplicate_reversed_policy",
-        _ => "duplicate_sync_state_unknown_retained",
+        (DropTarget::Outgoing, FrameMatchingStrategy::OutputTiming, true) =>
+            "dropped_outgoing_duplicate_by_outgoing_minor_sync",
+        (DropTarget::Incoming, FrameMatchingStrategy::OutputTiming, true) =>
+            "dropped_incoming_duplicate_by_outgoing_major_sync",
+        (DropTarget::Outgoing, FrameMatchingStrategy::Pcm, true) =>
+            "dropped_outgoing_pcm_duplicate_by_outgoing_minor_sync",
+        (DropTarget::Incoming, FrameMatchingStrategy::Pcm, true) =>
+            "dropped_incoming_pcm_duplicate_by_outgoing_major_sync",
+        (DropTarget::None, _, _) => "duplicate_sync_state_unknown_retained",
     };
     DropDecision { target, reason }
 }
