@@ -140,7 +140,7 @@ impl<W: PlaylistFrameSink> PlaylistFrameSink for TrueHdRepairingFrameSink<W> {
         if let Some(processor) = self.processor.as_mut() {
             ensure!(frame.codec == StreamCodec::TrueHd,
                 "TrueHD repair sink received a non-TrueHD frame");
-            let before = processor.summary();
+            let before = processor.progress();
             let mut patched = Vec::with_capacity(frame.compressed_bytes.len());
             // Preserve every source-confirmed branch marker. The repair
             // processor rewrites its lossless check for continuous decoders,
@@ -154,24 +154,22 @@ impl<W: PlaylistFrameSink> PlaylistFrameSink for TrueHdRepairingFrameSink<W> {
                 patched.extend_from_slice(au.bytes);
                 Ok(())
             }).context("calculating and patching selected TrueHD output access unit")?;
-            let summary = processor.summary();
-            ensure!(summary.access_units == before.access_units.saturating_add(1),
+            let progress = processor.progress();
+            ensure!(progress.access_units == before.access_units.saturating_add(1),
                 "selected output frame did not produce exactly one complete TrueHD access unit");
-            ensure!(summary.last_complete_au_end_offset == summary.input_bytes,
+            ensure!(progress.last_complete_au_end_offset == progress.input_bytes,
                 "selected output frame left unclassified bytes after TrueHD access-unit extraction");
-            ensure!(summary.parse_errors == 0 && summary.decode_errors == 0,
+            ensure!(progress.parse_errors == 0 && progress.decode_errors == 0,
                 "selected TrueHD output failed its in-stream parser/decoder audit");
             ensure!(patched.len() > 0,
                 "selected TrueHD output access unit produced no patched bytes");
             frame.compressed_bytes = patched;
             let mut report = self.report.borrow_mut();
-            report.access_units = summary.access_units;
-            report.lossless_checks_examined = summary.lossless_checks_examined;
-            report.lossless_check_mismatches = summary.lossless_check_mismatches;
-            let new_mismatches = summary.lossless_mismatch_details
-                .iter()
-                .skip(before.lossless_mismatch_details.len())
-                .cloned()
+            report.access_units = progress.access_units;
+            report.lossless_checks_examined = progress.lossless_checks_examined;
+            report.lossless_check_mismatches = progress.lossless_check_mismatches;
+            let new_mismatches = processor.take_lossless_mismatch_details()
+                .into_iter()
                 .map(|mut mismatch| {
                     mismatch.play_item_index = Some(frame.play_item_index);
                     mismatch.clip_id = Some(frame.clip_id.clone());
@@ -182,13 +180,11 @@ impl<W: PlaylistFrameSink> PlaylistFrameSink for TrueHdRepairingFrameSink<W> {
                     mismatch
                 });
             report.lossless_mismatch_details.extend(new_mismatches);
-            report.lossless_mismatch_details_omitted = summary.lossless_mismatch_details_omitted;
-            report.modified_access_unit_count = summary.modified_access_unit_count;
-            report.modified_byte_count = summary.modified_byte_count;
-            let new_modifications = summary.modified_access_units
-                .iter()
-                .skip(before.modified_access_units.len())
-                .cloned()
+            report.lossless_mismatch_details_omitted = progress.lossless_mismatch_details_omitted;
+            report.modified_access_unit_count = progress.modified_access_unit_count;
+            report.modified_byte_count = progress.modified_byte_count;
+            let new_modifications = processor.take_modified_access_units()
+                .into_iter()
                 .map(|mut modification| {
                     modification.play_item_index = Some(frame.play_item_index);
                     modification.clip_id = Some(frame.clip_id.clone());
@@ -202,9 +198,9 @@ impl<W: PlaylistFrameSink> PlaylistFrameSink for TrueHdRepairingFrameSink<W> {
                     modification
                 });
             report.modified_access_units.extend(new_modifications);
-            report.modified_access_units_omitted = summary.modified_access_units_omitted;
-            report.restart_headers_patched = summary.restart_headers_patched;
-            report.substreams_reintegrity_updated = summary.substreams_reintegrity_updated;
+            report.modified_access_units_omitted = progress.modified_access_units_omitted;
+            report.restart_headers_patched = progress.restart_headers_patched;
+            report.substreams_reintegrity_updated = progress.substreams_reintegrity_updated;
         }
         if let Some(validator) = self.validator.as_mut() {
             if frame.parser_branch_advance_samples.is_some() {
