@@ -1388,8 +1388,8 @@ mod tests {
     }
 
     #[test]
-    fn truehd_minor_minor_drops_outgoing_but_major_minor_drops_incoming() {
-        for (outgoing_sync, expected_outgoing) in [(Some(false), true), (Some(true), false)] {
+    fn truehd_incoming_minor_drops_incoming_for_either_outgoing_sync_state() {
+        for outgoing_sync in [Some(false), Some(true)] {
             let mut queue = BoundaryFrameQueue::new(StreamCodec::TrueHd);
             let mut emitted = Vec::new();
             queue.push(frame(StreamCodec::TrueHd, 0, 0, 10, outgoing_sync, &[1.0, 2.0]), |_| Ok(())).unwrap();
@@ -1397,9 +1397,11 @@ mod tests {
             assert!(queue.push(incoming_first, |f| { emitted.push(f.source_offset); Ok(()) }).unwrap().is_empty());
             let incoming_second = frame(StreamCodec::TrueHd, 1, 8, 21, Some(false), &[3.0, 4.0]);
             let decisions = queue.push(incoming_second, |f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
-            assert_eq!(decisions[0].disposition == FrameDisposition::Dropped, expected_outgoing);
-            assert_eq!(decisions[1].disposition == FrameDisposition::Dropped, !expected_outgoing);
-            assert_eq!(emitted, if expected_outgoing { vec![4] } else { vec![0] });
+            assert_eq!(decisions[0].disposition, FrameDisposition::Kept);
+            assert_eq!(decisions[1].disposition, FrameDisposition::Dropped);
+            assert_eq!(emitted, vec![0]);
+            queue.finish(|f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
+            assert_eq!(emitted, vec![0, 8]);
         }
     }
 
