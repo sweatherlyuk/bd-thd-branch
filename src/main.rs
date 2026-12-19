@@ -211,7 +211,7 @@ fn write_restart_check_records<W: Write, E: Write>(
         let calculated = record.calculated_check.map(|value| format!("{value:02x}")).unwrap_or_default();
         let accumulator = record.lossless_accumulator.map(|value| format!("{value:08x}")).unwrap_or_default();
         let row = format!(
-            "{},{},{},{},{},{},{:04x},{},{:02x},{},{},{},{}\\n",
+            "{},{},{},{},{},{},{:04x},{},{:02x},{},{},{},{}\n",
             record.output_access_unit_index,
             record.output_access_unit_byte_offset,
             record.access_unit_length,
@@ -242,7 +242,7 @@ fn diagnose_truehd_stream(input: &Path, output_dir: &Path) -> Result<()> {
         .with_context(|| format!("creating {}", all_path.display()))?);
     let mut e2_csv = BufWriter::new(File::create(&e2_path)
         .with_context(|| format!("creating {}", e2_path.display()))?);
-    let header = "output_au_index,output_au_byte_offset,access_unit_length,presentation_index,block_index,codec_time, restart_sync_word,output_timing_16,stored_check,calculated_check,lossless_accumulator,branch_restart,codec_time_seconds\\n";
+    let header = "output_au_index,output_au_byte_offset,access_unit_length,presentation_index,block_index,codec_time,restart_sync_word,output_timing_16,stored_check,calculated_check,lossless_accumulator,branch_restart,codec_time_seconds\n";
     all_csv.write_all(header.as_bytes())?;
     e2_csv.write_all(header.as_bytes())?;
 
@@ -300,7 +300,7 @@ fn diagnose_truehd_stream(input: &Path, output_dir: &Path) -> Result<()> {
         (format!("{value:02x}"), *count)
     }).collect::<BTreeMap<_, _>>();
     let summary_json = serde_json::json!({
-        "input": input,
+        "input": input.display().to_string(),
         "input_bytes": stream_summary.input_bytes,
         "access_units": stream_summary.access_units,
         "extractor_errors": stream_summary.extractor_errors,
