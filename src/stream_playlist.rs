@@ -611,6 +611,15 @@ pub struct PlaylistStreamWriter<W: PlaylistFrameSink> {
 
 impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
     pub fn new(codec: StreamCodec, items: Vec<StreamPlaylistItem>, writer: W) -> Result<Self> {
+        Self::new_with_reverse_truehd_duplicate_drop(codec, items, writer, false)
+    }
+
+    pub fn new_with_reverse_truehd_duplicate_drop(
+        codec: StreamCodec,
+        items: Vec<StreamPlaylistItem>,
+        writer: W,
+        reverse_truehd_duplicate_drop: bool,
+    ) -> Result<Self> {
         ensure!(!items.is_empty(), "streaming playlist writer needs at least one PlayItem");
         for (index, item) in items.iter().enumerate() {
             if index > 0 {
@@ -651,7 +660,9 @@ impl<W: PlaylistFrameSink> PlaylistStreamWriter<W> {
             playlist_windows,
             writer,
             window: None,
-            queue: crate::BoundaryFrameQueue::new_with_strategy(codec, strategy),
+            queue: crate::BoundaryFrameQueue::new_with_strategy_and_reverse_drop(
+                codec, strategy, reverse_truehd_duplicate_drop,
+            ),
             report,
             last_continuity_interval: None,
             observer: None,
