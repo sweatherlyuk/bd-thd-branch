@@ -91,6 +91,9 @@ pub struct StreamFrame {
     pub truehd_initial_timestamp_prefix: bool,
     pub truehd_input_timing_16: Option<u16>,
     pub truehd_restart_output_timings: Vec<crate::audio_split::TrueHdRestartTiming>,
+    pub truehd_restart_lossless_checks: Vec<crate::truehd_stream::TrueHdRestartLosslessCheck>,
+    /// Outgoing AU's stored check bytes, attached to the incoming branch AU for diagnostics.
+    pub truehd_boundary_outgoing_lossless_checks: Vec<crate::truehd_stream::TrueHdRestartLosslessCheck>,
     /// Effective 16-bit output clock; minor-sync values are inferred from the
     /// preceding major-sync restart clock and decoded sample count.
     pub truehd_effective_output_timing_16: Option<u16>,
@@ -206,6 +209,8 @@ impl StreamFrame {
             truehd_initial_timestamp_prefix: au.initial_timestamp_prefix,
             truehd_input_timing_16: au.input_timing_16,
             truehd_restart_output_timings: au.restart_output_timings,
+            truehd_restart_lossless_checks: au.restart_lossless_checks,
+            truehd_boundary_outgoing_lossless_checks: Vec::new(),
             truehd_effective_output_timing_16: None,
             parser_branch_advance_samples: au.parser_branch_advance_samples,
             parser_branch_valid: au.parser_branch_valid,
@@ -253,6 +258,8 @@ impl StreamFrame {
             truehd_initial_timestamp_prefix: false,
             truehd_input_timing_16: None,
             truehd_restart_output_timings: Vec::new(),
+            truehd_restart_lossless_checks: Vec::new(),
+            truehd_boundary_outgoing_lossless_checks: Vec::new(),
             truehd_effective_output_timing_16: None,
             parser_branch_advance_samples: None,
             parser_branch_valid: None,
@@ -451,6 +458,8 @@ pub struct FrameSelectionDecision {
     /// Raw timing evidence copied from the AU; it does not drive this decision.
     pub truehd_input_timing_16: Option<u16>,
     pub truehd_restart_output_timings: Vec<crate::audio_split::TrueHdRestartTiming>,
+    pub truehd_restart_lossless_checks: Vec<crate::truehd_stream::TrueHdRestartLosslessCheck>,
+    pub boundary_outgoing_restart_lossless_checks: Vec<crate::truehd_stream::TrueHdRestartLosslessCheck>,
     pub truehd_effective_output_timing_16: Option<u16>,
     pub duration_90khz_subticks: Option<i64>,
     /// True on the outgoing-side record, allowing one count per boundary.
@@ -567,7 +576,7 @@ impl BoundaryFrameQueue {
     where
         F: FnMut(StreamFrame) -> Result<()>,
     {
-        let Some((outgoing, incoming)) = self.pending_truehd_boundary.take() else {
+        let Some((outgoing, mut incoming)) = self.pending_truehd_boundary.take() else {
             return Ok(());
         };
         let eligible = outgoing.as_ref().is_some_and(|outgoing| {
@@ -578,6 +587,10 @@ impl BoundaryFrameQueue {
             self.strategy, outgoing.as_ref(), &incoming, incoming_next, eligible,
             self.reverse_truehd_duplicate_drop,
         );
+        if let Some(outgoing_frame) = outgoing.as_ref() {
+            incoming.truehd_boundary_outgoing_lossless_checks =
+                outgoing_frame.truehd_restart_lossless_checks.clone();
+        }
 
         if let Some(outgoing) = outgoing {
             let mut selection = decision(
@@ -1004,6 +1017,8 @@ fn decision(
         truehd_decoder_duplicate: frame.truehd_decoder_duplicate,
         truehd_input_timing_16: frame.truehd_input_timing_16,
         truehd_restart_output_timings: frame.truehd_restart_output_timings.clone(),
+        truehd_restart_lossless_checks: frame.truehd_restart_lossless_checks.clone(),
+        boundary_outgoing_restart_lossless_checks: frame.truehd_boundary_outgoing_lossless_checks.clone(),
         truehd_effective_output_timing_16: frame.truehd_effective_output_timing_16,
         duration_90khz_subticks: frame.duration_90khz_subticks,
         boundary_outgoing: false,
