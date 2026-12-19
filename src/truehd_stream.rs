@@ -533,10 +533,26 @@ impl TrueHdStreamProcessor {
             // AU copy when this processor is explicitly operating as the output patcher.
             let mut patched_data = self.repair_lossless_checks.then(|| frame.data.to_vec());
             let mut restart_output_timings = Vec::new();
+            let mut restart_lossless_checks = Vec::new();
             let mut parser_branch_advance_samples = None;
             let mut parser_branch_valid = None;
             let mut parser_branch_failed_conditions = Vec::new();
             let (input_timing_16, decoded) = if let Some(access_unit) = parsed.as_ref() {
+                // Snapshot the source bytes before patch_truehd_access_unit mutates
+                // the parsed headers and the repaired output buffer.
+                restart_lossless_checks = access_unit.substream_segment.iter()
+                    .enumerate()
+                    .flat_map(|(presentation_index, segment)| {
+                        segment.block.iter().enumerate().filter_map(move |(block_index, block)| {
+                            block.restart_header.as_ref().map(|header| TrueHdRestartLosslessCheck {
+                                presentation_index,
+                                block_index,
+                                output_timing_16: header.output_timing,
+                                stored_check: header.lossless_check,
+                            })
+                        })
+                    })
+                    .collect();
                 let timing = Some(access_unit.input_timing);
                 if let Some(branch) = self.parser.branches().last()
                     .filter(|branch| branch.byte_offset == frame.offset)
@@ -805,19 +821,6 @@ impl TrueHdStreamProcessor {
                     "TrueHD decoded sample length exceeds PCM buffer capacity"
                 );
             }
-            let restart_lossless_checks = access_unit.substream_segment.iter()
-                .enumerate()
-                .flat_map(|(presentation_index, segment)| {
-                    segment.block.iter().enumerate().filter_map(move |(block_index, block)| {
-                        block.restart_header.as_ref().map(|header| TrueHdRestartLosslessCheck {
-                            presentation_index,
-                            block_index,
-                            output_timing_16: header.output_timing,
-                            stored_check: header.lossless_check,
-                        })
-                    })
-                })
-                .collect();
             let view = TrueHdAccessUnit {
                 offset: frame_start,
                 restart_lossless_checks,
