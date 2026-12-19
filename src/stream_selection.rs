@@ -1318,7 +1318,13 @@ mod tests {
     fn truehd_pcm_preserves_valid_branch_restart_when_followed_by_major_sync() {
         let mut queue = BoundaryFrameQueue::new(StreamCodec::TrueHd);
         let mut emitted = Vec::new();
-        let outgoing = frame(StreamCodec::TrueHd, 72, 1_650_969_954, 10, Some(false), &[1.0, 2.0]);
+        let mut outgoing = frame(StreamCodec::TrueHd, 72, 1_650_969_954, 10, Some(false), &[1.0, 2.0]);
+        outgoing.truehd_restart_lossless_checks = vec![
+            crate::truehd_stream::TrueHdRestartLosslessCheck {
+                presentation_index: 0, block_index: 0, output_timing_16: 34_888,
+                stored_check: 0x5a,
+            },
+        ];
         queue.push(outgoing, |_| Ok(())).unwrap();
 
         let mut incoming_branch = frame(
@@ -1326,6 +1332,12 @@ mod tests {
         );
         incoming_branch.parser_branch_advance_samples = Some(1688);
         incoming_branch.parser_branch_valid = Some(true);
+        incoming_branch.truehd_restart_lossless_checks = vec![
+            crate::truehd_stream::TrueHdRestartLosslessCheck {
+                presentation_index: 0, block_index: 0, output_timing_16: 34_888,
+                stored_check: 0x00,
+            },
+        ];
         assert!(queue.push(incoming_branch, |f| {
             emitted.push(f.source_offset);
             Ok(())
@@ -1349,6 +1361,8 @@ mod tests {
         );
         assert_eq!(decisions[1].disposition, FrameDisposition::Kept);
         assert_eq!(decisions[1].source_offset, 1_650_973_046);
+        assert_eq!(decisions[1].truehd_restart_lossless_checks[0].stored_check, 0x00);
+        assert_eq!(decisions[1].boundary_outgoing_restart_lossless_checks[0].stored_check, 0x5a);
         assert_eq!(emitted, vec![1_650_973_046]);
 
         queue.finish(|f| {
