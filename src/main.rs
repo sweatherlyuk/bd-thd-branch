@@ -186,7 +186,7 @@ fn format_optional_count(value: Option<usize>) -> String {
 fn parse_hex_byte(value: &str) -> std::result::Result<u8, String> {
     let value = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X")).unwrap_or(value);
     if value.is_empty() || value.len() > 2 {
-        return Err("expected a one- or two-digit hexadecimal byte (for example e2)".to_owned());
+        return Err("expected a one- or two-digit hexadecimal byte (for example 7b)".to_owned());
     }
     u8::from_str_radix(value, 16)
         .map_err(|_| format!("invalid hexadecimal byte: {value}"))
