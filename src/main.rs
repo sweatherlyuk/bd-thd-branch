@@ -78,6 +78,9 @@ enum Command {
         /// Destination for restart-check CSV and summary reports.
         #[arg(short, long)]
         output_dir: PathBuf,
+        /// Optionally write a second CSV containing only this stored check byte (hex, e.g. 0xe2).
+        #[arg(long, value_parser = parse_hex_byte)]
+        filter_stored_check: Option<u8>,
     },
     /// Extract small raw fragments and PES timing metadata for one selected TrueHD PlayItem.
     ExtractFragment {
@@ -180,6 +183,15 @@ fn format_optional_count(value: Option<usize>) -> String {
     value.map(format_count).unwrap_or_else(|| "N/A".to_owned())
 }
 
+fn parse_hex_byte(value: &str) -> std::result::Result<u8, String> {
+    let value = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X")).unwrap_or(value);
+    if value.is_empty() || value.len() > 2 {
+        return Err("expected a one- or two-digit hexadecimal byte (for example e2)".to_owned());
+    }
+    u8::from_str_radix(value, 16)
+        .map_err(|_| format!("invalid hexadecimal byte: {value}"))
+}
+
 fn format_codec_time(seconds: f64) -> String {
     let millis = (seconds.max(0.0) * 1_000.0).round() as u64;
     let hours = millis / 3_600_000;
@@ -189,20 +201,20 @@ fn format_codec_time(seconds: f64) -> String {
     format!("{hours:02}:{minutes:02}:{secs:02}.{remainder:03}")
 }
 
-fn write_restart_check_records<W: Write, E: Write>(
+fn write_restart_check_records<W: Write>(
     records: Vec<TrueHdRestartCheckRecord>,
     all_csv: &mut W,
-    e2_csv: &mut E,
+    filtered_csv: &mut Option<BufWriter<File>>,
+    filter_value: Option<u8>,
+    filtered_count: &mut u64,
     au_times: &BTreeMap<u64, f64>,
     value_counts: &mut BTreeMap<u8, u64>,
     total: &mut u64,
-    e2_count: &mut u64,
     calculated_mismatches: &mut u64,
 ) -> Result<()> {
     for record in records {
         *total = total.saturating_add(1);
         *value_counts.entry(record.stored_check).or_default() += 1;
-        if record.stored_check == 0xe2 { *e2_count = e2_count.saturating_add(1); }
         if record.calculated_check.is_some_and(|value| value != record.stored_check) {
             *calculated_mismatches = calculated_mismatches.saturating_add(1);
         }
@@ -212,7 +224,7 @@ fn write_restart_check_records<W: Write, E: Write>(
         let calculated = record.calculated_check.map(|value| format!("{value:02x}")).unwrap_or_default();
         let accumulator = record.lossless_accumulator.map(|value| format!("{value:08x}")).unwrap_or_default();
         let row = format!(
-            "{},{},{},{},{},{},{:04x},{},{:02x},{},{},{},{}\n",
+            "{},{},{},{},{},{},{:04x},{},{:02x},{},{},{},{}\\n",
             record.output_access_unit_index,
             record.output_access_unit_byte_offset,
             record.access_unit_length,
@@ -228,24 +240,31 @@ fn write_restart_check_records<W: Write, E: Write>(
             time_seconds,
         );
         all_csv.write_all(row.as_bytes())?;
-        if record.stored_check == 0xe2 { e2_csv.write_all(row.as_bytes())?; }
+        if filter_value == Some(record.stored_check) {
+            if let Some(csv) = filtered_csv.as_mut() {
+                csv.write_all(row.as_bytes())?;
+                *filtered_count = filtered_count.saturating_add(1);
+            }
+        }
     }
     Ok(())
 }
 
-fn diagnose_truehd_stream(input: &Path, output_dir: &Path) -> Result<()> {
+fn diagnose_truehd_stream(input: &Path, output_dir: &Path, filter_value: Option<u8>) -> Result<()> {
     fs::create_dir_all(output_dir)
         .with_context(|| format!("creating diagnostic directory {}", output_dir.display()))?;
     let all_path = output_dir.join("truehd-restart-checks.csv");
-    let e2_path = output_dir.join("truehd-restart-checks-e2.csv");
     let summary_path = output_dir.join("truehd-restart-checks-summary.json");
+    let filtered_path = filter_value.map(|value| output_dir.join(format!("truehd-restart-checks-filter-{value:02x}.csv")));
     let mut all_csv = BufWriter::new(File::create(&all_path)
         .with_context(|| format!("creating {}", all_path.display()))?);
-    let mut e2_csv = BufWriter::new(File::create(&e2_path)
-        .with_context(|| format!("creating {}", e2_path.display()))?);
-    let header = "output_au_index,output_au_byte_offset,access_unit_length,presentation_index,block_index,codec_time,restart_sync_word,output_timing_16,stored_check,calculated_check,lossless_accumulator,branch_restart,codec_time_seconds\n";
+    let mut filtered_csv = filtered_path.as_ref().map(|path| {
+        File::create(path).map(BufWriter::new)
+            .with_context(|| format!("creating {}", path.display()))
+    }).transpose()?;
+    let header = "output_au_index,output_au_byte_offset,access_unit_length,presentation_index,block_index,codec_time,restart_sync_word,output_timing_16,stored_check,calculated_check,lossless_accumulator,branch_restart,codec_time_seconds\\n";
     all_csv.write_all(header.as_bytes())?;
-    e2_csv.write_all(header.as_bytes())?;
+    if let Some(csv) = filtered_csv.as_mut() { csv.write_all(header.as_bytes())?; }
 
     let mut input_file = File::open(input)
         .with_context(|| format!("opening TrueHD input {}", input.display()))?;
@@ -256,7 +275,7 @@ fn diagnose_truehd_stream(input: &Path, output_dir: &Path) -> Result<()> {
     let mut au_times = BTreeMap::<u64, f64>::new();
     let mut value_counts = BTreeMap::<u8, u64>::new();
     let mut total = 0u64;
-    let mut e2_count = 0u64;
+    let mut filtered_count = 0u64;
     let mut calculated_mismatches = 0u64;
 
     loop {
@@ -264,26 +283,22 @@ fn diagnose_truehd_stream(input: &Path, output_dir: &Path) -> Result<()> {
             .with_context(|| format!("reading TrueHD input {}", input.display()))?;
         if count == 0 { break; }
         processor.push_bytes(&buffer[..count], |au| {
-            if !au.restart_output_timings.is_empty() {
-                au_times.insert(au_index, codec_seconds);
-            }
+            if !au.restart_output_timings.is_empty() { au_times.insert(au_index, codec_seconds); }
             if let (Some(samples), Some(rate)) = (au.decoded_samples, au.sample_rate_hz) {
                 if rate > 0 { codec_seconds += samples as f64 / rate as f64; }
             }
             au_index = au_index.saturating_add(1);
             Ok(())
         })?;
-        let records = processor.take_restart_check_records();
         write_restart_check_records(
-            records, &mut all_csv, &mut e2_csv, &au_times,
-            &mut value_counts, &mut total, &mut e2_count, &mut calculated_mismatches,
+            processor.take_restart_check_records(), &mut all_csv, &mut filtered_csv,
+            filter_value, &mut filtered_count, &au_times, &mut value_counts, &mut total,
+            &mut calculated_mismatches,
         )?;
         au_times.clear();
     }
     let stream_summary = processor.finish_diagnostic(|au| {
-        if !au.restart_output_timings.is_empty() {
-            au_times.insert(au_index, codec_seconds);
-        }
+        if !au.restart_output_timings.is_empty() { au_times.insert(au_index, codec_seconds); }
         if let (Some(samples), Some(rate)) = (au.decoded_samples, au.sample_rate_hz) {
             if rate > 0 { codec_seconds += samples as f64 / rate as f64; }
         }
@@ -291,15 +306,15 @@ fn diagnose_truehd_stream(input: &Path, output_dir: &Path) -> Result<()> {
         Ok(())
     })?;
     write_restart_check_records(
-        processor.take_restart_check_records(), &mut all_csv, &mut e2_csv, &au_times,
-        &mut value_counts, &mut total, &mut e2_count, &mut calculated_mismatches,
+        processor.take_restart_check_records(), &mut all_csv, &mut filtered_csv,
+        filter_value, &mut filtered_count, &au_times, &mut value_counts, &mut total,
+        &mut calculated_mismatches,
     )?;
     all_csv.flush()?;
-    e2_csv.flush()?;
+    if let Some(csv) = filtered_csv.as_mut() { csv.flush()?; }
 
-    let distribution = value_counts.iter().map(|(value, count)| {
-        (format!("{value:02x}"), *count)
-    }).collect::<BTreeMap<_, _>>();
+    let distribution = value_counts.iter().map(|(value, count)| (format!("{value:02x}"), *count))
+        .collect::<BTreeMap<_, _>>();
     let summary_json = serde_json::json!({
         "input": input.display().to_string(),
         "input_bytes": stream_summary.input_bytes,
@@ -309,7 +324,8 @@ fn diagnose_truehd_stream(input: &Path, output_dir: &Path) -> Result<()> {
         "decode_errors": stream_summary.decode_errors,
         "restart_headers": total,
         "stored_check_value_counts": distribution,
-        "stored_e2_count": e2_count,
+        "filter_stored_check": filter_value.map(|value| format!("{value:02x}")),
+        "filtered_restart_headers": filter_value.map(|_| filtered_count),
         "calculated_mismatches_including_branch_restarts": calculated_mismatches,
         "calculated_mismatches_excluding_branch_restarts": stream_summary.lossless_check_mismatches,
         "branch_restart_checks": stream_summary.lossless_checks_skipped_after_branch,
@@ -323,11 +339,12 @@ fn diagnose_truehd_stream(input: &Path, output_dir: &Path) -> Result<()> {
     println!("TrueHD input:  {}", input.display());
     println!("Access units:  {}", format_count(stream_summary.access_units));
     println!("Restart headers:  {}", format_count(total));
-    println!("Stored e2 checks:  {}", format_count(e2_count));
     println!("Calculated mismatches (including branch restarts):  {}", format_count(calculated_mismatches));
     println!("Parser / decoder errors:  {} / {}", format_count(stream_summary.parse_errors), format_count(stream_summary.decode_errors));
     println!("All restart checks:  {}", all_path.display());
-    println!("Stored e2 checks:  {}", e2_path.display());
+    if let Some(path) = filtered_path {
+        println!("Filtered restart checks ({:02x}):  {} ({} rows)", filter_value.unwrap(), path.display(), format_count(filtered_count));
+    }
     println!("Summary:  {}", summary_path.display());
     Ok(())
 }
@@ -417,8 +434,8 @@ fn run()->Result<()> {
             }
             println!("{}",report.warning);
         }
-        Command::DiagnoseTrueHd{input,output_dir}=>{
-            diagnose_truehd_stream(&input,&output_dir)
+        Command::DiagnoseTrueHd{input,output_dir,filter_stored_check}=>{
+            diagnose_truehd_stream(&input,&output_dir,filter_stored_check)
                 .with_context(|| format!("diagnosing TrueHD stream {}", input.display()))?;
         }
         Command::ExtractFragment{disc_root,playlist,play_item,output}=>{
@@ -650,7 +667,7 @@ mod tests {
     use super::*;
     #[test] fn only_two_commands_are_exposed(){
         let help=Cli::try_parse_from(["bd-thd-branch","--help"]).unwrap_err().to_string();
-        for word in ["process","diagnose","diagnose-truehd","extract-fragment"] {assert!(help.contains(word));}
+        for word in ["process","diagnose","diagnose-truehd","extract-fragment","filter-stored-check"] {assert!(help.contains(word));}
         for word in ["analyse","split-clip","inspect","demux","validate-plan"] {assert!(!help.contains(word));}
     }
     #[test]
@@ -660,6 +677,22 @@ mod tests {
         ]).unwrap();
         assert!(matches!(parsed.command, Command::DiagnoseTrueHd { .. }));
     }
+    #[test]
+    fn restart_check_filter_parses_hex_bytes_without_special_cases() {
+        assert_eq!(parse_hex_byte("e2").unwrap(), 0xe2);
+        assert_eq!(parse_hex_byte("0x00").unwrap(), 0x00);
+        assert_eq!(parse_hex_byte("FF").unwrap(), 0xff);
+        assert!(parse_hex_byte("100").is_err());
+        assert!(parse_hex_byte("zz").is_err());
+    }
+    #[test]
+    fn diagnose_truehd_filter_is_optional() {
+        let parsed = Cli::try_parse_from([
+            "bd-thd-branch", "diagnose-truehd", "playlist.thd", "--output-dir", "reports",
+        ]).unwrap();
+        assert!(matches!(parsed.command, Command::DiagnoseTrueHd { filter_stored_check: None, .. }));
+    }
+
     #[test]
     fn codec_time_format_is_millisecond_readable() {
         assert_eq!(format_codec_time(257.5234), "00:04:17.523");
