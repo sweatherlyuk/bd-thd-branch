@@ -665,10 +665,22 @@ mod tests {
     }
 
     use super::*;
-    #[test] fn only_two_commands_are_exposed(){
-        let help=Cli::try_parse_from(["bd-thd-branch","--help"]).unwrap_err().to_string();
-        for word in ["process","diagnose","diagnose-truehd","extract-fragment","filter-stored-check"] {assert!(help.contains(word));}
-        for word in ["analyse","split-clip","inspect","demux","validate-plan"] {assert!(!help.contains(word));}
+    #[test]
+    fn only_supported_commands_are_exposed() {
+        let help = Cli::try_parse_from(["bd-thd-branch", "--help"])
+            .unwrap_err()
+            .to_string();
+        for command in ["process", "diagnose", "diagnose-truehd", "extract-fragment"] {
+            assert!(help.contains(command), "top-level help should expose {command}");
+        }
+        for removed_command in ["analyse", "split-clip", "inspect", "demux", "validate-plan"] {
+            assert!(!help.contains(removed_command), "top-level help should not expose {removed_command}");
+        }
+
+        let truehd_help = Cli::try_parse_from(["bd-thd-branch", "diagnose-truehd", "--help"])
+            .unwrap_err()
+            .to_string();
+        assert!(truehd_help.contains("--filter-stored-check"));
     }
     #[test]
     fn diagnose_truehd_accepts_an_elementary_stream_and_output_directory() {
