@@ -62,8 +62,15 @@ bd-thd-branch diagnose-truehd playlist.thd --output-dir restart-check-diagnostic
 The command parses and decodes the stream incrementally, then writes:
 
 - `truehd-restart-checks.csv`: one row for every parsed restart header, including AU index/byte offset/length, presentation and block, restart sync word, output timing, stored check byte, calculated check byte and accumulator when decoding permits, branch-restart classification, and codec-derived stream time.
-- `truehd-restart-checks-e2.csv`: the same rows filtered to restart headers whose stored check byte is `e2`.
-- `truehd-restart-checks-summary.json`: total AUs and restart headers, parser/decoder errors, stored-byte value distribution, mismatch counts, branch-restart count and codec-derived duration.
+- `truehd-restart-checks-summary.json`: total AUs and restart headers, parser/decoder errors, the distribution of stored check-byte values, mismatch counts, branch-restart count and codec-derived duration.
+
+Filtering is optional and accepts any one-byte hexadecimal value. For example, to write a second CSV containing only headers whose stored check byte is `e2`:
+
+```sh
+bd-thd-branch diagnose-truehd playlist.thd --output-dir restart-check-diagnostics --filter-stored-check e2
+```
+
+This creates `truehd-restart-checks-filter-e2.csv`. The value is supplied at runtime; no particular check byte is built into the diagnostic. Use `--filter-stored-check 00` or any other byte as needed. Without the option, only the complete inventory and summary are written.
 
 The scan streams CSV rows to disk in chunks rather than retaining the complete inventory in memory. Codec time is accumulated from decoded AU sample counts and sample rates. A standalone `.thd` file does not contain the original playlist transport-PTS mapping, so playlist PTS is not reported; use the AU index, byte offset and codec time to correlate the result with packet-level diagnostics. If a header is parsed but its presentation cannot be decoded, its stored byte is still included and the calculated fields are blank. The command is read-only and does not repair or rewrite the input.
 
@@ -196,5 +203,6 @@ GitHub Actions runs formatting, tests and release builds on Linux and Windows fo
 ## License
 
 MIT.
+
 
 
