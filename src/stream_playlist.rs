@@ -168,8 +168,8 @@ impl<W: PlaylistFrameSink> PlaylistFrameSink for TrueHdRepairingFrameSink<W> {
             report.access_units = progress.access_units;
             report.lossless_checks_examined = progress.lossless_checks_examined;
             report.lossless_check_mismatches = progress.lossless_check_mismatches;
-            let new_mismatches = processor.take_lossless_mismatch_details()
-                .into_iter()
+            let new_mismatches = processor.lossless_mismatch_details_since(before.lossless_mismatch_detail_count)
+                .iter().cloned()
                 .map(|mut mismatch| {
                     mismatch.play_item_index = Some(frame.play_item_index);
                     mismatch.clip_id = Some(frame.clip_id.clone());
@@ -183,8 +183,8 @@ impl<W: PlaylistFrameSink> PlaylistFrameSink for TrueHdRepairingFrameSink<W> {
             report.lossless_mismatch_details_omitted = progress.lossless_mismatch_details_omitted;
             report.modified_access_unit_count = progress.modified_access_unit_count;
             report.modified_byte_count = progress.modified_byte_count;
-            let new_modifications = processor.take_modified_access_units()
-                .into_iter()
+            let new_modifications = processor.modified_access_units_since(before.modified_access_unit_detail_count)
+                .iter().cloned()
                 .map(|mut modification| {
                     modification.play_item_index = Some(frame.play_item_index);
                     modification.clip_id = Some(frame.clip_id.clone());
