@@ -1273,6 +1273,25 @@ mod tests {
     }
 
     #[test]
+    fn reversed_queue_policy_uses_outgoing_sync_state() {
+        let mut queue = BoundaryFrameQueue::new_with_strategy_and_reverse_drop(
+            StreamCodec::TrueHd, FrameMatchingStrategy::Pcm, true,
+        );
+        let mut emitted = Vec::new();
+        queue.push(frame(StreamCodec::TrueHd, 0, 0, 10, Some(true), &[1.0, 2.0]), |_| Ok(())).unwrap();
+        let incoming = frame(StreamCodec::TrueHd, 1, 4, 20, Some(false), &[1.0, 2.0]);
+        assert!(queue.push(incoming, |f| { emitted.push(f.source_offset); Ok(()) }).unwrap().is_empty());
+        let next = frame(StreamCodec::TrueHd, 1, 8, 21, Some(false), &[3.0, 4.0]);
+        let decisions = queue.push(next, |f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
+        assert_eq!(decisions[0].disposition, FrameDisposition::Kept);
+        assert_eq!(decisions[1].disposition, FrameDisposition::Dropped);
+        assert_eq!(decisions[1].reason, "dropped_incoming_pcm_duplicate_by_outgoing_major_sync");
+        assert_eq!(emitted, vec![0]);
+        queue.finish(|f| { emitted.push(f.source_offset); Ok(()) }).unwrap();
+        assert_eq!(emitted, vec![0, 8]);
+    }
+
+    #[test]
     fn truehd_pcm_major_incoming_drops_outgoing_even_when_second_incoming_is_major() {
         let mut queue = BoundaryFrameQueue::new(StreamCodec::TrueHd);
         let mut emitted = Vec::new();
