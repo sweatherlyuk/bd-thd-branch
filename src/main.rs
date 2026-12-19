@@ -208,13 +208,9 @@ fn run()->Result<()> {
                     report.truehd_lossless_check_mismatch_count.unwrap_or(0));
                 println!("Lossless checks skipped after branch:  {}",report.truehd_lossless_checks_skipped_after_branch.unwrap_or(0));
                 if let Some(path) = &report.truehd_modifications_report {
-                    println!("TrueHD modification audit:  {} ({} modified AUs, {} changed bytes, {} AU records omitted)",
-                        path,
-                        report.truehd_modified_access_unit_count.unwrap_or(0),
-                        report.truehd_modified_byte_count.unwrap_or(0),
-                        report.truehd_modified_access_units_omitted);
+                    println!("Lossless mismatch details:  {} ({} records, {} omitted by safety limit)", path, report.truehd_lossless_mismatch_details.len(), report.truehd_lossless_mismatch_details_omitted);
                 } else {
-                    println!("TrueHD modification audit:  unavailable (output validation/repair was disabled)");
+                    println!("Lossless mismatch details:  unavailable (output validation/repair was disabled)");
                 }
                 println!("Restart headers rewritten:  {}",report.truehd_restart_headers_repaired.unwrap_or(0));
                 println!("Restart-header integrity errors:  {}",report.truehd_restart_header_integrity_errors.unwrap_or(0));
