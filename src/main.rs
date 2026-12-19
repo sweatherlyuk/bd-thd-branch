@@ -154,7 +154,7 @@ fn format_duration_comparison(audio_subticks: Option<i64>, video_subticks: Optio
     }
 }
 
-fn format_count(value: usize) -> String {
+fn format_count(value: impl ToString) -> String {
     let digits = value.to_string();
     let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
     for (index, character) in digits.chars().rev().enumerate() {
