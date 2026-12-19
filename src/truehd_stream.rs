@@ -27,6 +27,8 @@ use truehd::utils::errors::ExtractError;
 /// own explicitly bounded pending-frame queue.
 pub struct TrueHdAccessUnit<'a> {
     pub offset: usize,
+    /// Stored restart-header check bytes in this source AU, indexed by presentation/block.
+    pub restart_lossless_checks: Vec<TrueHdRestartLosslessCheck>,
     pub bytes: &'a [u8],
     pub major_sync: bool,
     pub input_timing_16: Option<u16>,
@@ -122,6 +124,10 @@ pub struct TrueHdRestartHeaderModification {
     #[serde(default)]
     pub playlist_pts_90khz_subticks: Option<i64>,
     pub original_lossless_check: u8,
+    /// Stored check byte from the outgoing AU at the same presentation/block, if this
+    /// AU is the incoming side of a confirmed duplicate boundary.
+    #[serde(default)]
+    pub outgoing_lossless_check: Option<u8>,
     pub patched_lossless_check: u8,
     pub lossless_accumulator: u32,
 }
@@ -650,6 +656,7 @@ impl TrueHdStreamProcessor {
                                                 output_timing_16: header.output_timing,
                                                 playlist_pts_90khz_subticks: None,
                                                 original_lossless_check: header.lossless_check,
+                                                outgoing_lossless_check: None,
                                                 patched_lossless_check: calculated_check,
                                                 lossless_accumulator: accumulator,
                                             });
@@ -789,8 +796,22 @@ impl TrueHdStreamProcessor {
                     "TrueHD decoded sample length exceeds PCM buffer capacity"
                 );
             }
+            let restart_lossless_checks = access_unit.substream_segment.iter()
+                .enumerate()
+                .flat_map(|(presentation_index, segment)| {
+                    segment.block.iter().enumerate().filter_map(move |(block_index, block)| {
+                        block.restart_header.as_ref().map(|header| TrueHdRestartLosslessCheck {
+                            presentation_index,
+                            block_index,
+                            output_timing_16: header.output_timing,
+                            stored_check: header.lossless_check,
+                        })
+                    })
+                })
+                .collect();
             let view = TrueHdAccessUnit {
                 offset: frame_start,
+                restart_lossless_checks,
                 bytes: patched_data.as_deref().unwrap_or_else(|| frame.data.as_ref()),
                 major_sync: frame.is_major_sync(),
                 input_timing_16,
