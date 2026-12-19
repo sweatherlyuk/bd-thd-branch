@@ -224,7 +224,7 @@ fn write_restart_check_records<W: Write>(
         let calculated = record.calculated_check.map(|value| format!("{value:02x}")).unwrap_or_default();
         let accumulator = record.lossless_accumulator.map(|value| format!("{value:08x}")).unwrap_or_default();
         let row = format!(
-            "{},{},{},{},{},{},{:04x},{},{:02x},{},{},{},{}\\n",
+            "{},{},{},{},{},{},{:04x},{},{:02x},{},{},{},{}\n",
             record.output_access_unit_index,
             record.output_access_unit_byte_offset,
             record.access_unit_length,
@@ -262,7 +262,7 @@ fn diagnose_truehd_stream(input: &Path, output_dir: &Path, filter_value: Option<
         File::create(path).map(BufWriter::new)
             .with_context(|| format!("creating {}", path.display()))
     }).transpose()?;
-    let header = "output_au_index,output_au_byte_offset,access_unit_length,presentation_index,block_index,codec_time,restart_sync_word,output_timing_16,stored_check,calculated_check,lossless_accumulator,branch_restart,codec_time_seconds\\n";
+    let header = "output_au_index,output_au_byte_offset,access_unit_length,presentation_index,block_index,codec_time,restart_sync_word,output_timing_16,stored_check,calculated_check,lossless_accumulator,branch_restart,codec_time_seconds\n";
     all_csv.write_all(header.as_bytes())?;
     if let Some(csv) = filtered_csv.as_mut() { csv.write_all(header.as_bytes())?; }
 
