@@ -71,6 +71,7 @@ enum Command {
         boundary_capture: Vec<usize>,
     },
     /// Inventory every restart-header lossless-check byte in a standalone TrueHD stream.
+    #[command(name = "diagnose-truehd")]
     DiagnoseTrueHd {
         /// Input TrueHD elementary stream (.thd).
         input: PathBuf,
