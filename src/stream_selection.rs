@@ -1267,7 +1267,7 @@ mod tests {
                 };
                 assert_eq!(result.target, expected,
                     "outgoing_major={outgoing_major}, incoming_major={incoming_major}");
-                assert!(result.reason.contains("reversed_policy"));
+                assert!(result.reason.contains("by_outgoing_"));
             }
         }
     }
