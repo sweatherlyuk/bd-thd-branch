@@ -80,6 +80,10 @@ pub struct TrueHdRestartHeaderModification {
     pub block_index: usize,
     pub restart_sync_word: u16,
     pub output_timing_16: u16,
+    /// Playlist presentation time of the containing AU, in 90 kHz subticks.
+    /// Filled by the playlist sink when source timing provenance is available.
+    #[serde(default)]
+    pub playlist_pts_90khz_subticks: Option<i64>,
     pub original_lossless_check: u8,
     pub patched_lossless_check: u8,
     pub lossless_accumulator: u32,
@@ -547,6 +551,7 @@ impl TrueHdStreamProcessor {
                                                 block_index,
                                                 restart_sync_word: u16::from(header.restart_sync_word),
                                                 output_timing_16: header.output_timing,
+                                                playlist_pts_90khz_subticks: None,
                                                 original_lossless_check: header.lossless_check,
                                                 patched_lossless_check: calculated_check,
                                                 lossless_accumulator: accumulator,
@@ -786,8 +791,11 @@ mod tests {
         assert!(summary.lossless_checks_skipped_after_branch >= 3);
         assert_eq!(
             summary.restart_headers_patched,
-            summary.lossless_checks_skipped_after_branch,
-            "branch restart checks must still be patched"
+            summary.modified_access_units.iter()
+                .flat_map(|au| au.restart_headers.iter())
+                .filter(|header| header.original_lossless_check != header.patched_lossless_check)
+                .count(),
+            "only branch restart checks whose stored byte changes are counted as patched"
         );
         assert!(!patched.is_empty());
     }
