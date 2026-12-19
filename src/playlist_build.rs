@@ -5031,7 +5031,7 @@ mod streamed_audio_timing_tests {
             truehd_input_timing_16: None,
             truehd_restart_output_timings: Vec::new(),
             truehd_restart_lossless_checks: Vec::new(),
-            truehd_boundary_outgoing_lossless_checks: Vec::new(),
+            boundary_outgoing_restart_lossless_checks: Vec::new(),
             truehd_effective_output_timing_16: None,
             duration_90khz_subticks: Some(100),
             boundary_outgoing: false,
