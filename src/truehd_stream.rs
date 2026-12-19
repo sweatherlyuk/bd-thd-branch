@@ -73,6 +73,22 @@ pub struct TrueHdChangedByteRange {
     pub patched_hex: String,
 }
 
+/// One restart header found while scanning an elementary stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrueHdRestartCheckRecord {
+    pub output_access_unit_index: u64,
+    pub output_access_unit_byte_offset: u64,
+    pub access_unit_length: usize,
+    pub presentation_index: usize,
+    pub block_index: usize,
+    pub restart_sync_word: u16,
+    pub output_timing_16: u16,
+    pub stored_check: u8,
+    pub calculated_check: Option<u8>,
+    pub lossless_accumulator: Option<u32>,
+    pub branch_restart: bool,
+}
+
 /// One restart-header lossless-check rewrite within a modified AU.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrueHdRestartHeaderModification {
@@ -113,6 +129,8 @@ pub struct TrueHdModifiedAccessUnit {
 /// Counters and byte-frontier information for a completed logical stream.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrueHdStreamSummary {
+    /// Complete restart-header inventory emitted by explicit forensic diagnostics.
+    pub restart_check_records: Vec<TrueHdRestartCheckRecord>,
     pub input_bytes: usize,
     pub access_units: usize,
     pub extractor_errors: usize,
@@ -187,6 +205,7 @@ pub struct TrueHdStreamProcessor {
     allow_unclassified_gaps: bool,
     allowed_timestamp_prefix_ends: HashSet<usize>,
     repair_lossless_checks: bool,
+    collect_lossless_checks: bool,
     /// The playlist selector can identify a branch from the source stream even
     /// when dropping the outgoing AU means the output parser no longer sees it.
     next_access_unit_is_branch_restart: bool,
@@ -211,6 +230,7 @@ impl TrueHdStreamProcessor {
             allow_unclassified_gaps: false,
             allowed_timestamp_prefix_ends: HashSet::new(),
             repair_lossless_checks: false,
+            collect_lossless_checks: false,
             next_access_unit_is_branch_restart: false,
             lossless_states: std::array::from_fn(|_| crate::LosslessAuditState::default()),
         }
@@ -228,6 +248,7 @@ impl TrueHdStreamProcessor {
     pub fn new_diagnostic() -> Self {
         let mut processor = Self::new();
         processor.allow_unclassified_gaps = true;
+        processor.collect_lossless_checks = true;
         processor
     }
 
@@ -479,7 +500,7 @@ impl TrueHdStreamProcessor {
                     &[true; truehd::process::MAX_PRESENTATIONS],
                 ) {
                     Ok(presentations) => {
-                        if self.repair_lossless_checks {
+                        if self.repair_lossless_checks || self.collect_lossless_checks {
                             let branch_restart = explicit_branch_restart
                                 || self.parser.branches().iter()
                                     .any(|branch| branch.byte_offset == frame.offset);
@@ -509,6 +530,21 @@ impl TrueHdStreamProcessor {
                                             .restart_header.as_ref()
                                             .expect("restart accumulator corresponds to a restart header");
                                         let calculated_check = crate::truehd_repair::fold_lossless_accumulator(accumulator);
+                                        if self.collect_lossless_checks {
+                                            self.summary.restart_check_records.push(TrueHdRestartCheckRecord {
+                                                output_access_unit_index: frame.index,
+                                                output_access_unit_byte_offset: frame_start as u64,
+                                                access_unit_length: frame.data.len(),
+                                                presentation_index: presentation,
+                                                block_index,
+                                                restart_sync_word: u16::from(header.restart_sync_word),
+                                                output_timing_16: header.output_timing,
+                                                stored_check: header.lossless_check,
+                                                calculated_check: Some(calculated_check),
+                                                lossless_accumulator: Some(accumulator),
+                                                branch_restart,
+                                            });
+                                        }
                                         if !branch_restart {
                                             self.summary.lossless_checks_examined =
                                                 self.summary.lossless_checks_examined.saturating_add(1);
@@ -568,6 +604,7 @@ impl TrueHdStreamProcessor {
                                     );
                                 }
                             }
+                            if self.repair_lossless_checks {
                             let reintegrated = crate::patch_truehd_access_unit(
                                 access_unit,
                                 patched_data.as_deref_mut().expect("repair mode allocated mutable AU bytes"),
@@ -610,6 +647,7 @@ impl TrueHdStreamProcessor {
                                     self.summary.modified_access_units_omitted =
                                         self.summary.modified_access_units_omitted.saturating_add(1);
                                 }
+                            }
                             }
                         }
                         let decoded = presentations
